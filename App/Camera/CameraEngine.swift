@@ -830,11 +830,18 @@ final class CameraEngine {
         } else {
             look = looks.video
         }
+        #if RWATER
+        // Photo and Log can change source encoding. Never mix a look for the old encoding into new frames.
+        let crossfade = false
+        #else
+        let crossfade = true
+        #endif
         controller.hub.configure(
             look: look,
             logLook: mode == .video ? logLook : nil,
             aspect: mode == .photo ? settings.aspect : .ratio16x9,
-            mirror: mirrorsOutput
+            mirror: mirrorsOutput,
+            crossfade: crossfade
         )
         // 4K at 120 fps cannot be graded twice per frame, so the viewfinder runs at 30 while recording is whole.
         controller.hub.setPreviewRate(mode == .video && settings.videoFPS > FormatChooser.highFrameRate ? 30 : 0)

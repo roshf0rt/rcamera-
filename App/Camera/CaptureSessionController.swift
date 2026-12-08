@@ -99,6 +99,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// Zoom factor of the virtual device at which each lens takes over. 1 is the widest lens.
     private var lensZoomFactors: [LensID: Double] = [.wide: 1]
     private var photoDelegates: [Int64: PhotoCaptureDelegate] = [:]
+    private var formatDescriptions: [String: [FormatDescriptor]] = [:]
     private let zoomLock = NSLock()
     private var pendingZoom: (lens: LensID, digital: Double, move: ZoomMove)?
     private var zoomScheduled = false
@@ -217,7 +218,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     }
 
     private func plan(for config: Config, device: AVCaptureDevice) -> FormatPlan {
-        let formats = Self.describe(device.formats)
+        let formats = describedFormats(of: device)
         // 48 MP photos may need a format of their own; video keeps sharing the light 12 MP one.
         let photo = FormatChooser.photoFormat(formats, maxPixels: config.mode == .photo ? config.photoResolution.pixelLimit : FormatChooser.preferredPhotoPixels)
         let fallback: AVCaptureSession.Preset = config.mode == .photo
@@ -268,6 +269,14 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Device formats are immutable capabilities. Cache their Objective-C queries on the session queue.
+    private func describedFormats(of device: AVCaptureDevice) -> [FormatDescriptor] {
+        if let formats = formatDescriptions[device.uniqueID] { return formats }
+        let formats = Self.describe(device.formats)
+        formatDescriptions[device.uniqueID] = formats
+        return formats
+    }
+
     private func applyOnQueue(_ requested: Config) -> DeviceInfo {
         var config = requested
         let position: AVCaptureDevice.Position = config.lens == .front ? .front : .back
@@ -284,7 +293,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let physicalRequired = UnderwaterProfile.needsPhysicalCamera(
             mode: config.mode, format: config.format, appleLog: config.appleLog,
             photoResolution: config.photoResolution,
-            virtualFormats: combined?.isVirtualDevice == true ? Self.describe(combined!.formats) : []
+            virtualFormats: combined.flatMap { $0.isVirtualDevice ? describedFormats(of: $0) : nil } ?? []
         )
         #else
         let physicalRequired = false
@@ -307,7 +316,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         #if RWATER
         // Validate against the selected lens, never borrow another lens's frame rates.
         if config.mode == .video {
-            let formats = Self.describe(device.formats)
+            let formats = describedFormats(of: device)
             let candidates = [24, 25, 30, 50, 60, 120, 240]
             var rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates, appleLog: config.appleLog)
             if rates.isEmpty { rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates) }
@@ -402,15 +411,15 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
         // Rates come from the camera in use and, on the back, from the main camera alone, which is where
         // 120 and 240 fps live.
-        var described = Self.describe(device.formats)
+        var described = describedFormats(of: device)
         #if RWATER
         // A virtual camera may lack high-FPS or 48 MP formats available on its selected physical lens.
         let physical = position == .back ? self.device(for: position, physicalLens: config.lens) : nil
-        if device.isVirtualDevice, let physical { described += Self.describe(physical.formats) }
+        if device.isVirtualDevice, let physical { described += describedFormats(of: physical) }
         #endif
         #if !RWATER
         if position == .back, let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), wide != device {
-            described += Self.describe(wide.formats)
+            described += describedFormats(of: wide)
         }
         #endif
         #if RWATER
@@ -428,10 +437,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let minZoom = Double(device.minAvailableVideoZoomFactor) * zoomScale
         let maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 30)) * zoomScale
         #if RWATER
-        let photoFormats = device.formats + (physical?.formats ?? [])
         let supportsManualFocus = (physical ?? device).isLockingFocusWithCustomLensPositionSupported
         #else
-        let photoFormats = device.formats
         let supportsManualFocus = device.isLockingFocusWithCustomLensPositionSupported
         #endif
         return DeviceInfo(
@@ -445,7 +452,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             singleCamera: position == .back && !device.isVirtualDevice,
             effectiveFormat: config.mode == .video ? config.format : nil,
             maxDigitalZoom: Double(device.maxAvailableVideoZoomFactor),
-            supports48MP: photoFormats.contains { $0.supportedMaxPhotoDimensions.contains { Int($0.width) * Int($0.height) > 30_000_000 } },
+            supports48MP: described.contains { $0.maxPhotoPixels > 30_000_000 },
             zoomRange: minZoom ... max(minZoom, maxZoom),
             supportsManualFocus: supportsManualFocus
         )

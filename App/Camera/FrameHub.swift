@@ -96,11 +96,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     /// `logLook` grades 10-bit Apple Log frames; everything else uses `look`.
     /// A change of LUT crossfades over `fadeDuration`, so switching presets feels smooth rather than abrupt.
-    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption, mirror: Bool) {
+    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption, mirror: Bool, crossfade: Bool = true) {
         lock.lock()
         let lutChanged = look.lutIdentity != self.look.lutIdentity
             || logLook?.lutIdentity != self.logLook?.lutIdentity
-        if lutChanged, deliveredFrames > 0 {
+        if !crossfade { fade = nil }
+        else if lutChanged, deliveredFrames > 0 {
             fade = Fade(look: self.look, logLook: self.logLook, start: CACurrentMediaTime())
         }
         self.look = look

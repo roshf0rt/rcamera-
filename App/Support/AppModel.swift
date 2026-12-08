@@ -80,6 +80,10 @@ final class AppModel {
         }
         pushLooks()
         syncCameraControls()
+        #if RWATER
+        // Warm Metal alongside camera startup, without delaying the native photo viewfinder.
+        Task.detached(priority: .utility) { _ = MetalGrader.shared }
+        #endif
     }
 
     /// The Camera Control button's lists: presets, grain and halation.
@@ -641,8 +645,13 @@ final class AppModel {
             }
 
             do {
+                #if RWATER
+                let libraryPhoto = captureStore.url(.original, for: record.id)
+                #else
+                let libraryPhoto = captureStore.url(.processed, for: record.id)
+                #endif
                 try await PhotoLibrarySaver.savePhoto(
-                    heicURL: captureStore.url(.processed, for: record.id),
+                    heicURL: libraryPhoto,
                     rawURL: hasRAW ? captureStore.url(.rawDNG, for: record.id) : nil
                 )
             } catch {
