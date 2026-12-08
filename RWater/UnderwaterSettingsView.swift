@@ -46,10 +46,11 @@ struct UnderwaterSettingsView: View {
                         ForEach(engine.availablePhotoResolutions, id: \.self) { Text($0.label).tag($0) }
                     }
                 } header: { Text("Фото · HEIC") } footer: {
-                    Text("Фото сохраняются без LUT. 12 МП снимаются быстрее; 48 МП доступны на поддерживаемой камере. Качество обработки выбирается автоматически.")
+                    Text("Родной HEIC iPhone с приоритетом качества, без повторного сжатия и LUT. 12 МП снимаются быстрее; 48 МП доступны на поддерживаемой камере.")
                 }
                 Section("Фокус и видоискатель") {
                     Toggle("Ручной фокус", isOn: Binding(get: { engine.manualFocus != nil }, set: { engine.setManualFocus($0 ? 0.5 : nil) }))
+                        .disabled(!engine.supportsManualFocus)
                     if engine.manualFocus != nil {
                         HStack {
                             Image(systemName: "camera.macro")

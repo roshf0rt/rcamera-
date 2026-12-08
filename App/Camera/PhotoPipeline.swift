@@ -125,6 +125,21 @@ enum PhotoPipeline {
         return encode(image, rawExposureOffset: 0)
     }
 
+    /// Keep Apple's encoded photo byte for byte, including its color profile, metadata and auxiliary
+    /// images. AVCapturePhotoOutput has already set orientation/mirroring. Only decode a small thumbnail.
+    static func native(_ data: Data?) -> Developed? {
+        guard let data, let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 480,
+                kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary),
+              let jpeg = UIImage(cgImage: thumbnail).jpegData(compressionQuality: 0.8)
+        else { return nil }
+        return Developed(heic: data, thumbnail: jpeg, rawExposureOffset: 0)
+    }
+
     private static func encode(_ image: CIImage, rawExposureOffset: Double) -> Developed? {
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         // 10-bit HEIC keeps the half-float grade's gradations; 8 bits is the fallback.

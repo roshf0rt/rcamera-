@@ -28,6 +28,7 @@ final class AppModel {
     @ObservationIgnored private let presetLibrary: PresetLibrary
     @ObservationIgnored private let captureStore: CaptureStore
     @ObservationIgnored private let settingsStore: SettingsStore
+    @ObservationIgnored private let settingsQueue = DispatchQueue(label: "rwater.settings", qos: .utility)
     @ObservationIgnored private var lookCache: [String: FilmLook] = [:]
     @ObservationIgnored private var arriPairTasks: [LUTSlot: Task<ArriLook.Pair?, Never>] = [:]
 
@@ -235,7 +236,13 @@ final class AppModel {
             || updated.halationLevel != settings.halationLevel
             || updated.appleLog2 != settings.appleLog2
         settings = updated
+        #if RWATER
+        let store = settingsStore
+        let snapshot = updated
+        settingsQueue.async { try? store.save(snapshot) }
+        #else
         try? settingsStore.save(updated)
+        #endif
         engine.update(settings: updated)
         syncCameraControls()
         if togglesChanged { pushLooks() }
@@ -419,13 +426,17 @@ final class AppModel {
 
     /// Loads every preset's photo look in the background, so the first switch to each is instant too.
     func prepareLooks() async {
+        #if RWATER
+        // Only Natural is used by the camera. Editor LUTs are resolved lazily when selected.
+        if let natural = presets.first(where: { $0.id == "video-natural" }) {
+            _ = await baseLook(for: natural, slot: .video)
+            _ = await baseLook(for: natural, slot: .appleLog)
+        }
+        #else
         for preset in presets {
             _ = await baseLook(for: preset)
-            #if RWATER
-            _ = await baseLook(for: preset, slot: .video)
-            _ = await baseLook(for: preset, slot: .appleLog)
-            #endif
         }
+        #endif
     }
 
     /// The preset's look with grain and halation at the given levels, as on the camera screen.
@@ -559,7 +570,7 @@ final class AppModel {
             let place = saveLocation ? await location.currentPlaceName() : nil
             #if RWATER
             let developed = await Task.detached(priority: .userInitiated) {
-                PhotoPipeline.plain(raw: nil, processed: photo.processed, mirror: photo.mirror, orientation: photo.orientation)
+                PhotoPipeline.native(photo.processed)
             }.value
             #else
             let look = await cameraLook(for: preset, slot: .photo)
@@ -600,11 +611,26 @@ final class AppModel {
                 crossover: preset.id == ArriLook.presetID ? preset.adjustments.crossover : nil
             )
             do {
+                #if RWATER
+                let processedURL = captureStore.url(.processed, for: record.id)
+                let originalURL = captureStore.url(.original, for: record.id)
+                let thumbnailURL = captureStore.url(.thumbnail, for: record.id)
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.createDirectory(at: processedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try developed.heic.write(to: processedURL, options: .atomic)
+                    // The initial processed photo equals the original. A hard link saves a second write;
+                    // future edits use atomic replacement, leaving the original inode untouched.
+                    do { try FileManager.default.linkItem(at: processedURL, to: originalURL) }
+                    catch { try developed.heic.write(to: originalURL, options: .atomic) }
+                    try developed.thumbnail.write(to: thumbnailURL, options: .atomic)
+                }.value
+                #else
                 try captureStore.write(developed.heic, as: .processed, for: record.id)
                 try captureStore.write(developed.thumbnail, as: .thumbnail, for: record.id)
                 if hasRAW, let raw = photo.raw { try captureStore.write(raw, as: .rawDNG, for: record.id) }
                 // The camera's image before the preset: lets the photo be redeveloped without RAW, or after it expires.
                 if let original = photo.processed { try captureStore.write(original, as: .original, for: record.id) }
+                #endif
                 try captureStore.add(record)
                 captures = captureStore.records
                 // The photo is developed and kept.

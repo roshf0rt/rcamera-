@@ -13,6 +13,7 @@ struct UnderwaterView: View {
     @State private var focusPoint: CGPoint?
     @State private var pinchStart: Double?
     @State private var blink = false
+    @Namespace private var modeSelection
 
     private var active: Bool { scenePhase == .active && !showSettings && !showGallery }
     private var busy: Bool { model.engine.isPreparing || model.engine.isConfiguring }
@@ -27,7 +28,9 @@ struct UnderwaterView: View {
                 Color.black.ignoresSafeArea()
                 viewfinder(engine: engine)
                     .frame(width: geo.size.width, height: height)
+                    .clipped()
                     .position(x: geo.size.width / 2, y: y)
+                    .animation(.smooth(duration: 0.26), value: engine.mode)
                 VStack(spacing: 0) {
                     topBar(engine: engine)
                     if showExposure { exposureControl(engine: engine).padding(.horizontal, 28).padding(.top, 8) }
@@ -41,7 +44,10 @@ struct UnderwaterView: View {
                 }
                 zoomControl(engine: engine)
                     .position(x: geo.size.width / 2, y: min(y + height / 2 - (showZoom ? 50 : 30), geo.size.height - footer - 30))
-                if busy { ProgressView().tint(.white).allowsHitTesting(false) }
+                    .animation(.smooth(duration: 0.26), value: engine.mode)
+                if engine.isPreparing || engine.showsSwitchBlur {
+                    ProgressView().tint(.white).allowsHitTesting(false).transition(.opacity)
+                }
                 if engine.access == .denied { accessDenied }
             }
         }
@@ -73,6 +79,11 @@ struct UnderwaterView: View {
             if capturing { blink = true; withAnimation(.easeOut(duration: 0.18)) { blink = false } }
         }
         .onChange(of: engine.mode) { _, _ in showExposure = false; showZoom = false }
+        .task(id: focusPoint.map { "\($0.x)|\($0.y)" }) {
+            guard focusPoint != nil else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            if !Task.isCancelled { withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil } }
+        }
     }
 
     private func activate() async {
@@ -87,12 +98,13 @@ struct UnderwaterView: View {
         GeometryReader { geo in
             ZStack {
                 ViewfinderLayerView(layer: engine.displayLayer)
-                if engine.showsSwitchBlur { Color.black.opacity(0.3).background(.ultraThinMaterial) }
+                if engine.showsSwitchBlur { Color.black.opacity(0.15).background(.ultraThinMaterial).transition(.opacity) }
                 if model.settings.isGridEnabled { GridOverlay().allowsHitTesting(false) }
-                if let focusPoint { FocusMarker().position(focusPoint).allowsHitTesting(false) }
+                if let focusPoint { FocusMarker().position(focusPoint).allowsHitTesting(false).transition(.opacity) }
                 Color.black.opacity(blink ? 0.7 : 0).allowsHitTesting(false)
             }
             .contentShape(Rectangle())
+            .animation(.easeInOut(duration: 0.18), value: engine.showsSwitchBlur)
             .gesture(SpatialTapGesture().onEnded { value in
                 guard !busy else { return }
                 focusPoint = value.location
@@ -118,6 +130,7 @@ struct UnderwaterView: View {
                 .accessibilityLabel("Настройки")
             if model.housing.isConnected { Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)) }
             if engine.isAELocked { Text("AE/AF LOCK").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent) }
+            else if engine.manualFocus != nil { Text("MF").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent) }
             Spacer(minLength: 0)
             if engine.isRecording {
                 Text(Self.time(engine.recordingSeconds)).font(.system(size: 18, weight: .medium, design: .monospaced))
@@ -171,7 +184,7 @@ struct UnderwaterView: View {
             }
             .padding(.horizontal, 4).background(.black.opacity(0.45), in: Capsule())
         }
-        .disabled(busy || engine.isCapturing)
+        .disabled(engine.isPreparing)
     }
 
     private func footerView(engine: CameraEngine) -> some View {
@@ -217,8 +230,14 @@ struct UnderwaterView: View {
     private func mode(_ value: CaptureMode, title: String, engine: CameraEngine) -> some View {
         Button { Haptics.selection(); engine.selectMode(value) } label: {
             Text(title).font(.system(size: 13, weight: .semibold)).tracking(1)
-                .foregroundStyle(engine.mode == value ? Theme.accent : .white).frame(height: 36)
-        }.buttonStyle(.plain)
+                .foregroundStyle(engine.mode == value ? Theme.accent : .white.opacity(0.8)).frame(height: 36)
+                .overlay(alignment: .bottom) {
+                    if engine.mode == value {
+                        Capsule().fill(Theme.accent).frame(width: 14, height: 2)
+                            .matchedGeometryEffect(id: "mode", in: modeSelection)
+                    }
+                }
+        }.buttonStyle(.plain).animation(.smooth(duration: 0.22), value: engine.mode)
     }
 
     private var alertBinding: Binding<Bool> {

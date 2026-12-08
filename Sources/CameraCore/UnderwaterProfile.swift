@@ -2,7 +2,7 @@ import Foundation
 
 /// RWater's small, fixed catalogue. No grain, overlays or adjustable film simulation.
 public enum UnderwaterProfile {
-    public static let revision = 2
+    public static let revision = 3
     public static let originalPreset = Preset(id: "rwater-original", name: "Original", accentIndex: 0)
     public static let looks: [(id: String, name: String)] = [
         ("video-natural", "Natural"), ("preset-3", "Clear"), ("preset-1", "JaneSu"),
@@ -16,7 +16,7 @@ public enum UnderwaterProfile {
         }
     }
 
-    /// Adopt the fast profile once, then retain the user's quality and recording choices.
+    /// Adopt defaults once, retain recording choices, and keep native photo quality and lens handoffs.
     /// Run on load and on edits: old RWater settings cannot turn AutoMotion back on.
     public static func prepare(_ settings: inout AppSettings) {
         if settings.underwaterRevision < 1 {
@@ -30,14 +30,14 @@ public enum UnderwaterProfile {
         }
         settings.underwaterRevision = revision
         settings.instantGrade = false
-        settings.photoCaptureQuality = .balanced
+        settings.photoCaptureQuality = .quality
         settings.digitalZoomStop = .x2
         settings.autoMotion = false
         settings.motionHoldsShutter = false
         settings.logETTR = 0
         settings.appleLog2 = false
         settings.capturesRAW = false
-        settings.separateCameras = true
+        settings.separateCameras = false
         settings.autoMacro = false
         settings.grainLevel = .off
         settings.halationLevel = .off
@@ -60,9 +60,20 @@ public enum UnderwaterProfile {
         if !looks.contains(where: { $0.id == settings.selectedPresetID }) {
             settings.selectedPresetID = looks[0].id
         }
-        if settings.photoResolution == .mp48, settings.photoCaptureQuality == .speed {
-            settings.photoCaptureQuality = .balanced
+    }
+
+    /// Keep the native multi-lens camera whenever it can satisfy the requested capture, so lens changes
+    /// do not replace the session input. Fall back only for a real capability gap (Log, FPS, or 48 MP).
+    public static func needsPhysicalCamera(mode: CaptureMode, format: VideoFormat, appleLog: Bool,
+                                           photoResolution: PhotoResolution, virtualFormats: [FormatDescriptor]) -> Bool {
+        guard !virtualFormats.isEmpty else { return true }
+        let photo = FormatChooser.photoFormat(virtualFormats, maxPixels: mode == .photo ? photoResolution.pixelLimit : FormatChooser.preferredPhotoPixels)
+        if mode == .photo {
+            guard let photo else { return true }
+            return photoResolution == .mp48 && photo.maxPhotoPixels < 30_000_000
         }
+        guard let choice = FormatChooser.videoFormat(virtualFormats, width: format.width, fps: format.fps, appleLog: appleLog, photo: photo) else { return true }
+        return appleLog && !choice.appleLog
     }
 
     /// Preserve a supported choice; otherwise prefer a lower available frame rate.

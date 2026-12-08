@@ -101,10 +101,15 @@ final class CameraEngine {
     @ObservationIgnored private var portraitAngles: [String: CGFloat] = [:]
 
     private(set) var availablePhotoResolutions: [PhotoResolution] = [.mp12]
+    private(set) var supportsManualFocus = false
     @ObservationIgnored private var maximumDigitalZoom = 30.0
+    @ObservationIgnored private var nativeZoomRange: ClosedRange<Double> = 1 ... 30
     var zoomRange: ClosedRange<Double> {
-        let factor = ZoomStop(lens: lens, label: "").factor(focalLengths: focalLengths)
-        let low = isRecording || lens == .front ? factor : (zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1)
+        #if RWATER
+        if !isSingleCamera || lens == .front { return nativeZoomRange }
+        #endif
+        let factor = zoomValue(ZoomStop(lens: lens, label: ""))
+        let low = isRecording || lens == .front ? factor : (zoomStops.map { zoomValue($0) }.min() ?? 1)
         let high = isRecording || focalLengths.count <= 1 ? min(Self.maxZoom, factor * maximumDigitalZoom) : Self.maxZoom
         return low ... max(low, high)
     }
@@ -120,6 +125,8 @@ final class CameraEngine {
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var startRequested = false
     @ObservationIgnored private var lifecycleGeneration = 0
+    private enum ZoomIntent { case stop(ZoomStop), continuous(Double) }
+    @ObservationIgnored private var pendingZoomIntent: ZoomIntent?
     var isReady: Bool { isRunning && !isPreparing }
     #endif
 
@@ -147,7 +154,7 @@ final class CameraEngine {
             isPreparing = false
             if startRequested, !isRunning, generation != lifecycleGeneration {
                 Task { await self.start() }
-            } else { drainCaptureIntents() }
+            } else { drainZoomIntent(); drainCaptureIntents() }
         }
         #endif
         guard await controller.requestVideoAccess() else {
@@ -180,6 +187,7 @@ final class CameraEngine {
         startRequested = false
         isRunning = false
         captureIntents.clear()
+        pendingZoomIntent = nil
         configurationPending = false
         reconfigurationTask?.cancel()
         recordingWatchdog?.cancel()
@@ -303,7 +311,7 @@ final class CameraEngine {
         switch action {
         case .zoomIn, .zoomOut:
             guard lens != .front else { return }
-            let lowest = zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1
+            let lowest = zoomStops.map { zoomValue($0) }.min() ?? 1
             setContinuousZoom(HousingRemote.zoom(absoluteZoom, action, factor: factor, range: lowest ... Self.maxZoom))
         case .flipCamera:
             guard !isRecording else {
@@ -338,11 +346,20 @@ final class CameraEngine {
 
     func selectZoom(_ stop: ZoomStop) {
         #if RWATER
-        guard !isCapturing, !isPreparing, !isConfiguring else { return }
+        guard !isCapturing, !isPreparing, !isConfiguring else { pendingZoomIntent = .stop(stop); return }
+        if !isSingleCamera, lens != .front, stop.lens != .front {
+            let previous = digitalZoom
+            digitalZoom = stop.digitalZoom
+            if stop.lens != lens, !send(.updateZoomLens(stop.lens)) { digitalZoom = previous; return }
+            controller.setZoom(lens: stop.lens, digital: digitalZoom, move: .glide)
+            zoomFactor = digitalZoom
+            updateZoomReading()
+            return
+        }
         #endif
         #if RWATER
         if isRecording, stop.lens != lens {
-            let target = stop.factor(focalLengths: focalLengths)
+            let target = zoomValue(stop)
             if target < zoomRange.lowerBound { showNotice("Stop recording to switch to a wider lens.") }
             else { setContinuousZoom(target) }
             return
@@ -362,6 +379,12 @@ final class CameraEngine {
                 digitalZoom = previousZoom
                 return
             }
+            #if RWATER
+            // applyConfig sets the new camera's zoom; never ramp the previous camera before the input swap.
+            zoomFactor = digitalZoom
+            updateZoomReading()
+            return
+            #endif
         }
         // The back cameras are one virtual device, so changing lens is only a zoom change. Apply it at once
         // instead of waiting for the session to be reconfigured.
@@ -372,16 +395,24 @@ final class CameraEngine {
 
     /// The zoom in the chips' units (the wide lens is 1), what the lens in use and its digital zoom make.
     var absoluteZoom: Double {
-        ZoomStop(lens: lens, digitalZoom: digitalZoom, label: "").factor(focalLengths: focalLengths)
+        zoomValue(ZoomStop(lens: lens, digitalZoom: digitalZoom, label: ""))
+    }
+
+    private func zoomValue(_ stop: ZoomStop) -> Double {
+        #if RWATER
+        return stop.factor(focalLengths: focalLengths, normalize: false)
+        #else
+        return stop.factor(focalLengths: focalLengths)
+        #endif
     }
 
     /// A pinch sets the zoom in the chips' units. The digital zoom on the lens in use follows, and the
     /// camera switches lenses itself where the zoom passes them, so the chips show the value as it goes.
     func setContinuousZoom(_ zoom: Double) {
         #if RWATER
-        guard !isCapturing, !isPreparing, !isConfiguring else { return }
+        guard !isCapturing, !isPreparing, !isConfiguring else { pendingZoomIntent = .continuous(zoom); return }
         #endif
-        let lowest = zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1
+        let lowest = zoomStops.map { zoomValue($0) }.min() ?? 1
         #if RWATER
         let target = min(max(zoom, zoomRange.lowerBound), zoomRange.upperBound)
         #else
@@ -390,15 +421,22 @@ final class CameraEngine {
         // On a single camera nothing hands the lenses over, so a pinch swaps to the lens the zoom has reached (not
         // while recording: swapping cameras would stall the recording).
         if isSingleCamera, !isRecording, lens != .front, let next = lensReached(by: target), next != lens {
-            digitalZoom = target / ZoomStop(lens: next, label: "").factor(focalLengths: focalLengths)
+            digitalZoom = target / zoomValue(ZoomStop(lens: next, label: ""))
             zoomFactor = digitalZoom
             if send(.switchDevice(next)) {
+                #if !RWATER
                 controller.setZoom(lens: next, digital: digitalZoom, move: .jump)
+                #endif
                 updateZoomReading()
                 return
             }
         }
-        let lensFactor = ZoomStop(lens: lens, label: "").factor(focalLengths: focalLengths)
+        #if RWATER
+        if !isSingleCamera, lens != .front, let next = lensReached(by: target), next != lens {
+            guard send(.updateZoomLens(next)) else { return }
+        }
+        #endif
+        let lensFactor = zoomValue(ZoomStop(lens: lens, label: ""))
         digitalZoom = min(target / lensFactor, maximumDigitalZoom)
         zoomFactor = digitalZoom
         controller.setZoom(lens: lens, digital: digitalZoom, move: .follow)
@@ -409,7 +447,7 @@ final class CameraEngine {
     /// lens's own zoom does not swap back and forth. Nil when the current lens already fits.
     private func lensReached(by zoom: Double) -> LensID? {
         let lenses = focalLengths.keys.filter { $0 != .front }
-        let factor: (LensID) -> Double = { ZoomStop(lens: $0, label: "").factor(focalLengths: self.focalLengths) }
+        let factor: (LensID) -> Double = { self.zoomValue(ZoomStop(lens: $0, label: "")) }
         let current = factor(lens)
         if zoom < current - 0.04 {
             return lenses.filter { factor($0) <= zoom + 0.001 }.max { factor($0) < factor($1) } ?? lenses.min { factor($0) < factor($1) }
@@ -421,7 +459,11 @@ final class CameraEngine {
     private static let maxZoom = 30.0
 
     private func updateZoomReading() {
+        #if RWATER
+        zoomReading = ZoomStop.reading(zoom: absoluteZoom, stops: zoomStops, focalLengths: focalLengths, normalize: false)
+        #else
         zoomReading = ZoomStop.reading(zoom: absoluteZoom, stops: zoomStops, focalLengths: focalLengths)
+        #endif
     }
 
     func flipCamera() {
@@ -450,12 +492,26 @@ final class CameraEngine {
     func focusInternals() -> [String] { controller.focusInternals() }
 
     func setManualFocus(_ position: Double?) {
+        #if RWATER
+        guard position == nil || supportsManualFocus else { showNotice("Ручной фокус недоступен на этой камере."); return }
+        guard !isRecording || manualFocus == nil else {
+            showNotice("Остановите запись, чтобы сменить ручной фокус.")
+            return
+        }
+        let changesRouting = (manualFocus == nil) != (position == nil)
+        #endif
         manualFocus = position.map { min(max($0, 0), 1) }
         controller.setManualFocus(manualFocus.map { Float($0) })
+        #if RWATER
+        if changesRouting { refreshConfiguration() }
+        #endif
     }
 
     /// `point` is normalized (0...1, origin top-left) inside the visible, cropped viewfinder.
     func focus(atNormalized point: CGPoint) {
+        #if RWATER
+        guard manualFocus == nil else { return }
+        #endif
         guard let geometry = controller.hub.currentGeometry else { return }
         var x = point.x
         if mirrorsOutput { x = 1 - x }
@@ -536,6 +592,16 @@ final class CameraEngine {
     }
 
     #if RWATER
+    private func drainZoomIntent() {
+        guard isRunning, !isPreparing, !isConfiguring, !isCapturing, reconfigurationTask == nil,
+              let intent = pendingZoomIntent else { return }
+        pendingZoomIntent = nil
+        switch intent {
+        case .stop(let stop): selectZoom(stop)
+        case .continuous(let target): setContinuousZoom(target)
+        }
+    }
+
     private func drainCaptureIntents() {
         guard isRunning, !isPreparing, reconfigurationTask == nil,
               let action = captureIntents.next(mode: mode, phase: phase, capturing: isCapturing) else { return }
@@ -565,6 +631,7 @@ final class CameraEngine {
                 isConfiguring = false
                 if generation == lifecycleGeneration {
                     send(.reconfigurationSessionDidFinish)
+                    drainZoomIntent()
                     drainCaptureIntents()
                 }
             }
@@ -615,6 +682,11 @@ final class CameraEngine {
     @discardableResult
     private func applyConfig() async -> CaptureSessionController.DeviceInfo {
         appleLogRequested = wantsAppleLog
+        #if RWATER
+        let separateCameras = settings.separateCameras || manualFocus != nil
+        #else
+        let separateCameras = settings.separateCameras
+        #endif
         let config = CaptureSessionController.Config(
             lens: machine.configuration.lens,
             mode: machine.configuration.mode,
@@ -628,7 +700,7 @@ final class CameraEngine {
             rawFormat: settings.rawFormat,
             photoResolution: settings.photoResolution,
             motion: settings.autoMotion && machine.configuration.mode == .video,
-            separateCameras: settings.separateCameras,
+            separateCameras: separateCameras,
             autoMacro: settings.autoMacro
         )
         let info = await controller.apply(config)
@@ -641,6 +713,11 @@ final class CameraEngine {
         #endif
         isSingleCamera = info.singleCamera
         maximumDigitalZoom = info.maxDigitalZoom
+        if let range = info.zoomRange { nativeZoomRange = range }
+        supportsManualFocus = info.supportsManualFocus
+        #if RWATER
+        if !supportsManualFocus, manualFocus != nil { manualFocus = nil; controller.setManualFocus(nil) }
+        #endif
         availablePhotoResolutions = info.supports48MP ? [.mp12, .mp48] : [.mp12]
         #if RWATER
         digitalZoom = min(digitalZoom, maximumDigitalZoom)
@@ -729,7 +806,7 @@ final class CameraEngine {
             return
         }
         #if RWATER
-        zoomStops = ZoomStop.photoStops(focalLengths: focalLengths, digital: .x2)
+        zoomStops = ZoomStop.photoStops(focalLengths: focalLengths, digital: .x2, normalize: false)
         #else
         zoomStops = mode == .photo
             ? ZoomStop.photoStops(focalLengths: focalLengths, digital: settings.digitalZoomStop)
@@ -792,15 +869,17 @@ final class CameraEngine {
         let heldAs = deviceOrientation
         #if RWATER
         let quality: PhotoCaptureQuality? = settings.photoCaptureQuality
+        let nativeOrientation: DeviceOrientation? = heldAs
         #else
         let quality: PhotoCaptureQuality? = nil
+        let nativeOrientation: DeviceOrientation? = nil
         #endif
-        controller.capturePhoto(flash: settings.flash, wantsRAW: settings.capturesRAW, rawFormat: settings.rawFormat, quality: quality) { [weak self] outcome in
+        controller.capturePhoto(flash: settings.flash, wantsRAW: settings.capturesRAW, rawFormat: settings.rawFormat, quality: quality, nativeOrientation: nativeOrientation, mirror: mirror) { [weak self] outcome in
             Task { @MainActor in
                 guard let self else { return }
                 self.isCapturing = false
                 #if RWATER
-                defer { self.drainCaptureIntents() }
+                defer { self.drainZoomIntent(); self.drainCaptureIntents() }
                 #endif
                 if outcome.raw == nil, outcome.processed == nil {
                     self.message = outcome.error?.localizedDescription ?? "The photo could not be captured."
@@ -810,9 +889,9 @@ final class CameraEngine {
                     raw: outcome.raw,
                     processed: outcome.processed,
                     aspect: aspect,
-                    mirror: mirror,
+                    mirror: nativeOrientation == nil ? mirror : false,
                     date: Date(),
-                    orientation: heldAs
+                    orientation: nativeOrientation == nil ? heldAs : .portrait
                 ))
                 if let note = outcome.rawNote { self.message = "RAW not saved: \(note)" }
             }
@@ -875,7 +954,12 @@ final class CameraEngine {
         recordingSeconds = 0
         recordingStart = Date()
         recordingTimer?.invalidate()
-        recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        #if RWATER
+        let timerInterval = 1.0
+        #else
+        let timerInterval = 0.2
+        #endif
+        recordingTimer = Timer.scheduledTimer(withTimeInterval: timerInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let start = self.recordingStart else { return }
                 self.recordingSeconds = Date().timeIntervalSince(start)

@@ -56,6 +56,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var effectiveFormat: VideoFormat?
         var maxDigitalZoom = 30.0
         var supports48MP = false
+        var zoomRange: ClosedRange<Double>?
+        var supportsManualFocus = false
     }
 
     struct PhotoOutcome: @unchecked Sendable {
@@ -97,6 +99,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// Zoom factor of the virtual device at which each lens takes over. 1 is the widest lens.
     private var lensZoomFactors: [LensID: Double] = [.wide: 1]
     private var photoDelegates: [Int64: PhotoCaptureDelegate] = [:]
+    private let zoomLock = NSLock()
+    private var pendingZoom: (lens: LensID, digital: Double, move: ZoomMove)?
+    private var zoomScheduled = false
 
     /// One list the Camera Control button can scroll through, e.g. the presets.
     struct ControlPicker: @unchecked Sendable {
@@ -274,11 +279,22 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // Bayer RAW photos come from one camera at a time: the lens asked for, on its own. So does video with AutoMotion:
         // the combined back camera takes no custom exposure (Apple's documentation says so for the triple camera), so
         // shutter and ISO can only be set on a single camera.
+        #if RWATER
+        let combined = backDevice()
+        let physicalRequired = UnderwaterProfile.needsPhysicalCamera(
+            mode: config.mode, format: config.format, appleLog: config.appleLog,
+            photoResolution: config.photoResolution,
+            virtualFormats: combined?.isVirtualDevice == true ? Self.describe(combined!.formats) : []
+        )
+        #else
+        let physicalRequired = false
+        #endif
         let singleCamera = position == .back && (
             (config.mode == .photo && config.wantsRAW && config.rawFormat == .bayer)
                 || (config.mode == .video && config.motion)
                 // Separate cameras by choice.
                 || config.separateCameras
+                || physicalRequired
         )
         let wanted = self.device(for: position, highFrameRate: highFrameRate, physicalLens: singleCamera ? config.lens : nil)
         let needsInput = videoInput == nil || currentPosition != position || currentHighFrameRate != highFrameRate
@@ -342,7 +358,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             #if !RWATER
             if #available(iOS 18.0, *) { installControls(device: device) }
             #endif
+            #if RWATER
+            configureSingleCameraFocus(device)
+            #else
             if config.separateCameras { configureSingleCameraFocus(device) }
+            #endif
             session.commitConfiguration()
             // 10-bit Y'CbCr keeps Apple Log precise. The list of pixel formats is only valid after the commit.
             setPixelFormat(tenBit: formatPlan.appleLog)
@@ -383,6 +403,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // Rates come from the camera in use and, on the back, from the main camera alone, which is where
         // 120 and 240 fps live.
         var described = Self.describe(device.formats)
+        #if RWATER
+        // A virtual camera may lack high-FPS or 48 MP formats available on its selected physical lens.
+        let physical = position == .back ? self.device(for: position, physicalLens: config.lens) : nil
+        if device.isVirtualDevice, let physical { described += Self.describe(physical.formats) }
+        #endif
         #if !RWATER
         if position == .back, let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), wide != device {
             described += Self.describe(wide.formats)
@@ -393,8 +418,24 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         #else
         let candidates = [24, 30, 60, 120, 240]
         #endif
+        let focals = focalLengths()
+        #if RWATER
+        let lensFactor = ZoomStop(lens: config.lens, label: "").factor(focalLengths: focals, normalize: false)
+        #else
+        let lensFactor = ZoomStop(lens: config.lens, label: "").factor(focalLengths: focals)
+        #endif
+        let zoomScale = device.isVirtualDevice ? 1 / (lensZoomFactors[.wide] ?? 1) : (position == .front ? 1 : lensFactor)
+        let minZoom = Double(device.minAvailableVideoZoomFactor) * zoomScale
+        let maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 30)) * zoomScale
+        #if RWATER
+        let photoFormats = device.formats + (physical?.formats ?? [])
+        let supportsManualFocus = (physical ?? device).isLockingFocusWithCustomLensPositionSupported
+        #else
+        let photoFormats = device.formats
+        let supportsManualFocus = device.isLockingFocusWithCustomLensPositionSupported
+        #endif
         return DeviceInfo(
-            focalLengths: focalLengths(),
+            focalLengths: focals,
             rawAvailable: !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty,
             appleLogActive: formatPlan.appleLog,
             appleLog2Active: formatPlan.appleLog && activeAppleLog2,
@@ -404,7 +445,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             singleCamera: position == .back && !device.isVirtualDevice,
             effectiveFormat: config.mode == .video ? config.format : nil,
             maxDigitalZoom: Double(device.maxAvailableVideoZoomFactor),
-            supports48MP: device.formats.contains { $0.supportedMaxPhotoDimensions.contains { Int($0.width) * Int($0.height) > 30_000_000 } }
+            supports48MP: photoFormats.contains { $0.supportedMaxPhotoDimensions.contains { Int($0.width) * Int($0.height) > 30_000_000 } },
+            zoomRange: minZoom ... max(minZoom, maxZoom),
+            supportsManualFocus: supportsManualFocus
         )
     }
 
@@ -955,6 +998,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             recordOutput.alwaysDiscardsLateVideoFrames = false
         }
         hub.setRecordOutput(hasRecordOutput ? recordOutput : nil)
+        configureOutputDimensions()
     }
 
     /// Whether the recording has a video output of its own. Past 60 fps it does not: two outputs at 4K 120 fps are
@@ -971,6 +1015,18 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
         hasRecordOutput = separate
         hub.setRecordOutput(separate ? recordOutput : nil)
+        configureOutputDimensions()
+    }
+
+    /// The ISP scales only the viewfinder. The recording output always delivers the full chosen format;
+    /// a single-output fallback also stays full resolution, since those frames become the recording.
+    private func configureOutputDimensions() {
+        #if RWATER
+        for output in [previewOutput, recordOutput] {
+            output.automaticallyConfiguresOutputBufferDimensions = false
+            output.deliversPreviewSizedOutputBuffers = output === previewOutput && hasRecordOutput
+        }
+        #endif
     }
 
     private func swapInput(to device: AVCaptureDevice, position: AVCaptureDevice.Position) {
@@ -1051,7 +1107,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// `lean` keeps the photo output to its smallest size, without ProRAW, for video formats that need the camera's whole budget.
     private func configurePhotoOutput(device: AVCaptureDevice, resolution: PhotoResolution, rawFormat: RAWFormat, wantsRAW: Bool, lean: Bool = false) {
         #if RWATER
-        photoOutput.maxPhotoQualityPrioritization = .quality
+        if photoOutput.maxPhotoQualityPrioritization != .quality { photoOutput.maxPhotoQualityPrioritization = .quality }
+        if photoOutput.isZeroShutterLagSupported, photoOutput.isZeroShutterLagEnabled == lean {
+            photoOutput.isZeroShutterLagEnabled = !lean
+        }
+        if photoOutput.isResponsiveCaptureSupported, photoOutput.isResponsiveCaptureEnabled == lean {
+            photoOutput.isResponsiveCaptureEnabled = !lean
+        }
         #endif
         let dimensions = device.activeFormat.supportedMaxPhotoDimensions
         // Bayer RAW is the sensor's plain 12 MP frame and only a single camera offers it: the combined back camera
@@ -1251,7 +1313,26 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     /// Switches lens or zooms. With the virtual device this is only a zoom change, so it is instant.
     func setZoom(lens: LensID, digital: Double, move: ZoomMove = .jump) {
+        #if RWATER
+        // A pinch/held housing key can outpace a session reconfiguration. Keep one latest target,
+        // instead of replaying every stale zoom command after the session queue becomes free.
+        zoomLock.lock()
+        pendingZoom = (lens, digital, move)
+        let needsScheduling = !zoomScheduled
+        zoomScheduled = true
+        zoomLock.unlock()
+        guard needsScheduling else { return }
+        #endif
         sessionQueue.async {
+            #if RWATER
+            self.zoomLock.lock()
+            let request = self.pendingZoom
+            self.pendingZoom = nil
+            self.zoomScheduled = false
+            self.zoomLock.unlock()
+            guard let request else { return }
+            let (lens, digital, move) = request
+            #endif
             guard let device = self.videoInput?.device else { return }
             // Setting or ramping the zoom of a device that is not locked raises an exception, so a failed lock ends it here.
             guard (try? device.lockForConfiguration()) != nil else { return }
@@ -1409,7 +1490,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     // MARK: Photo
 
-    func capturePhoto(flash: FlashMode, wantsRAW: Bool, rawFormat: RAWFormat, quality: PhotoCaptureQuality? = nil, completion: @escaping @Sendable (PhotoOutcome) -> Void) {
+    func capturePhoto(flash: FlashMode, wantsRAW: Bool, rawFormat: RAWFormat, quality: PhotoCaptureQuality? = nil, nativeOrientation: DeviceOrientation? = nil, mirror: Bool = false, completion: @escaping @Sendable (PhotoOutcome) -> Void) {
         sessionQueue.async {
             let codec: AVVideoCodecType = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
             let settings: AVCapturePhotoSettings
@@ -1447,7 +1528,16 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             if self.photoOutput.supportedFlashModes.contains(flashMode) { settings.flashMode = flashMode }
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
 
-            if let connection = self.photoOutput.connection(with: .video) { self.rotate(connection) }
+            if let connection = self.photoOutput.connection(with: .video) {
+                if let nativeOrientation {
+                    let angle = CGFloat(nativeOrientation.captureRotation(portraitAngle: Double(self.portraitAngle)))
+                    if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+                    if connection.isVideoMirroringSupported {
+                        connection.automaticallyAdjustsVideoMirroring = false
+                        connection.isVideoMirrored = mirror
+                    }
+                } else { self.rotate(connection) }
+            }
 
             let id = settings.uniqueID
             let rawSkipped = skipped

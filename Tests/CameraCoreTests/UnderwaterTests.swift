@@ -12,7 +12,8 @@ final class UnderwaterSettingsTests: XCTestCase {
         XCTAssertFalse(settings.capturesRAW)
         XCTAssertEqual(settings.videoFormat, .hd1080p30)
         XCTAssertEqual(settings.selectedPresetID, "video-natural")
-        XCTAssertTrue(settings.separateCameras, "same physical camera in both modes")
+        XCTAssertFalse(settings.separateCameras, "use native virtual-camera handoffs instead of replacing inputs")
+        XCTAssertEqual(settings.photoCaptureQuality, .quality)
         XCTAssertEqual(settings.photoResolution, .mp12)
         XCTAssertTrue(settings.housingKeys)
         XCTAssertTrue(settings.volumeShutter)
@@ -36,7 +37,7 @@ final class UnderwaterSettingsTests: XCTestCase {
         XCTAssertEqual(loaded.videoResolution, .uhd4K)
         XCTAssertEqual(loaded.videoFPS, 60)
         XCTAssertEqual(loaded.videoBitrate, .mbps100)
-        XCTAssertEqual(loaded.photoCaptureQuality, .balanced, "photo processing is automatic in the simplified camera")
+        XCTAssertEqual(loaded.photoCaptureQuality, .quality, "native photo processing favors quality")
         XCTAssertTrue(loaded.appleLogVideo)
         XCTAssertFalse(loaded.instantGrade)
         XCTAssertFalse(loaded.autoMotion)
@@ -67,7 +68,7 @@ final class UnderwaterSettingsTests: XCTestCase {
         settings.photoResolution = .mp48
         settings.photoCaptureQuality = .speed
         UnderwaterProfile.prepare(&settings)
-        XCTAssertEqual(settings.photoCaptureQuality, .balanced)
+        XCTAssertEqual(settings.photoCaptureQuality, .quality)
     }
 }
 

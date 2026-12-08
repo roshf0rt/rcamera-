@@ -38,6 +38,12 @@ public enum DeviceOrientation: String, Codable, Sendable {
         }
     }
 
+    /// Let AVCapturePhotoOutput write the final orientation in its native file, without re-encoding it.
+    public func captureRotation(portraitAngle: Double) -> Double {
+        let angle = (portraitAngle - Double(quarterTurns) * 90).truncatingRemainder(dividingBy: 360)
+        return angle < 0 ? angle + 360 : angle
+    }
+
     /// How far a drag of (`dx`, `dy`) screen points, on a portrait screen, runs towards the right of the picture
     /// as the user sees it with the phone held this way. Held top-left, the user's right is down the screen;
     /// held top-right, up it. Matches `Waveform.column`.

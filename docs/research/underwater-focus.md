@@ -18,7 +18,7 @@ An underwater housing also introduces refraction, reflections and possible conde
 
 ## RWater behaviour
 
-- Continuous autofocus is selected explicitly when a physical camera/format is configured, unless the user requested manual focus or an AE/AF lock.
+- Continuous autofocus is selected explicitly when a camera/format is configured, unless the user requested manual focus or an AE/AF lock. Normal capture uses the virtual multi-lens camera for native handoffs; a capability gap or manual focus selects a physical camera. Neither path establishes a LiDAR-off state.
 - A manually selected lens position is retained in the controller and restored before queued capture is allowed; releasing the AE/AF lock respects that preference.
 - Autofocus has no near/far range restriction by default. Camera selection and disabled face-driven focus are not labelled as LiDAR deactivation.
 - RWater does not call private depth/zoom switches. No code change here claims to disable the LiDAR hardware.

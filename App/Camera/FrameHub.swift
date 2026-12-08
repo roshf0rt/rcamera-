@@ -43,7 +43,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     let displayLayer = AVSampleBufferDisplayLayer()
 
     private let queue: DispatchQueue
-    private let grader = MetalGrader.shared
+    private lazy var grader = MetalGrader.shared
     /// Used only if Metal is unavailable: crops without the look.
     private let fallbackContext = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false])
     private let lock = NSLock()
@@ -82,6 +82,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var startNotification: (() -> Void)?
     private var recordingFailure: ((Error) -> Void)?
     private var deliveredFrames = 0
+    /// Reuse the display format until pixel format, dimensions or color attachments change.
+    private var displayFormat: CMVideoFormatDescription?
 
     private let previewPool = PixelBufferPool()
     private let recordPool = PixelBufferPool()
@@ -355,6 +357,29 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             return
         }
 
+        #if RWATER
+        // Never queue stale preview frames or spend GPU time grading them. Independent recording above
+        // still receives every camera frame, even when the display is temporarily busy.
+        let renderer = displayLayer.sampleBufferRenderer
+        if renderer.status == .failed { renderer.flush() }
+        if separateRecordStream || !wantsRecording || independentRecord {
+            guard renderer.isReadyForMoreMediaData else { return }
+        }
+        if look.lutIdentity == FilmLook.identity.lutIdentity, look.grain == 0, look.halation == 0,
+           look.adjustments == .neutral, look.overlays.isEmpty, previous == nil, !mirror,
+           frameAssist == nil, !isLog {
+            let crop = aspect.cropRect(sourceWidth: CVPixelBufferGetWidth(source), sourceHeight: CVPixelBufferGetHeight(source))
+            if crop.width == CVPixelBufferGetWidth(source), crop.height == CVPixelBufferGetHeight(source) {
+                lock.lock()
+                geometry = Geometry(source: CGSize(width: crop.width, height: crop.height), crop: crop)
+                deliveredFrames += 1
+                lock.unlock()
+                display(source, at: time)
+                return
+            }
+        }
+        #endif
+
         guard let rendered = render(source, pool: previewPool, look: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror, assist: frameAssist) else { return }
         if frameAssist?.counts == true, let scopes = grader?.takeScopes(), scopes.waveform != nil || scopes.histogram != nil {
             scopesHandler?(scopes.waveform.flatMap(Self.image(of:)), scopes.histogram)
@@ -511,9 +536,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     // MARK: Display
 
     private func display(_ buffer: CVPixelBuffer, at time: CMTime) {
-        var format: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format)
-        guard let format else { return }
+        if displayFormat == nil || !CMVideoFormatDescriptionMatchesImageBuffer(displayFormat!, imageBuffer: buffer) {
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &displayFormat)
+        }
+        guard let format = displayFormat else { return }
 
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sampleBuffer: CMSampleBuffer?
@@ -538,7 +564,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed { renderer.flush() }
-        renderer.enqueue(sampleBuffer)
+        if renderer.isReadyForMoreMediaData { renderer.enqueue(sampleBuffer) }
     }
 }
 
