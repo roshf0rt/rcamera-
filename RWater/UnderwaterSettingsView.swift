@@ -1,20 +1,13 @@
 import CameraCore
 import SwiftUI
 
-/// Only settings that affect the shot, recording quality, or focusing through the housing.
 struct UnderwaterSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-
-    private var frameRates: [Int] {
-        let width = model.settings.videoResolution.size.width
-        return model.engine.frameRates[width] ?? [model.settings.videoFPS]
-    }
-
+    private var frameRates: [Int] { model.engine.frameRates[model.settings.videoResolution.size.width] ?? [model.settings.videoFPS] }
     private var estimatedSize: Int {
         let size = model.settings.videoResolution.size
-        let bitrate = model.settings.videoBitrate.bitsPerSecond(width: size.width, height: size.height, fps: model.settings.videoFPS)
-        return Int((Double(bitrate) * 60 / 8 / 1_000_000).rounded())
+        return Int(Double(model.settings.videoBitrate.bitsPerSecond(width: size.width, height: size.height, fps: model.settings.videoFPS)) * 60 / 8 / 1_000_000)
     }
 
     var body: some View {
@@ -22,65 +15,39 @@ struct UnderwaterSettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Resolution", selection: Binding(
-                        get: { model.settings.videoResolution },
-                        set: { resolution in
-                            model.updateSettings {
-                                $0.videoResolution = resolution
-                                $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: engine.frameRates[resolution.size.width] ?? [30])
-                            }
+                    Picker("Разрешение", selection: Binding(get: { model.settings.videoResolution }, set: { resolution in
+                        model.updateSettings {
+                            $0.videoResolution = resolution
+                            $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: engine.frameRates[resolution.size.width] ?? [30])
                         }
-                    )) {
-                        ForEach(VideoResolution.allCases.filter { engine.frameRates[$0.size.width]?.isEmpty != true }, id: \.self) {
-                            Text($0.label).tag($0)
-                        }
+                    })) {
+                        ForEach(VideoResolution.allCases.filter { engine.frameRates[$0.size.width]?.isEmpty != true }, id: \.self) { Text($0.label).tag($0) }
                     }
-                    Picker("Frame rate", selection: model.binding(\.videoFPS)) {
-                        ForEach(frameRates, id: \.self) { Text("\($0) fps").tag($0) }
+                    Picker("Частота кадров", selection: model.binding(\.videoFPS)) {
+                        ForEach(frameRates, id: \.self) { Text("\($0) кадр/с").tag($0) }
                     }
-                    Picker("Bitrate (HEVC)", selection: model.binding(\.videoBitrate)) {
+                    Picker("Битрейт HEVC", selection: model.binding(\.videoBitrate)) {
                         ForEach(VideoBitrate.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
-                    HStack {
-                        Text("Approx. per minute")
-                        Spacer()
-                        Text("\(estimatedSize) MB").foregroundStyle(.secondary)
-                    }
-                    Picker("Stabilization", selection: model.binding(\.videoStabilization)) {
-                        Text("Off").tag(VideoStabilization.off)
-                        Text("Standard").tag(VideoStabilization.standard)
+                    LabeledContent("Примерно за минуту", value: "\(estimatedSize) МБ")
+                    Picker("Стабилизация", selection: model.binding(\.videoStabilization)) {
+                        Text("Выкл.").tag(VideoStabilization.off)
+                        Text("Стандартная").tag(VideoStabilization.standard)
+                        Text("Cinematic").tag(VideoStabilization.cinematic)
                     }
                     Toggle("Apple Log", isOn: model.binding(\.appleLogVideo))
-                    if model.settings.appleLogVideo {
-                        Toggle("Save video with LUT", isOn: model.binding(\.instantGrade))
-                    }
-                } header: {
-                    Text("Video")
-                } footer: {
-                    Text("Auto bitrate follows resolution and frame rate. Apple Log off gives faster switching. With Log on, turn off Save video with LUT to keep a flat original; the LUT still appears in the viewfinder. Exposure is automatic.")
+                } header: { Text("Видео") } footer: {
+                    Text("Видоискатель показывает Natural в Rec.709. В файл сохраняется оригинал: SDR или Apple Log. LUT применяется при сохранении копии в редакторе. Cinematic обрезает кадр и добавляет задержку; если формат его не поддерживает, применяется стандартная стабилизация или отключается.")
                 }
-
                 Section {
-                    Picker("Resolution", selection: model.binding(\.photoResolution)) {
-                        Text("12 MP · fast").tag(PhotoResolution.mp12)
-                        Text("Maximum available").tag(PhotoResolution.mp48)
+                    Picker("Разрешение", selection: model.binding(\.photoResolution)) {
+                        ForEach(engine.availablePhotoResolutions, id: \.self) { Text($0.label).tag($0) }
                     }
-                    Picker("Capture quality", selection: model.binding(\.photoCaptureQuality)) {
-                        ForEach(PhotoCaptureQuality.allCases.filter { $0 != .speed || model.settings.photoResolution == .mp12 }, id: \.self) {
-                            Text($0.label).tag($0)
-                        }
-                    }
-                } header: {
-                    Text("Photo · HEIC")
-                } footer: {
-                    Text("12 MP and 1080p give the fastest photo/video switching. Maximum resolution uses the largest photo supported by the selected camera, up to 48 MP, and takes longer. The selected LUT is saved into photos.")
+                } header: { Text("Фото · HEIC") } footer: {
+                    Text("Фото сохраняются без LUT. 12 МП снимаются быстрее; 48 МП доступны на поддерживаемой камере. Качество обработки выбирается автоматически.")
                 }
-
-                Section("Focus & viewfinder") {
-                    Toggle("Hold focus manually", isOn: Binding(
-                        get: { engine.manualFocus != nil },
-                        set: { engine.setManualFocus($0 ? 0.5 : nil) }
-                    ))
+                Section("Фокус и видоискатель") {
+                    Toggle("Ручной фокус", isOn: Binding(get: { engine.manualFocus != nil }, set: { engine.setManualFocus($0 ? 0.5 : nil) }))
                     if engine.manualFocus != nil {
                         HStack {
                             Image(systemName: "camera.macro")
@@ -88,25 +55,17 @@ struct UnderwaterSettingsView: View {
                             Image(systemName: "mountain.2")
                         }
                     }
-                    Toggle("Grid", isOn: model.binding(\.isGridEnabled))
+                    Toggle("Сетка", isOn: model.binding(\.isGridEnabled))
                 }
-
                 Section {
-                    Label(model.housing.isConnected ? "Housing connected" : "Housing not connected", systemImage: "keyboard")
-                } header: {
-                    Text("Housing buttons")
-                } footer: {
-                    Text("Volume / Space: shutter. 1 / 2: zoom (hold to move). 4: photo, stopping video first. Return: video. 3: front/back. Pair the housing in iPhone Bluetooth settings. The screen stays awake while the camera is open.")
+                    Label(model.housing.isConnected ? "Бокс подключён" : "Бокс не подключён", systemImage: "dot.radiowaves.left.and.right")
+                } header: { Text("Кнопки бокса") } footer: {
+                    Text("Громкость / Space — затвор. 1 / 2 — плавный зум при удержании. 4 — фото, Return — видео, 3 — смена камеры. Непрерывный автофокус и автоэкспозиция включены по умолчанию.")
                 }
             }
             .disabled(engine.isRecording || engine.isPreparing || engine.isConfiguring)
-            .scrollContentBackground(.hidden)
-            .background(Color.black)
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-        }
-        .preferredColorScheme(.dark)
-        .tint(Theme.accent)
+            .navigationTitle("Настройки").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }.preferredColorScheme(.dark).tint(Theme.accent)
     }
 }

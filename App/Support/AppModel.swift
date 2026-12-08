@@ -277,7 +277,10 @@ final class AppModel {
     }
 
     func preset(id: String) -> Preset? {
-        presets.first { $0.id == id }
+        #if RWATER
+        if id == UnderwaterProfile.originalPreset.id { return UnderwaterProfile.originalPreset }
+        #endif
+        return presets.first { $0.id == id }
     }
 
     func hasLUT(_ presetID: String, slot: LUTSlot) -> Bool {
@@ -468,6 +471,15 @@ final class AppModel {
     /// Resolves the selected preset in the background, then hands it to the camera. The old look stays on
     /// screen until then, and the camera crossfades to the new one.
     private func pushLooks() {
+        #if RWATER
+        guard let natural = presets.first(where: { $0.id == "video-natural" }) else { return }
+        Task {
+            let video = await cameraLook(for: natural, slot: .video)
+            let log = await cameraLook(for: natural, slot: .appleLog)
+            engine.setLooks(CameraEngine.Looks(photo: .identity, video: video, appleLog: log))
+        }
+        return
+        #endif
         let preset = selectedPreset
         Task {
             let photo = await cameraLook(for: preset, slot: .photo)
@@ -532,7 +544,11 @@ final class AppModel {
 
     private func ingest(photo: CameraEngine.PhotoResult) {
         processingCount += 1
+        #if RWATER
+        let preset = UnderwaterProfile.originalPreset
+        #else
         let preset = selectedPreset
+        #endif
         let saveLocation = settings.savesLocation
         let keepRAW = settings.capturesRAW
         let grainLevel = settings.grainLevel
@@ -541,6 +557,11 @@ final class AppModel {
 
         Task {
             let place = saveLocation ? await location.currentPlaceName() : nil
+            #if RWATER
+            let developed = await Task.detached(priority: .userInitiated) {
+                PhotoPipeline.plain(raw: nil, processed: photo.processed, mirror: photo.mirror, orientation: photo.orientation)
+            }.value
+            #else
             let look = await cameraLook(for: preset, slot: .photo)
             let developed = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.develop(
@@ -555,6 +576,7 @@ final class AppModel {
                     orientation: photo.orientation
                 )
             }.value
+            #endif
             processingCount -= 1
             guard let developed else {
                 alert = "The photo could not be processed."
@@ -604,7 +626,11 @@ final class AppModel {
     }
 
     private func ingest(videoAt tempURL: URL, keepsLog: Bool, log2: Bool = false) {
+        #if RWATER
+        let preset = UnderwaterProfile.originalPreset
+        #else
         let preset = selectedPreset
+        #endif
         let saveLocation = settings.savesLocation
         let grain = settings.grainLevel
         let halation = settings.halationLevel
@@ -649,11 +675,13 @@ final class AppModel {
         captureStore.fileExists(.processedVideo, for: record.id)
     }
 
-    /// The look a Log video is graded with: the preset's Apple Log look, with grain and halation at the given levels.
-    func videoDevelopLook(presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil, log2: Bool = false) async -> FilmLook? {
+    /// Resolve the LUT for the source encoding; SDR clips never pass through an Apple Log LUT directly.
+    func videoDevelopLook(presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil, log2: Bool = false, sourceIsLog: Bool = true) async -> FilmLook? {
         guard var preset = preset(id: presetID) else { return nil }
         if presetID == ArriLook.presetID, let crossover { preset.adjustments.crossover = crossover }
-        let base = log2 ? await appleLog2Look(for: preset) : await baseLook(for: preset, slot: .appleLog)
+        let base = sourceIsLog
+            ? (log2 ? await appleLog2Look(for: preset) : await baseLook(for: preset, slot: .appleLog))
+            : await baseLook(for: preset, slot: .video)
         return base.with(
             grain: min(1, base.grain * grain.multiplier),
             halation: base.halation * halation.multiplier,
@@ -661,19 +689,19 @@ final class AppModel {
         )
     }
 
-    /// Grades a recorded Log video with a preset and the given grain and halation, into `processedVideo`.
+    /// Grades the original recorded video into a separate `processedVideo` file.
     /// Frame by frame, so it takes about as long as the clip; the gallery card shows its progress.
     @discardableResult
     func redevelopVideo(_ record: CaptureRecord, presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil) async -> Bool {
         let crossover = presetID == ArriLook.presetID ? crossover : nil
-        guard let look = await videoDevelopLook(presetID: presetID, grain: grain, halation: halation, crossover: crossover, log2: record.logVersion2) else { return false }
+        guard let look = await videoDevelopLook(presetID: presetID, grain: grain, halation: halation, crossover: crossover, log2: record.logVersion2, sourceIsLog: record.logVideo) else { return false }
         let id = record.id
         let source = captureStore.url(.video, for: id)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("redevelop-\(UUID().uuidString).mov")
         videoProgress[id] = 0
         defer { videoProgress[id] = nil }
         do {
-            try await VideoRedeveloper.develop(source: source, output: temporary, look: look) { [weak self] value in
+            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, sourceIsLog: record.logVideo, bitrate: settings.videoBitrate) { [weak self] value in
                 Task { @MainActor in self?.videoProgress[id] = value }
             }
             let output = captureStore.url(.processedVideo, for: id)
@@ -711,7 +739,11 @@ final class AppModel {
 
     /// A photo can be redeveloped from its RAW, or from the camera's original image.
     func canRedevelop(_ record: CaptureRecord) -> Bool {
+        #if RWATER
+        if record.kind == .video { return captureStore.fileExists(.video, for: record.id) }
+        #else
         if record.kind == .video { return record.logVideo }
+        #endif
         return record.kind == .photo && (record.hasRAW || captureStore.fileExists(.original, for: record.id))
     }
 

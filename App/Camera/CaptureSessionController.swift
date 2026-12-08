@@ -54,6 +54,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         /// A single back camera runs, not the combined one: lenses change by swapping cameras.
         var singleCamera = false
         var effectiveFormat: VideoFormat?
+        var maxDigitalZoom = 30.0
+        var supports48MP = false
     }
 
     struct PhotoOutcome: @unchecked Sendable {
@@ -386,7 +388,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             frameRates: [1920: FormatChooser.frameRates(described, width: 1920, candidates: candidates), 3840: FormatChooser.frameRates(described, width: 3840, candidates: candidates)],
             deviceID: device.uniqueID,
             singleCamera: position == .back && !device.isVirtualDevice,
-            effectiveFormat: config.mode == .video ? config.format : nil
+            effectiveFormat: config.mode == .video ? config.format : nil,
+            maxDigitalZoom: Double(device.maxAvailableVideoZoomFactor),
+            supports48MP: device.formats.contains { $0.supportedMaxPhotoDimensions.contains { Int($0.width) * Int($0.height) > 30_000_000 } }
         )
     }
 
@@ -1124,8 +1128,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private func configure(_ connection: AVCaptureConnection?, stabilization: AVCaptureVideoStabilizationMode) {
         guard let connection else { return }
         rotate(connection)
-        if connection.isVideoStabilizationSupported, connection.preferredVideoStabilizationMode != stabilization {
-            connection.preferredVideoStabilizationMode = stabilization
+        var supported = stabilization
+        if stabilization != .off, let format = videoInput?.device.activeFormat, !format.isVideoStabilizationModeSupported(stabilization) {
+            supported = format.isVideoStabilizationModeSupported(.standard) ? .standard : .off
+        }
+        if connection.isVideoStabilizationSupported, connection.preferredVideoStabilizationMode != supported {
+            connection.preferredVideoStabilizationMode = supported
         }
     }
 
@@ -1444,11 +1452,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     // MARK: Video
 
-    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, onStart: @escaping @Sendable () -> Void, onFail: @escaping @Sendable (Error) -> Void) {
+    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, style: FrameHub.RecordingStyle = .preview, onStart: @escaping @Sendable () -> Void, onFail: @escaping @Sendable (Error) -> Void) {
         // The audio queue owns the microphone session and its cached writer settings.
         audioQueue.async {
             let settings = self.audioSession.isRunning ? self.audioSettings : nil
-            self.hub.startRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, bitrate: bitrate, audioSettings: settings, onStart: onStart, onFail: onFail)
+            self.hub.startRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, bitrate: bitrate, style: style, audioSettings: settings, onStart: onStart, onFail: onFail)
         }
     }
 

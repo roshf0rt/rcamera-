@@ -287,8 +287,8 @@ final class HousingRemoteTests: XCTestCase {
     }
 
     func testZoomStepsStayInRange() {
-        XCTAssertEqual(HousingRemote.zoom(1, .zoomIn, range: 0.5 ... 10), 1.25, accuracy: 1e-9)
-        XCTAssertEqual(HousingRemote.zoom(1, .zoomOut, range: 0.5 ... 10), 0.8, accuracy: 1e-9)
+        XCTAssertEqual(HousingRemote.zoom(1, .zoomIn, range: 0.5 ... 10), 1.12, accuracy: 1e-9)
+        XCTAssertEqual(HousingRemote.zoom(1, .zoomOut, range: 0.5 ... 10), 1 / 1.12, accuracy: 1e-9)
         XCTAssertEqual(HousingRemote.zoom(0.55, .zoomOut, range: 0.5 ... 10), 0.5)
         XCTAssertEqual(HousingRemote.zoom(9.5, .zoomIn, range: 0.5 ... 10), 10)
         XCTAssertEqual(HousingRemote.zoom(2, .flipCamera, range: 0.5 ... 10), 2)

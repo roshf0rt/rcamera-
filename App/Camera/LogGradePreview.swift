@@ -32,7 +32,7 @@ final class LogGradeInstruction: NSObject, AVVideoCompositionInstructionProtocol
 
 /// Hands the player every Log frame already graded, so the clip plays the way Render will write it. It is
 /// the grader the viewfinder and the photos use, on its own queue for this player.
-final class LogGradeCompositor: NSObject, AVVideoCompositing {
+class LogGradeCompositor: NSObject, AVVideoCompositing {
     private let queue = DispatchQueue(label: "rcamera.log-grade.player")
     private var grader: MetalGrader?
     /// Turns graded frames to the way the clip is shown, when it is not shown as written.
@@ -120,6 +120,14 @@ final class LogGradeCompositor: NSObject, AVVideoCompositing {
     func cancelAllPendingVideoCompositionRequests() {}
 }
 
+/// SDR inputs must remain SDR: requesting a Log-style 10-bit decode would mislabel their working space.
+final class SDRGradeCompositor: LogGradeCompositor {
+    override var sourcePixelBufferAttributes: [String: Any]? {
+        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+         kCVPixelBufferMetalCompatibilityKey as String: true]
+    }
+}
+
 enum LogGradePreview {
     /// The turn a track's transform stands for. The recorder writes portrait frames and a quarter turn for a phone
     /// held sideways, so that is what turns up.
@@ -133,7 +141,7 @@ enum LogGradePreview {
     }
 
     /// A player item for the clip, graded with `look` frame by frame.
-    static func playerItem(url: URL, look: FilmLook) async throws -> AVPlayerItem {
+    static func playerItem(url: URL, look: FilmLook, sourceIsLog: Bool = true) async throws -> AVPlayerItem {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw LogGradePreviewError.noVideo }
         let duration = try await asset.load(.duration)
@@ -148,7 +156,7 @@ enum LogGradePreview {
             orientation: turn
         )
         let composition = AVMutableVideoComposition()
-        composition.customVideoCompositorClass = LogGradeCompositor.self
+        composition.customVideoCompositorClass = sourceIsLog ? LogGradeCompositor.self : SDRGradeCompositor.self
         // A quarter turn swaps the sides: the player shows the clip as it will be seen.
         composition.renderSize = turn == .left || turn == .right ? CGSize(width: size.height, height: size.width) : size
         composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(rate, 1).rounded()))

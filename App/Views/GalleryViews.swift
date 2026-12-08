@@ -370,7 +370,11 @@ struct CaptureViewer: View {
         }
         .haptic(.selection, trigger: current)
         .fullScreenCover(isPresented: $showRedevelop) {
+            #if RWATER
+            if let record { UnderwaterEditorView(recordID: record.id) }
+            #else
             if let record { RedevelopView(recordID: record.id) }
+            #endif
         }
         .confirmationDialog("Delete this capture?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { deleteCurrent() }
@@ -506,11 +510,19 @@ struct CaptureViewer: View {
             Spacer()
             if model.canRedevelop(record) {
                 Button {
+                    #if RWATER
+                    showRedevelop = true
+                    #else
                     if record.kind == .video { grade = VideoGrade(record) } else { showRedevelop = true }
+                    #endif
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "square.stack.3d.up.fill")
+                        #if RWATER
+                        Text("Редактировать").font(.system(size: 18, weight: .semibold))
+                        #else
                         Text("Redevelop").font(.system(size: 18, weight: .semibold))
+                        #endif
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 22)

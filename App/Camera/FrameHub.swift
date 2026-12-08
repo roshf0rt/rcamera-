@@ -17,10 +17,18 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         var crop: CropRect
     }
 
+    enum RecordingStyle: Sendable {
+        case preview
+        case original
+        var usesPreview: Bool { if case .preview = self { return true }; return false }
+    }
+    private var recordingStyle = RecordingStyle.preview
+
     private struct PendingRecording {
         var url: URL
         var fps: Int
         var bitrate: VideoBitrate
+        var style: RecordingStyle
         /// The phone held sideways: the file says to show the frames turned.
         var quarterTurns: Int
         /// Apple Log frames are written as they come, not graded.
@@ -224,10 +232,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     // MARK: Recording
 
-    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
+    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, style: RecordingStyle = .preview, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         lock.lock()
-        pending = PendingRecording(url: url, fps: fps, bitrate: bitrate, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: audioSettings, requestTime: now, onStart: onStart, onFail: onFail)
+        pending = PendingRecording(url: url, fps: fps, bitrate: bitrate, style: style, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: audioSettings, requestTime: now, onStart: onStart, onFail: onFail)
         lock.unlock()
     }
 
@@ -237,6 +245,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let hadPending = pending != nil
         self.recorder = nil
         pending = nil
+        recordingStyle = .preview
         startNotification = nil
         recordingFailure = nil
         lock.unlock()
@@ -284,9 +293,11 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let wantsRecording = recorder != nil || pending != nil
         // Apple Log recordings keep the camera's frames as they come, and the preset is applied afterwards.
         let keepsLog = (recorder?.keepsLog ?? pending?.keepsLog) ?? false
+        let style = pending?.style ?? recordingStyle
+        let independentRecord = keepsLog || !style.usesPreview
         // The viewfinder may skip frames, unless it is also what gets recorded.
         var skipsFrame = false
-        if previewRate > 0, !isRecordStream, separateRecordStream || !wantsRecording {
+        if previewRate > 0, !isRecordStream, separateRecordStream || !wantsRecording || independentRecord {
             if lastPreviewTime.isValid, CMTimeGetSeconds(CMTimeSubtract(time, lastPreviewTime)) < 0.9 / previewRate {
                 skipsFrame = true
             } else {
@@ -325,6 +336,13 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         if let highlightHandler {
             highlightHandler(HighlightMeter.clippedShare(levels: Self.lumaLevels(source)))
         }
+        if !separateRecordStream, wantsRecording, independentRecord {
+            if keepsLog {
+                record(source, at: time, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
+            } else {
+                recordStyled(source, at: time, style: style, preview: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror)
+            }
+        }
         if skipsFrame { return }
 
         if isRecordStream {
@@ -333,9 +351,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 record(source, at: time, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
                 return
             }
-            guard let rendered = render(source, pool: recordPool, look: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror)
-            else { return }
-            record(rendered.buffer, at: time, width: rendered.crop.width, height: rendered.crop.height)
+            recordStyled(source, at: time, style: style, preview: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror)
             return
         }
 
@@ -350,13 +366,33 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         lock.unlock()
 
         display(buffer, at: time)
-        if !separateRecordStream, wantsRecording {
+        if !separateRecordStream, wantsRecording, !independentRecord {
             if keepsLog {
                 record(source, at: time, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
             } else {
                 record(buffer, at: time, width: crop.width, height: crop.height)
             }
         }
+    }
+
+    /// Recording is resolved from the camera frame, never from a Natural-graded preview buffer.
+    private func recordStyled(_ source: CVPixelBuffer, at time: CMTime, style: RecordingStyle, preview: FilmLook, previous: FilmLook?, previousMix: Float, aspect: AspectOption, mirror: Bool) {
+        let look: FilmLook
+        switch style {
+        case .preview: look = preview
+        case .original: look = .identity
+        }
+        let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+        let crop = aspect.cropRect(sourceWidth: width, sourceHeight: height)
+        if case .original = style, !mirror, crop.width == width, crop.height == height {
+            record(source, at: time, width: width, height: height)
+            return
+        }
+        guard let rendered = render(source, pool: recordPool, look: look,
+                                    previous: style.usesPreview ? previous : nil,
+                                    previousMix: style.usesPreview ? previousMix : 0,
+                                    aspect: aspect, mirror: mirror) else { return }
+        record(rendered.buffer, at: time, width: rendered.crop.width, height: rendered.crop.height)
     }
 
     /// The waveform as a picture, `columns` wide and `levels` high.
@@ -441,6 +477,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             }
             lock.lock()
             self.recorder = recorder
+            recordingStyle = pending.style
             self.pending = nil
             startNotification = pending.onStart
             recordingFailure = pending.onFail

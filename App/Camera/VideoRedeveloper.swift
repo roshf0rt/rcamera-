@@ -23,7 +23,7 @@ enum VideoRedeveloper {
     }
 
     /// `progress` gets 0 to 1 as frames are written.
-    static func develop(source: URL, output: URL, look: FilmLook, progress: @escaping @Sendable (Double) -> Void) async throws {
+    static func develop(source: URL, output: URL, look: FilmLook, sourceIsLog: Bool = true, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
         try? FileManager.default.removeItem(at: output)
         guard let grader = MetalGrader.makeForBackground() else { throw Failure.grading }
 
@@ -32,13 +32,14 @@ enum VideoRedeveloper {
         let size = try await video.load(.naturalSize)
         let transform = try await video.load(.preferredTransform)
         let duration = try await asset.load(.duration).seconds
+        let fps = max(1, Int((try await video.load(.nominalFrameRate)).rounded()))
         let audio = try await asset.loadTracks(withMediaType: .audio).first
         let width = Int(size.width), height = Int(size.height)
 
         let reader = try AVAssetReader(asset: asset)
         // Log frames come out as 10-bit 4:2:0, the format the grader reads.
         let videoOutput = AVAssetReaderTrackOutput(track: video, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: sourceIsLog ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
         ])
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw Failure.cannotRead }
@@ -63,7 +64,7 @@ enum VideoRedeveloper {
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(6_000_000, width * height * 30 * 12 / 100)],
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate.bitsPerSecond(width: width, height: height, fps: fps)],
         ])
         videoInput.transform = transform
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(

@@ -46,10 +46,10 @@ public enum HousingRemote {
 
     /// Zoom in or out holds the zoom moving: one press steps by `stepFactor`, a held key keeps going by
     /// `holdFactor` per `holdInterval` seconds after `holdDelay`.
-    public static let stepFactor = 1.25
-    public static let holdFactor = 1.03
-    public static let holdDelay = 0.35
-    public static let holdInterval = 0.05
+    public static let stepFactor = 1.12
+    public static let holdFactor = 1.02
+    public static let holdDelay = 0.20
+    public static let holdInterval = 1.0 / 30
 
     /// The zoom after one press (`zoomIn` or `zoomOut`) from `zoom`, inside `range`.
     public static func zoom(_ zoom: Double, _ action: Action, factor: Double = stepFactor, range: ClosedRange<Double>) -> Double {

@@ -100,6 +100,15 @@ final class CameraEngine {
     @ObservationIgnored private var rotationAngle: CGFloat = 90
     @ObservationIgnored private var portraitAngles: [String: CGFloat] = [:]
 
+    private(set) var availablePhotoResolutions: [PhotoResolution] = [.mp12]
+    @ObservationIgnored private var maximumDigitalZoom = 30.0
+    var zoomRange: ClosedRange<Double> {
+        let factor = ZoomStop(lens: lens, label: "").factor(focalLengths: focalLengths)
+        let low = isRecording || lens == .front ? factor : (zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1)
+        let high = isRecording || focalLengths.count <= 1 ? min(Self.maxZoom, factor * maximumDigitalZoom) : Self.maxZoom
+        return low ... max(low, high)
+    }
+
     private(set) var isPreparing = false
     private(set) var isConfiguring = false
     private(set) var activeVideoFormat = VideoFormat.hd1080p30
@@ -331,11 +340,21 @@ final class CameraEngine {
         #if RWATER
         guard !isCapturing, !isPreparing, !isConfiguring else { return }
         #endif
+        #if RWATER
+        if isRecording, stop.lens != lens {
+            let target = stop.factor(focalLengths: focalLengths)
+            if target < zoomRange.lowerBound { showNotice("Stop recording to switch to a wider lens.") }
+            else { setContinuousZoom(target) }
+            return
+        }
+        #endif
         // Past 60 fps only the main camera runs, so the other lenses are out of reach until the rate comes down.
+        #if !RWATER
         if mode == .video, lens != .front, machine.configuration.format.fps > FormatChooser.highFrameRate, stop.lens != .wide {
             showNotice("\(Self.describe(machine.configuration.format)) runs on the main camera only. Lower the frame rate to switch lenses.")
             return
         }
+        #endif
         let previousZoom = digitalZoom
         digitalZoom = stop.digitalZoom
         if stop.lens != lens {
@@ -363,7 +382,11 @@ final class CameraEngine {
         guard !isCapturing, !isPreparing, !isConfiguring else { return }
         #endif
         let lowest = zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1
+        #if RWATER
+        let target = min(max(zoom, zoomRange.lowerBound), zoomRange.upperBound)
+        #else
         let target = min(max(zoom, lowest), Self.maxZoom)
+        #endif
         // On a single camera nothing hands the lenses over, so a pinch swaps to the lens the zoom has reached (not
         // while recording: swapping cameras would stall the recording).
         if isSingleCamera, !isRecording, lens != .front, let next = lensReached(by: target), next != lens {
@@ -376,7 +399,7 @@ final class CameraEngine {
             }
         }
         let lensFactor = ZoomStop(lens: lens, label: "").factor(focalLengths: focalLengths)
-        digitalZoom = target / lensFactor
+        digitalZoom = min(target / lensFactor, maximumDigitalZoom)
         zoomFactor = digitalZoom
         controller.setZoom(lens: lens, digital: digitalZoom, move: .follow)
         updateZoomReading()
@@ -617,6 +640,11 @@ final class CameraEngine {
         }
         #endif
         isSingleCamera = info.singleCamera
+        maximumDigitalZoom = info.maxDigitalZoom
+        availablePhotoResolutions = info.supports48MP ? [.mp12, .mp48] : [.mp12]
+        #if RWATER
+        digitalZoom = min(digitalZoom, maximumDigitalZoom)
+        #endif
         focalLengths = info.focalLengths
         rawAvailable = info.rawAvailable
         appleLogActive = info.appleLogActive
@@ -692,9 +720,13 @@ final class CameraEngine {
             zoomReading = ZoomStop.Reading(stop: nil, live: nil)
             return
         }
+        #if RWATER
+        zoomStops = ZoomStop.photoStops(focalLengths: focalLengths, digital: .x2)
+        #else
         zoomStops = mode == .photo
             ? ZoomStop.photoStops(focalLengths: focalLengths, digital: settings.digitalZoomStop)
             : ZoomStop.videoStops(focalLengths: focalLengths)
+        #endif
         zoomFactor = digitalZoom
         updateZoomReading()
     }
@@ -784,14 +816,20 @@ final class CameraEngine {
     private func beginRecording() {
         controller.setRecordingLocks(exposure: settings.lockExposureWhileRecording, whiteBalance: settings.lockWhiteBalanceWhileRecording)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rec-\(UUID().uuidString).mov")
+        #if RWATER
+        recordingKeepsLog = appleLogActive
+        let style = FrameHub.RecordingStyle.original
+        #else
+        let style = FrameHub.RecordingStyle.preview
         recordingKeepsLog = appleLogActive && !settings.instantGrade
+        #endif
         recordingIsLog2 = recordingKeepsLog && appleLog2Active
         #if RWATER
         let bitrate = settings.videoBitrate
         #else
         let bitrate = VideoBitrate.automatic
         #endif
-        controller.startRecording(url: url, fps: activeVideoFormat.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog, bitrate: bitrate) { [weak self] in
+        controller.startRecording(url: url, fps: activeVideoFormat.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog, bitrate: bitrate, style: style) { [weak self] in
             Task { @MainActor in self?.recordingDidStart() }
         } onFail: { [weak self] error in
             Task { @MainActor in self?.recordingDidFail(error) }

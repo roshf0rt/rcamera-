@@ -2,7 +2,8 @@ import Foundation
 
 /// RWater's small, fixed catalogue. No grain, overlays or adjustable film simulation.
 public enum UnderwaterProfile {
-    public static let revision = 1
+    public static let revision = 2
+    public static let originalPreset = Preset(id: "rwater-original", name: "Original", accentIndex: 0)
     public static let looks: [(id: String, name: String)] = [
         ("video-natural", "Natural"), ("preset-3", "Clear"), ("preset-1", "JaneSu"),
         ("preset-10", "Velvet"), ("preset-9", "Solstice"),
@@ -18,16 +19,19 @@ public enum UnderwaterProfile {
     /// Adopt the fast profile once, then retain the user's quality and recording choices.
     /// Run on load and on edits: old RWater settings cannot turn AutoMotion back on.
     public static func prepare(_ settings: inout AppSettings) {
-        if settings.underwaterRevision < revision {
+        if settings.underwaterRevision < 1 {
             settings.selectedPresetID = looks[0].id
             settings.videoResolution = .hd1080
             settings.videoFPS = 30
             settings.appleLogVideo = false
-            settings.instantGrade = true
+            settings.instantGrade = false
             settings.photoResolution = .mp12
             settings.photoCaptureQuality = .balanced
-            settings.underwaterRevision = revision
         }
+        settings.underwaterRevision = revision
+        settings.instantGrade = false
+        settings.photoCaptureQuality = .balanced
+        settings.digitalZoomStop = .x2
         settings.autoMotion = false
         settings.motionHoldsShutter = false
         settings.logETTR = 0
@@ -53,7 +57,6 @@ public enum UnderwaterProfile {
         settings.lockWhiteBalanceWhileRecording = false
         settings.whiteBalanceKelvin = nil
         settings.whiteBalanceTint = 0
-        if settings.videoStabilization == .cinematic { settings.videoStabilization = .standard }
         if !looks.contains(where: { $0.id == settings.selectedPresetID }) {
             settings.selectedPresetID = looks[0].id
         }

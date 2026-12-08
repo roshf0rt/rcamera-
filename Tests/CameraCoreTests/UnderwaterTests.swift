@@ -36,7 +36,7 @@ final class UnderwaterSettingsTests: XCTestCase {
         XCTAssertEqual(loaded.videoResolution, .uhd4K)
         XCTAssertEqual(loaded.videoFPS, 60)
         XCTAssertEqual(loaded.videoBitrate, .mbps100)
-        XCTAssertEqual(loaded.photoCaptureQuality, .quality)
+        XCTAssertEqual(loaded.photoCaptureQuality, .balanced, "photo processing is automatic in the simplified camera")
         XCTAssertTrue(loaded.appleLogVideo)
         XCTAssertFalse(loaded.instantGrade)
         XCTAssertFalse(loaded.autoMotion)
@@ -120,6 +120,32 @@ final class CaptureIntentQueueTests: XCTestCase {
 }
 
 final class UnderwaterRecordingTests: XCTestCase {
+    func testOldLiveLUTChoiceDoesNotReturnAfterUpdatingTheApp() {
+        var settings = AppSettings()
+        settings.underwaterRevision = 1
+        settings.instantGrade = true
+        settings.selectedPresetID = "preset-10"
+        settings.videoStabilization = .cinematic
+        UnderwaterProfile.prepare(&settings)
+        XCTAssertFalse(settings.instantGrade, "camera recording never inherits a preview/editor LUT")
+        XCTAssertEqual(settings.selectedPresetID, "preset-10", "editor preference can remain")
+        XCTAssertEqual(settings.videoStabilization, .cinematic, "do not silently remove Cinematic")
+        XCTAssertEqual(UnderwaterProfile.originalPreset.adjustments, .neutral)
+        XCTAssertEqual(UnderwaterProfile.originalPreset.grain, 0)
+        XCTAssertEqual(UnderwaterProfile.originalPreset.halation, 0)
+    }
+
+    func testHousingZoomMovesGentlyAndHoldingStaysWithinBounds() {
+        var zoom = 1.0
+        for _ in 0 ..< 30 {
+            let next = HousingRemote.zoom(zoom, .zoomIn, factor: HousingRemote.holdFactor, range: 0.5 ... 10)
+            XCTAssertLessThan(next / zoom, 1.025)
+            zoom = next
+        }
+        XCTAssertLessThan(zoom, 2, "one second of holding no longer jumps several times over")
+        for _ in 0 ..< 1000 { zoom = HousingRemote.zoom(zoom, .zoomOut, factor: HousingRemote.holdFactor, range: 0.5 ... 10) }
+        XCTAssertEqual(zoom, 0.5)
+    }
     func testHoldingTheVolumeShutterCannotStartAndStopManyClips() {
         var gate = HousingRemote.VolumePressGate()
         XCTAssertTrue(gate.accept(at: 10))
