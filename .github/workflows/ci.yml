@@ -59,7 +59,9 @@ jobs:
           path: xcodebuild.log
 
   rwater-build:
-    runs-on: macos-15
+    # Keep release builds off the capacity-constrained macOS arm64 pool.
+    # Xcode on Intel still cross-compiles the same arm64 iPhone device IPA.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Use the newest Xcode 26
