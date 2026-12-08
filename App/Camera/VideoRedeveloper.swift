@@ -101,17 +101,43 @@ enum VideoRedeveloper {
         let queue = DispatchQueue(label: "rcamera.redevelop.video")
         let group = DispatchGroup()
         let grading = Grading(first: first)
-
         group.enter()
+        if audioOutput != nil, audioInput != nil { group.enter() }
+        else { grading.audioFinished = true }
+        // All completion state lives on this serial queue. A writer failure can stop readiness callbacks,
+        // so each track must also be completed by the failure monitor, exactly once.
+        let finishVideo = {
+            guard !grading.videoFinished else { return }
+            grading.videoFinished = true
+            if writer.status == .writing { videoInput.markAsFinished() }
+            group.leave()
+        }
+        let finishAudio = {
+            guard !grading.audioFinished else { return }
+            grading.audioFinished = true
+            if writer.status == .writing { audioInput?.markAsFinished() }
+            group.leave()
+        }
+        let fail = { (error: Error) in
+            if grading.error == nil { grading.error = error }
+            reader.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+            finishVideo()
+            finishAudio()
+        }
         videoInput.requestMediaDataWhenReady(on: queue) {
+            guard !grading.videoFinished else { return }
             while videoInput.isReadyForMoreMediaData {
                 guard let sample = grading.next(from: videoOutput) else {
-                    videoInput.markAsFinished()
-                    group.leave()
+                    if reader.status == .failed { fail(reader.error ?? Failure.cannotRead) }
+                    else { finishVideo() }
                     return
                 }
                 let time = CMSampleBufferGetPresentationTimeStamp(sample)
-                guard let source = CMSampleBufferGetImageBuffer(sample), let pool = adaptor.pixelBufferPool else { continue }
+                guard let source = CMSampleBufferGetImageBuffer(sample), let pool = adaptor.pixelBufferPool else {
+                    fail(Failure.cannotRead)
+                    return
+                }
                 var target: CVPixelBuffer?
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
                 guard let target, grader.grade(
@@ -121,39 +147,52 @@ enum VideoRedeveloper {
                     look: look,
                     into: target
                 ) else {
-                    grading.failed = true
-                    videoInput.markAsFinished()
-                    group.leave()
+                    fail(Failure.grading)
                     return
                 }
-                adaptor.append(target, withPresentationTime: time)
-                if duration > 0 { progress(min(1, max(0, (time.seconds) / duration))) }
+                guard adaptor.append(target, withPresentationTime: time) else {
+                    fail(writer.error ?? Failure.cannotWrite)
+                    return
+                }
+                if duration > 0 { progress(min(1, max(0, (time.seconds - start.seconds) / duration))) }
             }
         }
 
         if let audioOutput, let audioInput {
-            group.enter()
             audioInput.requestMediaDataWhenReady(on: queue) {
+                guard !grading.audioFinished else { return }
                 while audioInput.isReadyForMoreMediaData {
                     guard let sample = audioOutput.copyNextSampleBuffer() else {
-                        audioInput.markAsFinished()
-                        group.leave()
+                        if reader.status == .failed { fail(reader.error ?? Failure.cannotRead) }
+                        else { finishAudio() }
                         return
                     }
                     if CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), start) >= 0 {
-                        audioInput.append(sample)
+                        guard audioInput.append(sample) else {
+                            fail(writer.error ?? Failure.cannotWrite)
+                            return
+                        }
                     }
                 }
             }
         }
 
+        let failureMonitor = DispatchSource.makeTimerSource(queue: queue)
+        failureMonitor.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+        failureMonitor.setEventHandler {
+            if writer.status == .failed || writer.status == .cancelled { fail(writer.error ?? Failure.cannotWrite) }
+            else if reader.status == .failed { fail(reader.error ?? Failure.cannotRead) }
+        }
+        failureMonitor.resume()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             group.notify(queue: queue) {
-                writer.finishWriting { continuation.resume() }
+                failureMonitor.cancel()
+                if writer.status == .writing { writer.finishWriting { continuation.resume() } }
+                else { continuation.resume() }
             }
         }
 
-        if grading.failed { throw Failure.grading }
+        if let error = grading.error { throw error }
         guard reader.status != .failed else { throw Failure.cannotRead }
         guard writer.status == .completed else { throw Failure.cannotWrite }
         progress(1)
@@ -162,7 +201,9 @@ enum VideoRedeveloper {
     /// The reader's first picture is taken before writing starts, so it is handed out first.
     private final class Grading: @unchecked Sendable {
         private var pending: CMSampleBuffer?
-        var failed = false
+        var error: Error?
+        var videoFinished = false
+        var audioFinished = false
 
         init(first: CMSampleBuffer) {
             pending = first
