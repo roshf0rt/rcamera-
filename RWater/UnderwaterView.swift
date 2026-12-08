@@ -20,37 +20,7 @@ struct UnderwaterView: View {
 
     var body: some View {
         let engine = model.engine
-        GeometryReader { geo in
-            let footer: CGFloat = 164
-            let height = min(geo.size.width * (engine.mode == .photo ? 4 / 3 : 16 / 9), geo.size.height)
-            let y = engine.mode == .photo ? min(54 + height / 2, (geo.size.height - footer) / 2 + 25) : geo.size.height / 2
-            ZStack {
-                Color.black.ignoresSafeArea()
-                viewfinder(engine: engine)
-                    .frame(width: geo.size.width, height: height)
-                    .clipped()
-                    .position(x: geo.size.width / 2, y: y)
-                    .animation(.smooth(duration: 0.26), value: engine.mode)
-                VStack(spacing: 0) {
-                    topBar(engine: engine)
-                    if showExposure { exposureControl(engine: engine).padding(.horizontal, 28).padding(.top, 8) }
-                    Spacer(minLength: 0)
-                    if let notice = engine.notice {
-                        Text(notice).font(.system(size: 13, weight: .medium))
-                            .multilineTextAlignment(.center).padding(10)
-                            .background(.black.opacity(0.7), in: Capsule()).padding(.horizontal, 22)
-                    }
-                    footerView(engine: engine).frame(height: footer)
-                }
-                zoomControl(engine: engine)
-                    .position(x: geo.size.width / 2, y: min(y + height / 2 - (showZoom ? 50 : 30), geo.size.height - footer - 30))
-                    .animation(.smooth(duration: 0.26), value: engine.mode)
-                if engine.isPreparing || engine.showsSwitchBlur {
-                    ProgressView().tint(.white).allowsHitTesting(false).transition(.opacity)
-                }
-                if engine.access == .denied { accessDenied }
-            }
-        }
+        cameraSurface(engine: engine)
         .background(.black)
         .foregroundStyle(.white)
         .statusBarHidden()
@@ -86,6 +56,41 @@ struct UnderwaterView: View {
         }
     }
 
+    private func cameraSurface(engine: CameraEngine) -> some View {
+        GeometryReader { geo in
+            let footer: CGFloat = 164
+            let aspect: CGFloat = engine.mode == .photo ? 4.0 / 3.0 : 16.0 / 9.0
+            let height: CGFloat = min(geo.size.width * aspect, geo.size.height)
+            let y: CGFloat = engine.mode == .photo ? min(54 + height / 2, (geo.size.height - footer) / 2 + 25) : geo.size.height / 2
+            ZStack {
+                Color.black.ignoresSafeArea()
+                viewfinder(engine: engine)
+                    .frame(width: geo.size.width, height: height)
+                    .clipped()
+                    .position(x: geo.size.width / 2, y: y)
+                    .animation(.smooth(duration: 0.26), value: engine.mode)
+                VStack(spacing: 0) {
+                    topBar(engine: engine)
+                    if showExposure { exposureControl(engine: engine).padding(.horizontal, 28).padding(.top, 8) }
+                    Spacer(minLength: 0)
+                    if let notice = engine.notice {
+                        Text(notice).font(.system(size: 13, weight: .medium))
+                            .multilineTextAlignment(.center).padding(10)
+                            .background(.black.opacity(0.7), in: Capsule()).padding(.horizontal, 22)
+                    }
+                    footerView(engine: engine).frame(height: footer)
+                }
+                zoomControl(engine: engine)
+                    .position(x: geo.size.width / 2, y: min(y + height / 2 - (showZoom ? 50 : 30), geo.size.height - footer - 30))
+                    .animation(.smooth(duration: 0.26), value: engine.mode)
+                if engine.isPreparing || engine.showsSwitchBlur {
+                    ProgressView().tint(.white).allowsHitTesting(false).transition(.opacity)
+                }
+                if engine.access == .denied { accessDenied }
+            }
+        }
+    }
+
     private func activate() async {
         UIApplication.shared.isIdleTimerDisabled = true
         model.orientation.start()
@@ -111,7 +116,13 @@ struct UnderwaterView: View {
                 engine.setManualFocus(nil)
                 engine.focus(atNormalized: CGPoint(x: value.location.x / geo.size.width, y: value.location.y / geo.size.height))
             })
-            .simultaneousGesture(MagnifyGesture().exclusively(before: DragGesture(minimumDistance: 55))
+            .simultaneousGesture(zoomAndModeGesture(engine: engine))
+            .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in engine.toggleLock() })
+        }
+    }
+
+    private func zoomAndModeGesture(engine: CameraEngine) -> some Gesture {
+        MagnifyGesture().exclusively(before: DragGesture(minimumDistance: 55))
                 .onChanged { value in
                     if case .first(let magnify) = value {
                         if pinchStart == nil { pinchStart = engine.absoluteZoom }
@@ -123,9 +134,7 @@ struct UnderwaterView: View {
                         guard abs(drag.translation.width) > abs(drag.translation.height), !engine.isRecording else { return }
                         engine.selectMode(drag.translation.width < 0 ? .video : .photo)
                     }
-                })
-            .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in engine.toggleLock() })
-        }
+                }
     }
 
     private func topBar(engine: CameraEngine) -> some View {
@@ -184,19 +193,21 @@ struct UnderwaterView: View {
                             .background { if selected { Circle().fill(.black.opacity(0.75)).padding(2) } }
                     }
                     .buttonStyle(.plain)
-                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.35).exclusively(before: TapGesture()).onEnded { value in
-                        switch value {
-                        case .first:
-                            withAnimation(.easeInOut(duration: 0.15)) { showZoom.toggle() }
-                        case .second:
-                            Haptics.selection(); engine.selectZoom(stop)
-                        }
-                    })
+                    .highPriorityGesture(zoomChipGesture(stop, engine: engine))
                 }
             }
             .padding(.horizontal, 4).background(.black.opacity(0.45), in: Capsule())
         }
         .disabled(engine.isPreparing)
+    }
+
+    private func zoomChipGesture(_ stop: ZoomStop, engine: CameraEngine) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.35).exclusively(before: TapGesture()).onEnded { value in
+            switch value {
+            case .first: withAnimation(.easeInOut(duration: 0.15)) { showZoom.toggle() }
+            case .second: Haptics.selection(); engine.selectZoom(stop)
+            }
+        }
     }
 
     private func footerView(engine: CameraEngine) -> some View {

@@ -58,21 +58,7 @@ jobs:
           name: xcodebuild-log
           path: xcodebuild.log
 
-  rwater-build:
-    # Keep release builds off the capacity-constrained macOS arm64 pool.
-    # Xcode on Intel still cross-compiles the same arm64 iPhone device IPA.
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-      - name: Use the newest Xcode 26
-        run: |
-          latest=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          if [ -n "$latest" ]; then sudo xcode-select -s "$latest"; fi
-          xcodebuild -version
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate project
-        run: xcodegen generate
+      # Reuse this Mac, its SDK module cache and CameraCore instead of allocating a second Mac.
       - name: Build RWater for device (unsigned)
         run: |
           set -o pipefail
@@ -85,15 +71,15 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             MARKETING_VERSION=0.1.${{ github.run_number }} \
-            build 2>&1 | tee xcodebuild.log
+            build 2>&1 | tee rwater-xcodebuild.log
       - name: Show compiler errors
         if: failure()
-        run: grep -E "error:" xcodebuild.log | sort -u | head -80 || true
+        run: grep -E "error:" rwater-xcodebuild.log | sort -u | head -80 || true
       - name: Package unsigned IPA
         run: |
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/RWater.app Payload/
-          zip -qr RWater-unsigned.ipa Payload
+          mkdir -p rwater-package/Payload
+          cp -R build/Build/Products/Release-iphoneos/RWater.app rwater-package/Payload/
+          (cd rwater-package && zip -qr ../RWater-unsigned.ipa Payload)
       - uses: actions/upload-artifact@v4
         with:
           name: RWater-unsigned-ipa
@@ -102,7 +88,24 @@ jobs:
         if: failure()
         with:
           name: rwater-xcodebuild-log
-          path: xcodebuild.log
+          path: rwater-xcodebuild.log
+
+  rwater-build:
+    needs: ios-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: RWater-unsigned-ipa
+          path: release
+      - name: Validate the built iPhone app
+        run: |
+          python3 scripts/make_rwater_source.py \
+            --ipa release/RWater-unsigned.ipa \
+            --repository "$GITHUB_REPOSITORY" \
+            --asset-name RWater-0.1.${{ github.run_number }}.ipa \
+            --output release/validation.json
 
   publish-rwater:
     needs: [core-tests, rwater-build]
