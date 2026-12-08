@@ -111,15 +111,20 @@ struct UnderwaterView: View {
                 engine.setManualFocus(nil)
                 engine.focus(atNormalized: CGPoint(x: value.location.x / geo.size.width, y: value.location.y / geo.size.height))
             })
-            .simultaneousGesture(MagnifyGesture().onChanged { value in
-                if pinchStart == nil { pinchStart = engine.absoluteZoom }
-                engine.setContinuousZoom((pinchStart ?? engine.absoluteZoom) * Double(value.magnification))
-            }.onEnded { _ in pinchStart = nil })
+            .simultaneousGesture(MagnifyGesture().exclusively(before: DragGesture(minimumDistance: 55))
+                .onChanged { value in
+                    if case .first(let magnify) = value {
+                        if pinchStart == nil { pinchStart = engine.absoluteZoom }
+                        engine.setContinuousZoom((pinchStart ?? engine.absoluteZoom) * Double(magnify.magnification))
+                    }
+                }.onEnded { value in
+                    pinchStart = nil
+                    if case .second(let drag) = value {
+                        guard abs(drag.translation.width) > abs(drag.translation.height), !engine.isRecording else { return }
+                        engine.selectMode(drag.translation.width < 0 ? .video : .photo)
+                    }
+                })
             .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in engine.toggleLock() })
-            .simultaneousGesture(DragGesture(minimumDistance: 55).onEnded { value in
-                guard abs(value.translation.width) > abs(value.translation.height), !engine.isRecording else { return }
-                engine.selectMode(value.translation.width < 0 ? .video : .photo)
-            })
         }
     }
 
@@ -179,7 +184,14 @@ struct UnderwaterView: View {
                             .background { if selected { Circle().fill(.black.opacity(0.75)).padding(2) } }
                     }
                     .buttonStyle(.plain)
-                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in withAnimation(.easeInOut(duration: 0.15)) { showZoom.toggle() } })
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.35).exclusively(before: TapGesture()).onEnded { value in
+                        switch value {
+                        case .first:
+                            withAnimation(.easeInOut(duration: 0.15)) { showZoom.toggle() }
+                        case .second:
+                            Haptics.selection(); engine.selectZoom(stop)
+                        }
+                    })
                 }
             }
             .padding(.horizontal, 4).background(.black.opacity(0.45), in: Capsule())
