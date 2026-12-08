@@ -100,6 +100,20 @@ final class CameraEngine {
     @ObservationIgnored private var rotationAngle: CGFloat = 90
     @ObservationIgnored private var portraitAngles: [String: CGFloat] = [:]
 
+    private(set) var isPreparing = false
+    private(set) var isConfiguring = false
+    private(set) var activeVideoFormat = VideoFormat.hd1080p30
+    #if RWATER
+    @ObservationIgnored private var recordingWatchdog: Task<Void, Never>?
+    @ObservationIgnored private var captureIntents = CaptureIntentQueue()
+    @ObservationIgnored private var reconfigurationTask: Task<Void, Never>?
+    @ObservationIgnored private var configurationPending = false
+    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored private var startRequested = false
+    @ObservationIgnored private var lifecycleGeneration = 0
+    var isReady: Bool { isRunning && !isPreparing }
+    #endif
+
     var displayLayer: AVSampleBufferDisplayLayer { controller.hub.displayLayer }
 
     init(settings: AppSettings) {
@@ -114,16 +128,60 @@ final class CameraEngine {
     // MARK: Lifecycle
 
     func start() async {
+        #if RWATER
+        startRequested = true
+        guard !isPreparing, !isRunning else { return }
+        isPreparing = true
+        lifecycleGeneration += 1
+        let generation = lifecycleGeneration
+        defer {
+            isPreparing = false
+            if startRequested, !isRunning, generation != lifecycleGeneration {
+                Task { await self.start() }
+            } else { drainCaptureIntents() }
+        }
+        #endif
         guard await controller.requestVideoAccess() else {
             access = .denied
             return
         }
         access = .granted
+        #if RWATER
+        _ = await controller.requestMicrophoneAccess()
+        guard generation == lifecycleGeneration else { return }
+        #else
         if mode == .video { _ = await controller.requestMicrophoneAccess() }
-        await applyConfig()
+        #endif
+        let info = await applyConfig()
+        #if RWATER
+        await controller.waitForAudioReady()
+        guard generation == lifecycleGeneration else { controller.stop(); return }
+        guard info.deviceID != nil else {
+            message = "The camera could not be started. Close and reopen RWater."
+            return
+        }
+        isRunning = true
+        send(.reconfigurationSessionDidFinish)
+        #endif
     }
 
     func stop() {
+        #if RWATER
+        lifecycleGeneration += 1
+        startRequested = false
+        isRunning = false
+        captureIntents.clear()
+        configurationPending = false
+        reconfigurationTask?.cancel()
+        recordingWatchdog?.cancel()
+        if phase == .videoRecording {
+            send(.stopRecordingTap)
+        } else if phase == .startingRecording {
+            controller.stopRecording { [weak self] _, _ in
+                Task { @MainActor in self?.send(.videoRecordingDidFinish) }
+            }
+        }
+        #endif
         countdownTask?.cancel()
         controller.stop()
     }
@@ -131,7 +189,9 @@ final class CameraEngine {
     func setLooks(_ looks: Looks) {
         self.looks = looks
         updateHub()
+        #if !RWATER
         reapplyIfAppleLogChanged()
+        #endif
     }
 
     func update(settings new: AppSettings) {
@@ -141,9 +201,9 @@ final class CameraEngine {
             send(.updateVideoConfiguration(new.videoFormat))
         } else if new.autoMotion != old.autoMotion, mode == .video, lens != .front, !isRecording {
             // AutoMotion needs one camera; the combined one returns when it is off.
-            Task { await applyConfig() }
+            refreshConfiguration()
         } else if (new.videoStabilization != old.videoStabilization || new.capturesRAW != old.capturesRAW || new.rawFormat != old.rawFormat || new.photoResolution != old.photoResolution || new.separateCameras != old.separateCameras || new.autoMacro != old.autoMacro || new.appleLog2 != old.appleLog2), !isRecording {
-            Task { await applyConfig() }
+            refreshConfiguration()
         } else {
             reapplyIfAppleLogChanged()
         }
@@ -172,13 +232,18 @@ final class CameraEngine {
                 }
             }
         }
+        #if RWATER
+        // Native AE only: no shutter/ISO loop, ETTR, histogram or exposure timer in RWater.
+        controller.setExposureMonitor(video: false, autoMotion: false, fps: settings.videoFPS)
+        #else
         controller.setExposureMonitor(
             video: mode == .video,
             autoMotion: settings.autoMotion,
             fps: settings.videoFPS,
-            holdsShutter: settings.motionHoldsShutter,
-            ettr: settings.motionHoldsShutter && mode == .video && appleLogActive ? settings.logETTR : 0
+            holdsShutter: true,
+            ettr: mode == .video && appleLogActive ? settings.logETTR : 0
         )
+        #endif
         controller.setWhiteBalance(kelvin: settings.whiteBalanceKelvin, tint: settings.whiteBalanceTint)
         updateAssist()
         if !settings.waveform { waveform = nil }
@@ -199,9 +264,20 @@ final class CameraEngine {
     // MARK: User actions
 
     func selectMode(_ new: CaptureMode) {
+        #if RWATER
+        captureIntents.requestMode(new)
+        drainCaptureIntents()
+        #else
+        changeMode(new)
+        #endif
+    }
+
+    private func changeMode(_ new: CaptureMode) {
         guard new != mode else { return }
         let previousZoom = digitalZoom
+        #if !RWATER
         digitalZoom = 1
+        #endif
         if send(.switchMode(new)) {
             // Crop and look follow at once; when photo and video share a format this is the whole switch.
             refreshStops()
@@ -227,11 +303,13 @@ final class CameraEngine {
             }
             flipCamera()
         case .photoMode:
+            #if RWATER
+            selectMode(.photo)
+            #else
             if isRecording {
                 if phase == .videoRecording { shutterTapped() }
-            } else {
-                selectMode(.photo)
-            }
+            } else { selectMode(.photo) }
+            #endif
         case .videoMode:
             if !isRecording { selectMode(.video) }
         case .shutter:
@@ -250,6 +328,9 @@ final class CameraEngine {
     }
 
     func selectZoom(_ stop: ZoomStop) {
+        #if RWATER
+        guard !isCapturing, !isPreparing, !isConfiguring else { return }
+        #endif
         // Past 60 fps only the main camera runs, so the other lenses are out of reach until the rate comes down.
         if mode == .video, lens != .front, machine.configuration.format.fps > FormatChooser.highFrameRate, stop.lens != .wide {
             showNotice("\(Self.describe(machine.configuration.format)) runs on the main camera only. Lower the frame rate to switch lenses.")
@@ -278,6 +359,9 @@ final class CameraEngine {
     /// A pinch sets the zoom in the chips' units. The digital zoom on the lens in use follows, and the
     /// camera switches lenses itself where the zoom passes them, so the chips show the value as it goes.
     func setContinuousZoom(_ zoom: Double) {
+        #if RWATER
+        guard !isCapturing, !isPreparing, !isConfiguring else { return }
+        #endif
         let lowest = zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1
         let target = min(max(zoom, lowest), Self.maxZoom)
         // On a single camera nothing hands the lenses over, so a pinch swaps to the lens the zoom has reached (not
@@ -318,6 +402,9 @@ final class CameraEngine {
     }
 
     func flipCamera() {
+        #if RWATER
+        guard !isCapturing, !isPreparing, !isConfiguring else { return }
+        #endif
         let target: LensID = lens == .front ? .wide : .front
         let previousZoom = digitalZoom
         digitalZoom = 1
@@ -362,6 +449,14 @@ final class CameraEngine {
     }
 
     func shutterTapped() {
+        #if RWATER
+        guard access == .granted else { return }
+        guard isRunning || isPreparing else { showNotice("Camera is not ready."); return }
+        if isPreparing || reconfigurationTask != nil || [.reconfiguringMode, .reconfiguringVideoFormat, .reconfiguringLens].contains(phase) {
+            captureIntents.requestShutter()
+            return
+        }
+        #endif
         switch mode {
         case .photo:
             if countdown != nil {
@@ -409,7 +504,54 @@ final class CameraEngine {
         }
     }
 
+    private func refreshConfiguration() {
+        #if RWATER
+        reconfigure()
+        #else
+        Task { await applyConfig() }
+        #endif
+    }
+
+    #if RWATER
+    private func drainCaptureIntents() {
+        guard isRunning, !isPreparing, reconfigurationTask == nil,
+              let action = captureIntents.next(mode: mode, phase: phase, capturing: isCapturing) else { return }
+        switch action {
+        case .switchMode(let requested): changeMode(requested)
+        case .shutter: shutterTapped()
+        case .stopRecording: send(.stopRecordingTap)
+        }
+    }
+    #endif
+
     private func reconfigure() {
+        #if RWATER
+        configurationPending = true
+        guard reconfigurationTask == nil else { return }
+        isConfiguring = true
+        let generation = lifecycleGeneration
+        reconfigurationTask = Task {
+            let blur = Task {
+                try? await Task.sleep(for: .milliseconds(90))
+                if !Task.isCancelled { showsSwitchBlur = true }
+            }
+            defer {
+                blur.cancel()
+                showsSwitchBlur = false
+                reconfigurationTask = nil
+                isConfiguring = false
+                if generation == lifecycleGeneration {
+                    send(.reconfigurationSessionDidFinish)
+                    drainCaptureIntents()
+                }
+            }
+            while configurationPending, generation == lifecycleGeneration, !Task.isCancelled {
+                configurationPending = false
+                let info = await applyConfig()
+                if info.didReconfigure { await waitForFreshFrames() }
+            }
+        }
+        #else
         send(.reconfigurationSessionDidStart)
         Task {
             if mode == .video { _ = await controller.requestMicrophoneAccess() }
@@ -424,6 +566,7 @@ final class CameraEngine {
             showsSwitchBlur = false
             send(.reconfigurationSessionDidFinish)
         }
+        #endif
     }
 
     /// After a rebuild the first frames can still be dark or mid-exposure, so wait for a few.
@@ -443,7 +586,7 @@ final class CameraEngine {
 
     private func reapplyIfAppleLogChanged() {
         guard mode == .video, !isRecording, wantsAppleLog != appleLogRequested else { return }
-        Task { await applyConfig() }
+        refreshConfiguration()
     }
 
     @discardableResult
@@ -466,6 +609,13 @@ final class CameraEngine {
             autoMacro: settings.autoMacro
         )
         let info = await controller.apply(config)
+        activeVideoFormat = info.effectiveFormat ?? machine.configuration.format
+        #if RWATER
+        if let effective = info.effectiveFormat, effective != config.format, info.budgetFallback == nil {
+            showNotice("Using \(Self.describe(effective)) on this camera.")
+            onFormatFallback?(effective)
+        }
+        #endif
         isSingleCamera = info.singleCamera
         focalLengths = info.focalLengths
         rawAvailable = info.rawAvailable
@@ -600,10 +750,18 @@ final class CameraEngine {
         let mirror = mirrorsOutput
         let aspect = settings.aspect
         let heldAs = deviceOrientation
-        controller.capturePhoto(flash: settings.flash, wantsRAW: settings.capturesRAW, rawFormat: settings.rawFormat) { [weak self] outcome in
+        #if RWATER
+        let quality: PhotoCaptureQuality? = settings.photoCaptureQuality
+        #else
+        let quality: PhotoCaptureQuality? = nil
+        #endif
+        controller.capturePhoto(flash: settings.flash, wantsRAW: settings.capturesRAW, rawFormat: settings.rawFormat, quality: quality) { [weak self] outcome in
             Task { @MainActor in
                 guard let self else { return }
                 self.isCapturing = false
+                #if RWATER
+                defer { self.drainCaptureIntents() }
+                #endif
                 if outcome.raw == nil, outcome.processed == nil {
                     self.message = outcome.error?.localizedDescription ?? "The photo could not be captured."
                     return
@@ -628,18 +786,45 @@ final class CameraEngine {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rec-\(UUID().uuidString).mov")
         recordingKeepsLog = appleLogActive && !settings.instantGrade
         recordingIsLog2 = recordingKeepsLog && appleLog2Active
-        controller.startRecording(url: url, fps: machine.configuration.format.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog) { [weak self] in
+        #if RWATER
+        let bitrate = settings.videoBitrate
+        #else
+        let bitrate = VideoBitrate.automatic
+        #endif
+        controller.startRecording(url: url, fps: activeVideoFormat.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog, bitrate: bitrate) { [weak self] in
             Task { @MainActor in self?.recordingDidStart() }
         } onFail: { [weak self] error in
-            Task { @MainActor in
-                self?.controller.setRecordingLocks(exposure: false, whiteBalance: false)
-                self?.message = error.localizedDescription
-                self?.send(.videoRecordingDidFinish)
+            Task { @MainActor in self?.recordingDidFail(error) }
+        }
+        #if RWATER
+        recordingWatchdog?.cancel()
+        recordingWatchdog = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, self.phase == .startingRecording else { return }
+            self.controller.stopRecording { [weak self] _, _ in
+                Task { @MainActor in self?.recordingDidFail(RecorderError.noFrames) }
             }
         }
+        #endif
+    }
+
+    private func recordingDidFail(_ error: Error) {
+        controller.setRecordingLocks(exposure: false, whiteBalance: false)
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+        recordingStart = nil
+        message = error.localizedDescription
+        send(.videoRecordingDidFinish)
+        #if RWATER
+        recordingWatchdog?.cancel()
+        captureIntents.clear()
+        #endif
     }
 
     private func recordingDidStart() {
+        #if RWATER
+        recordingWatchdog?.cancel()
+        #endif
         send(.videoRecordingDidStart)
         recordingSeconds = 0
         recordingStart = Date()
@@ -660,6 +845,9 @@ final class CameraEngine {
                 self.recordingTimer?.invalidate()
                 self.recordingTimer = nil
                 self.recordingStart = nil
+                #if RWATER
+                defer { self.drainCaptureIntents() }
+                #endif
                 self.send(.videoRecordingDidFinish)
                 if let url {
                     self.onVideo?(url, self.recordingKeepsLog, self.recordingIsLog2)

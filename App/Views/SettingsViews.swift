@@ -130,16 +130,23 @@ struct SettingsView: View {
                         ForEach(VideoStabilization.allCases, id: \.self) { Text($0.label.capitalized).tag($0) }
                     }
                     Toggle("Apple Log", isOn: model.binding(\.appleLogVideo))
+                    Toggle("AutoMotion", isOn: model.binding(\.autoMotion))
                     if model.settings.appleLogVideo {
                         if CaptureSessionController.supportsAppleLog2 {
                             Toggle("Apple Log 2", isOn: model.binding(\.appleLog2))
                         }
                         Toggle("Instant Grade", isOn: model.binding(\.instantGrade))
+                        Picker("Log exposure (ETTR)", selection: model.binding(\.logETTR)) {
+                            ForEach(AppSettings.logETTRChoices, id: \.self) { value in
+                                Text(value == 0 ? "Off" : String(format: "+%.1f EV", value)).tag(value)
+                            }
+                        }
+                        .disabled(!model.settings.autoMotion)
                     }
                 } header: {
                     Text("Video")
                 } footer: {
-                    Text("Apple Log is used by default when the iPhone supports it and the preset has an Apple Log LUT; otherwise normal video is recorded. Apple Log 2 (iPhone 17 Pro, iOS 26) records the wider Apple Gamut; every Apple Log LUT is used through an exact Log 2 to Log conversion. Instant Grade on records the preset into the video; off records flat Log, saves the Log file to Photos, and the preset is applied later from the gallery's Redevelop. Cinematic stabilization delays the viewfinder.")
+                    Text("AutoMotion holds 180° and glides ISO smoothly, moving the shutter only at the ISO limits. ETTR brightens Log for cleaner shadows and reduces the push when highlights clip. ETTR requires AutoMotion. Apple Log is used by default when the iPhone supports it and the preset has an Apple Log LUT; otherwise normal video is recorded. Apple Log 2 (iPhone 17 Pro, iOS 26) records the wider Apple Gamut; every Apple Log LUT is used through an exact Log 2 to Log conversion. Instant Grade on records the preset into the video; off records flat Log, saves the Log file to Photos, and the preset is applied later from the gallery's Redevelop. Cinematic stabilization delays the viewfinder.")
                 }
                 .disabled(model.engine.isRecording)
 

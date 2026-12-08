@@ -148,6 +148,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public var videoResolution: VideoResolution = .hd1080
     public var videoFPS = 30
+    public var videoBitrate: VideoBitrate = .automatic
+    public var photoCaptureQuality: PhotoCaptureQuality = .balanced
+    public var underwaterRevision = 0
     public var videoStabilization: VideoStabilization = .standard
     public var appleLogVideo = true
     /// Record Apple Log 2 instead of Apple Log where the iPhone has it (iPhone 17 Pro, iOS 26). Apple Log LUTs are
@@ -181,15 +184,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
     /// Green (negative) to magenta (positive), with a fixed colour temperature.
     public var whiteBalanceTint = 0
     /// Bumped when defaults change; older files adopt the new defaults once.
-    /// AutoMotion holds the shutter on 180° and moves only the ISO (`MotionExposure.Policy.holdShutter`), with
-    /// Apple Log exposed to the right by `logETTR`. RWater turns it on; RCamera keeps the classic loop.
+    /// Legacy switch kept for settings compatibility. RCamera now always uses the held-shutter loop;
+    /// RWater disables AutoMotion entirely through `UnderwaterProfile`.
     public var motionHoldsShutter = false
     /// Buttons of an underwater housing paired as a Bluetooth keyboard drive the camera (`HousingRemote`).
     public var housingKeys = true
     /// Apple Log under AutoMotion is exposed this many stops to the right of the camera's target (ETTR),
     /// taken back while highlights clip. 0 exposes as the camera meters.
     public var logETTR = 0.7
-    public static let logETTRChoices: [Double] = [0, 0.3, 0.7, 1.0]
+    public static let logETTRChoices: [Double] = [0, 0.3, 0.7, 1.0, 1.5]
     public var revision = AppSettings.currentRevision
 
     public static let currentRevision = 2
@@ -208,7 +211,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case videoResolution, videoFPS, videoStabilization, appleLogVideo, appleLog2, instantGrade, autoMotion, separateCameras, autoMacro, revision
         case zebra, focusPeaking, falseColor, histogram, waveform, lockExposureWhileRecording, lockWhiteBalanceWhileRecording
         case whiteBalanceKelvin, whiteBalanceTint
-        case housingKeys, logETTR, motionHoldsShutter
+        case housingKeys, logETTR, motionHoldsShutter, videoBitrate, photoCaptureQuality, underwaterRevision
     }
 
     /// Keys older settings files used.
@@ -247,6 +250,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         photoResolution = (try? c.decode(PhotoResolution.self, forKey: .photoResolution)) ?? photoResolution
         videoResolution = (try? c.decode(VideoResolution.self, forKey: .videoResolution)) ?? videoResolution
         videoFPS = (try? c.decode(Int.self, forKey: .videoFPS)) ?? videoFPS
+        videoBitrate = (try? c.decode(VideoBitrate.self, forKey: .videoBitrate)) ?? videoBitrate
+        photoCaptureQuality = (try? c.decode(PhotoCaptureQuality.self, forKey: .photoCaptureQuality)) ?? photoCaptureQuality
+        underwaterRevision = (try? c.decode(Int.self, forKey: .underwaterRevision)) ?? underwaterRevision
         appleLogVideo = (try? c.decode(Bool.self, forKey: .appleLogVideo)) ?? appleLogVideo
         appleLog2 = (try? c.decode(Bool.self, forKey: .appleLog2)) ?? appleLog2
         instantGrade = (try? c.decode(Bool.self, forKey: .instantGrade)) ?? instantGrade

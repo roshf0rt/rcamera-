@@ -9,17 +9,19 @@ public struct FormatDescriptor: Equatable, Sendable {
     public var width: Int
     public var height: Int
     public var maxFPS: Double
+    public var frameRateRanges: [ClosedRange<Double>]
     public var supportsAppleLog: Bool
     /// 8-bit 4:2:0 full range ('420f'), the usual SDR stream.
     public var isFullRange8Bit: Bool
     /// Pixel count of the largest photo the format can take.
     public var maxPhotoPixels: Int
 
-    public init(index: Int, width: Int, height: Int, maxFPS: Double, supportsAppleLog: Bool = false, isFullRange8Bit: Bool = true, maxPhotoPixels: Int = 0) {
+    public init(index: Int, width: Int, height: Int, maxFPS: Double, supportsAppleLog: Bool = false, isFullRange8Bit: Bool = true, maxPhotoPixels: Int = 0, frameRateRanges: [ClosedRange<Double>] = []) {
         self.index = index
         self.width = width
         self.height = height
         self.maxFPS = maxFPS
+        self.frameRateRanges = frameRateRanges
         self.supportsAppleLog = supportsAppleLog
         self.isFullRange8Bit = isFullRange8Bit
         self.maxPhotoPixels = maxPhotoPixels
@@ -27,6 +29,9 @@ public struct FormatDescriptor: Equatable, Sendable {
 
     var isFourByThree: Bool { abs(width * 3 - height * 4) <= 8 }
     var isSixteenByNine: Bool { abs(width * 9 - height * 16) <= 16 }
+    public func supports(fps: Int) -> Bool {
+        frameRateRanges.isEmpty ? maxFPS >= Double(fps) : frameRateRanges.contains { $0.contains(Double(fps)) }
+    }
 }
 
 public struct VideoFormatChoice: Equatable, Sendable {
@@ -81,7 +86,7 @@ public enum FormatChooser {
         if appleLog, let log = sixteenByNine(formats, width: width, fps: fps, appleLog: true) {
             return VideoFormatChoice(format: log, sharedWithPhoto: false, appleLog: true)
         }
-        if width <= 1920, let photo, (1920 ... 2112).contains(photo.width), photo.maxFPS >= Double(fps) {
+        if width <= 1920, let photo, (1920 ... 2112).contains(photo.width), photo.supports(fps: fps) {
             return VideoFormatChoice(format: photo, sharedWithPhoto: true, appleLog: false)
         }
         if let format = sixteenByNine(formats, width: width, fps: fps, appleLog: false) {
@@ -106,17 +111,17 @@ public enum FormatChooser {
     /// Frame rates offered for a video width: the standard ones some 16:9 format (or, for 1080p, the
     /// photo format) can run. 120 and 240 show up only on cameras that have them (4K120 on recent Pro
     /// iPhones, 1080p240 on most).
-    public static func frameRates(_ formats: [FormatDescriptor], width: Int, candidates: [Int] = [24, 30, 60, 120, 240]) -> [Int] {
+    public static func frameRates(_ formats: [FormatDescriptor], width: Int, candidates: [Int] = [24, 30, 60, 120, 240], appleLog: Bool = false) -> [Int] {
         let photo = photoFormat(formats)
         return candidates.filter { fps in
-            if width <= 1920, let photo, (1920 ... 2112).contains(photo.width), photo.maxFPS >= Double(fps) { return true }
-            return formats.contains { $0.isSixteenByNine && $0.width == width && $0.maxFPS >= Double(fps) }
+            if !appleLog, width <= 1920, let photo, (1920 ... 2112).contains(photo.width), photo.supports(fps: fps) { return true }
+            return formats.contains { $0.isSixteenByNine && $0.width == width && $0.supports(fps: fps) && (!appleLog || $0.supportsAppleLog) }
         }
     }
 
     private static func sixteenByNine(_ formats: [FormatDescriptor], width: Int, fps: Int, appleLog: Bool) -> FormatDescriptor? {
         let candidates = formats.filter {
-            $0.isSixteenByNine && $0.width == width && $0.maxFPS >= Double(fps) && (!appleLog || $0.supportsAppleLog)
+            $0.isSixteenByNine && $0.width == width && $0.supports(fps: fps) && (!appleLog || $0.supportsAppleLog)
         }
         return candidates.max { videoScore($0, appleLog: appleLog).lexicographicallyPrecedes(videoScore($1, appleLog: appleLog)) }
     }

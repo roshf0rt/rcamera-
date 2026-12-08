@@ -2,4 +2,6 @@
 .swiftpm/
 *.xcodeproj/
 xcuserdata/
+__pycache__/
+*.py[cod]
 dist-local/

@@ -46,21 +46,18 @@ final class AppModel {
         settingsStore = SettingsStore(url: base.appendingPathComponent("settings.json"))
 
         #if RWATER
-        // RWater: no film looks, flat Log to grade later, and AutoMotion that holds the shutter.
         var loaded = settingsStore.load()
-        loaded.grainLevel = .off
-        loaded.halationLevel = .off
-        loaded.frame = .off
-        loaded.aspect = .ratio4x3
-        loaded.instantGrade = false
-        loaded.motionHoldsShutter = true
-        loaded.housingKeys = true
+        UnderwaterProfile.prepare(&loaded)
         try? settingsStore.save(loaded)
         #else
         let loaded = settingsStore.load()
         #endif
         settings = loaded
+        #if RWATER
+        presets = UnderwaterProfile.presets
+        #else
         presets = presetLibrary.presets
+        #endif
         captures = captureStore.records
         engine = CameraEngine(settings: loaded)
 
@@ -86,6 +83,7 @@ final class AppModel {
 
     /// The Camera Control button's lists: presets, grain and halation.
     func syncCameraControls() {
+        #if !RWATER
         let presets = visiblePresets
         let selected = presets.firstIndex { $0.id == settings.selectedPresetID } ?? 0
         let levels = GrainLevel.allCases
@@ -104,6 +102,7 @@ final class AppModel {
             },
         ]
         engine.controller.setControlPickers(pickers)
+        #endif
     }
 
     /// Creates a custom preset, from scratch (`base` nil) or from another preset's look and LUTs, with
@@ -211,7 +210,12 @@ final class AppModel {
     /// Starts or stops the volume-button shutter. Called when the setting changes and when the camera
     /// comes to the foreground or goes to the background.
     func syncVolumeShutter(active: Bool) {
-        if active && settings.volumeShutter {
+        #if RWATER
+        let ready = active && engine.isReady
+        #else
+        let ready = active
+        #endif
+        if ready && settings.volumeShutter {
             volumeShutter.start()
         } else {
             volumeShutter.stop()
@@ -223,6 +227,9 @@ final class AppModel {
     func updateSettings(_ change: (inout AppSettings) -> Void) {
         var updated = settings
         change(&updated)
+        #if RWATER
+        UnderwaterProfile.prepare(&updated)
+        #endif
         guard updated != settings else { return }
         let togglesChanged = updated.grainLevel != settings.grainLevel
             || updated.halationLevel != settings.halationLevel
@@ -411,6 +418,10 @@ final class AppModel {
     func prepareLooks() async {
         for preset in presets {
             _ = await baseLook(for: preset)
+            #if RWATER
+            _ = await baseLook(for: preset, slot: .video)
+            _ = await baseLook(for: preset, slot: .appleLog)
+            #endif
         }
     }
 
@@ -457,13 +468,6 @@ final class AppModel {
     /// Resolves the selected preset in the background, then hands it to the camera. The old look stays on
     /// screen until then, and the camera crossfades to the new one.
     private func pushLooks() {
-        #if RWATER
-        // Natural colour: photos and video as the camera makes them, Log shown through the neutral conversion.
-        let log = FilmLook(lut: Self.neutralAppleLog, grain: 0)
-        let log2 = settings.appleLog2 ? FilmLook(lut: AppleLog.forLog2(Self.neutralAppleLog), grain: 0) : nil
-        engine.setLooks(CameraEngine.Looks(photo: .identity, video: .identity, appleLog: log, appleLog2: log2))
-        return
-        #endif
         let preset = selectedPreset
         Task {
             let photo = await cameraLook(for: preset, slot: .photo)
@@ -537,12 +541,6 @@ final class AppModel {
 
         Task {
             let place = saveLocation ? await location.currentPlaceName() : nil
-            #if RWATER
-            // RWater keeps the camera's own picture: full size, its metadata, no preset.
-            let developed = await Task.detached(priority: .userInitiated) {
-                PhotoPipeline.plain(raw: photo.raw, processed: photo.processed, mirror: photo.mirror, orientation: photo.orientation)
-            }.value
-            #else
             let look = await cameraLook(for: preset, slot: .photo)
             let developed = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.develop(
@@ -557,7 +555,6 @@ final class AppModel {
                     orientation: photo.orientation
                 )
             }.value
-            #endif
             processingCount -= 1
             guard let developed else {
                 alert = "The photo could not be processed."

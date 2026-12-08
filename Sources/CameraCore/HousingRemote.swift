@@ -9,6 +9,18 @@ import Foundation
 /// - "4": photo mode (and stops a recording)
 /// - Return: video mode
 public enum HousingRemote {
+    /// Volume observation has no key-up event: suppress a stream of held-key repeats.
+    /// Space/keyboard shutter events do not need this heuristic.
+    public struct VolumePressGate: Sendable {
+        private var lastEvent: TimeInterval?
+        public init() {}
+        public mutating func accept(at time: TimeInterval) -> Bool {
+            defer { lastEvent = time }
+            guard let lastEvent else { return true }
+            return time - lastEvent > 0.7
+        }
+    }
+
     public enum Action: Equatable, Sendable {
         case zoomIn
         case zoomOut

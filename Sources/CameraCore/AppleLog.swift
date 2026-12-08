@@ -156,6 +156,33 @@ public enum AppleLog {
         // The size is in range and the count matches, so this cannot fail.
         return try! LUT3D(size: size, rgba: values)
     }
+
+    /// Adapt a Log-only look to an SDR source: undo the Rec.709 transfer curve, change primaries from
+    /// Rec.709 to Rec.2020, then encode Apple Log. This cannot recover highlights already lost in SDR.
+    /// Baked when packaging RWater, never while switching modes or looks on the camera.
+    public static func forRec709(_ logLUT: LUT3D) -> LUT3D {
+        let size = max(logLUT.size, 33)
+        let scale = Float(size - 1)
+        func linear(_ value: Float) -> Float {
+            value < 0.081 ? value / 4.5 : pow((value + 0.099) / 1.099, 1 / 0.45)
+        }
+        var values: [Float] = []
+        values.reserveCapacity(size * size * size * 4)
+        for b in 0 ..< size {
+            for g in 0 ..< size {
+                for r in 0 ..< size {
+                    let red = linear(Float(r) / scale), green = linear(Float(g) / scale), blue = linear(Float(b) / scale)
+                    let out = logLUT.apply(
+                        r: encode(0.627404 * red + 0.329283 * green + 0.043313 * blue),
+                        g: encode(0.069097 * red + 0.919540 * green + 0.011362 * blue),
+                        b: encode(0.016391 * red + 0.088013 * green + 0.895595 * blue)
+                    )
+                    values += [out.r, out.g, out.b, 1]
+                }
+            }
+        }
+        return try! LUT3D(size: size, rgba: values)
+    }
 }
 
 extension LUT3D {

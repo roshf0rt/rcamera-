@@ -1,28 +1,24 @@
 import Foundation
 
-/// Auto exposure for video that keeps motion cinematic, after Kino's AutoMotion: the camera's metering says
-/// how bright the picture should be, and the loop makes that brightness with the shutter on 180°
-/// (`CineExposure.referenceShutter`) and ISO doing the work, moving a fifth of the way per step so the
-/// picture ramps instead of jumping.
+/// Auto exposure for video. RCamera uses RWater's `Policy.holdShutter`: ISO glides every frame while
+/// the shutter stays on 180° (`CineExposure.referenceShutter`), leaving it only at the ends of the ISO range.
+/// Apple Log can be exposed to the right (`bias`), without handing over to native AE at the ISO limits.
 ///
-/// The ISO is kept comfortable first (`comfortISO`): in dim light the shutter slows up to a stop past 180° before
-/// the ISO climbs. When ISO alone cannot reach the brightness at all, the shutter gives up to one stop (faster in
+/// The legacy `Policy.classic` keeps ISO comfortable first (`comfortISO`): in dim light the shutter slows
+/// up to a stop past 180° before the ISO climbs. When ISO alone cannot reach the brightness at all, the shutter gives up to one stop (faster in
 /// bright light, slower in the dark, never longer than a frame). Past that, for `patience` steps in a row, the light is
 /// out of reach of 180° and the iPhone's own auto exposure takes over, until the light has been back within
 /// 0.7 stops for as long. The wait keeps a brief flash or a noisy meter from throwing the camera between
 /// the two every frame.
-///
-/// RWater runs the loop with `Policy.holdShutter` instead: the shutter stays on 180° and only the ISO moves,
-/// the iPhone's own exposure never takes over, and Apple Log can be exposed to the right (`bias`).
 ///
 /// The meter is the camera's: `AVCaptureDevice.exposureTargetOffset`, which in custom exposure still says
 /// how far the picture is from the camera's target, with the EV bias added.
 public enum MotionExposure {
     /// How the loop splits the light between shutter and ISO.
     public enum Policy: Equatable, Sendable {
-        /// RCamera: a comfortable ISO first, the shutter bends up to a stop, the camera takes over out of reach.
+        /// Legacy: a comfortable ISO first, the shutter bends up to a stop, the camera takes over out of reach.
         case classic
-        /// RWater: the shutter holds 180° and the ISO does all the work; the shutter leaves 180° only past the
+        /// RCamera / RWater: the shutter holds 180° and the ISO does all the work; the shutter leaves 180° only past the
         /// ends of the ISO range, on the same ramp, and the camera never takes over.
         case holdShutter
     }

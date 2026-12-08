@@ -1,9 +1,18 @@
 import AVFoundation
 import CameraCore
 
-enum RecorderError: Error {
+enum RecorderError: LocalizedError {
     case cannotAddInput
     case noFrames
+    case encodingFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .cannotAddInput: "This video format cannot be recorded. Choose a lower resolution, frame rate or bitrate."
+        case .noFrames: "No video frames arrived. Try again or choose a lower video quality."
+        case .encodingFailed: "Video encoding failed. Check free storage and try a lower bitrate."
+        }
+    }
 }
 
 /// Writes already-processed frames and microphone audio into a .mov file.
@@ -16,6 +25,7 @@ final class VideoRecorder {
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let audioInput: AVAssetWriterInput?
     private var sessionStarted = false
+    private var frameWritten = false
     private var startTime = CMTime.invalid
     private let fps: Int
     private var lastBuffer: CVPixelBuffer?
@@ -25,18 +35,17 @@ final class VideoRecorder {
 
     /// `quarterTurns` counter-clockwise turns the file asks players to show the portrait frames with,
     /// for a phone held sideways.
-    init(url: URL, width: Int, height: Int, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, pixelFormat: OSType = kCVPixelFormatType_32BGRA, audioSettings: [String: Any]?) throws {
+    init(url: URL, width: Int, height: Int, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, pixelFormat: OSType = kCVPixelFormatType_32BGRA, bitrate: VideoBitrate = .automatic, audioSettings: [String: Any]?) throws {
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
 
         // High frame rates get fewer bits per pixel, so the encoder keeps up.
-        let bitsPerPixel = fps > 60 ? 0.06 : 0.12
-        let bitrate = max(6_000_000, Int(Double(width * height * fps) * bitsPerPixel))
+        let bitRate = bitrate.bitsPerSecond(width: width, height: height, fps: fps)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate],
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitRate, AVVideoExpectedSourceFrameRateKey: fps, AVVideoMaxKeyFrameIntervalKey: fps * 2],
         ]
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
@@ -73,23 +82,27 @@ final class VideoRecorder {
     }
 
     /// Returns true when this frame started the recording session.
-    func appendVideo(_ buffer: CVPixelBuffer, at time: CMTime) -> Bool {
-        guard writer.status != .failed, writer.status != .cancelled else { return false }
-        var started = false
+    func appendVideo(_ buffer: CVPixelBuffer, at time: CMTime) throws -> Bool {
+        guard writer.status != .failed, writer.status != .cancelled else { throw writer.error ?? RecorderError.encodingFailed }
         if !sessionStarted {
-            guard writer.startWriting() else { return false }
+            guard writer.startWriting() else { throw writer.error ?? RecorderError.encodingFailed }
             writer.startSession(atSourceTime: time)
             startTime = time
             sessionStarted = true
-            started = true
         }
         fillGap(before: time)
-        if videoInput.isReadyForMoreMediaData {
-            adaptor.append(buffer, withPresentationTime: time)
-        }
+        guard videoInput.isReadyForMoreMediaData else { return false }
+        guard adaptor.append(buffer, withPresentationTime: time) else { throw writer.error ?? RecorderError.encodingFailed }
+        let started = !frameWritten
+        frameWritten = true
         lastBuffer = buffer
         lastTime = time
         return started
+    }
+
+    func cancel() {
+        if writer.status == .writing || writer.status == .unknown { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: url)
     }
 
     /// When the camera dropped frames, repeats the previous frame so the video does not stall.
@@ -115,7 +128,7 @@ final class VideoRecorder {
     }
 
     func finish(_ completion: @escaping (URL?, Error?) -> Void) {
-        guard sessionStarted else {
+        guard sessionStarted, frameWritten else {
             writer.cancelWriting()
             completion(nil, RecorderError.noFrames)
             return

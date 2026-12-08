@@ -760,7 +760,8 @@ private struct PulsingDot: View {
 /// Shutter, shutter angle and ISO over the video picture, as the camera runs them. With AutoMotion on, a
 /// light says how they stand against the 180° rule: green on 180° with the picture exposed right, amber
 /// while it ramps or when the shutter had to bend (with the ND filter that would fix it, or LOW LIGHT),
-/// red when the light is out of reach and the iPhone's own exposure runs. A tap switches AutoMotion.
+/// red when the light is out of reach. ETTR shows the Log push in force, amber while the highlight guard
+/// reduces it. A tap switches AutoMotion.
 struct ExposureHUD: View {
     let state: CaptureSessionController.CineState?
     let autoMotion: Bool
@@ -801,13 +802,21 @@ struct ExposureHUD: View {
                         .fill(color)
                         .frame(width: 8, height: 8)
                         .shadow(color: autoMotion ? color.opacity(0.9) : .clear, radius: 4)
-                    Text(label)
-                        .font(.system(size: 11, weight: .bold))
-                        .tracking(0.5)
-                        .foregroundStyle(color)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(width: 66, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(label)
+                            .font(.system(size: 11, weight: .bold))
+                            .tracking(0.5)
+                            .foregroundStyle(color)
+                        if let ettr = state?.ettr, let target = state?.ettrTarget, autoMotion {
+                            Text(String(format: "ETTR %+.1f", ettr))
+                                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(ettr < target - 0.05 ? Self.amber : Self.green)
+                                .transaction { $0.animation = nil }
+                        }
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: 66, alignment: .leading)
                 }
                 divider
                 value(state?.shutter ?? "—", caption: nil, width: 46)
@@ -828,6 +837,7 @@ struct ExposureHUD: View {
         .buttonStyle(PressableStyle())
         .haptic(.selection, trigger: autoMotion)
         .accessibilityLabel("Exposure \(state?.shutter ?? ""), ISO \(state?.iso ?? 0). AutoMotion \(autoMotion ? "on" : "off")")
+        .accessibilityValue(state?.ettr.map { String(format: "ETTR %+.1f EV", $0) } ?? "")
     }
 
     private var divider: some View {

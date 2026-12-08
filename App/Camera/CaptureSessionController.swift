@@ -53,6 +53,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var budgetCost: Double?
         /// A single back camera runs, not the combined one: lenses change by swapping cameras.
         var singleCamera = false
+        var effectiveFormat: VideoFormat?
     }
 
     struct PhotoOutcome: @unchecked Sendable {
@@ -147,7 +148,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     /// Brings the session in line with `config`. Safe to call repeatedly; the last call wins.
     func apply(_ config: Config) async -> DeviceInfo {
+        #if RWATER
+        // Keep the separate audio session warm across photo/video switches.
+        setMicrophone(enabled: true)
+        #else
         setMicrophone(enabled: config.mode == .video)
+        #endif
         return await withCheckedContinuation { continuation in
             sessionQueue.async {
                 continuation.resume(returning: self.applyOnQueue(config))
@@ -156,10 +162,18 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     }
 
     func stop() {
+        setExposureMonitor(video: false, autoMotion: false, fps: 24)
         sessionQueue.async {
             if self.session.isRunning { self.session.stopRunning() }
         }
         setMicrophone(enabled: false)
+    }
+
+    /// Wait for the already requested microphone setup before arming the housing's volume observer.
+    func waitForAudioReady() async {
+        await withCheckedContinuation { continuation in
+            audioQueue.async { continuation.resume() }
+        }
     }
 
     private func backDevice() -> AVCaptureDevice? {
@@ -174,7 +188,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// exists only on single cameras. The lenses then switch by swapping cameras, without the smooth zoom.
     private func device(for position: AVCaptureDevice.Position, highFrameRate: Bool = false, physicalLens: LensID? = nil) -> AVCaptureDevice? {
         if position == .front { return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) }
+        #if !RWATER
         if highFrameRate, let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) { return wide }
+        #endif
         if let physicalLens {
             let type: AVCaptureDevice.DeviceType = switch physicalLens {
             case .ultraWide: .builtInUltraWideCamera
@@ -225,12 +241,14 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 maxFPS: format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0,
                 supportsAppleLog: format.supportedColorSpaces.contains(.appleLog),
                 isFullRange8Bit: subtype == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                maxPhotoPixels: format.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+                maxPhotoPixels: format.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0,
+                frameRateRanges: format.videoSupportedFrameRateRanges.map { $0.minFrameRate ... $0.maxFrameRate }
             )
         }
     }
 
-    private func applyOnQueue(_ config: Config) -> DeviceInfo {
+    private func applyOnQueue(_ requested: Config) -> DeviceInfo {
+        var config = requested
         let position: AVCaptureDevice.Position = config.lens == .front ? .front : .back
         // The multi-camera virtual device offers no formats above 60 fps; the main camera alone does.
         let highFrameRate = config.mode == .video && config.format.fps > FormatChooser.highFrameRate && position == .back
@@ -254,6 +272,21 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             return DeviceInfo(focalLengths: ZoomStop.defaultFocalLengths, rawAvailable: false, appleLogActive: false, didReconfigure: false, frameRates: [:])
         }
 
+        #if RWATER
+        // Validate against the selected lens, never borrow another lens's frame rates.
+        if config.mode == .video {
+            let formats = Self.describe(device.formats)
+            let candidates = [24, 25, 30, 50, 60, 120, 240]
+            var rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates, appleLog: config.appleLog)
+            if rates.isEmpty { rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates) }
+            if rates.isEmpty {
+                config.format.width = 1920
+                config.format.height = 1080
+                rates = FormatChooser.frameRates(formats, width: 1920, candidates: candidates)
+            }
+            config.format.fps = UnderwaterProfile.supportedFPS(config.format.fps, available: rates)
+        }
+        #endif
         let formatPlan = self.plan(for: config, device: device)
         let needsFormat = needsInput
             || formatPlan.index != currentFormatIndex
@@ -265,8 +298,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
         if structural {
             // A new format brings its own exposure limits: the loop starts again from the camera's exposure.
-            motionMode = .native
-            motionStrikes = 0
+            resetMotion()
+            pictureLuma = nil
+            clippedShare = nil
+            highlightGuard = HighlightGuard()
+            guardReadingTime = nil
+            if needsInput { meterSign = nil }
             session.beginConfiguration()
             session.automaticallyConfiguresCaptureDeviceForWideColor = false
             installOutputsIfNeeded()
@@ -286,8 +323,10 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             currentAppleLog = formatPlan.appleLog
             currentAppleLog2Wanted = config.appleLog2
             configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput)
+            #if !RWATER
             if #available(iOS 18.0, *) { installControls(device: device) }
-            if config.separateCameras { avoidDepthAssist(device) }
+            #endif
+            if config.separateCameras { configureSingleCameraFocus(device) }
             session.commitConfiguration()
             // 10-bit Y'CbCr keeps Apple Log precise. The list of pixel formats is only valid after the commit.
             setPixelFormat(tenBit: formatPlan.appleLog)
@@ -328,18 +367,26 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // Rates come from the camera in use and, on the back, from the main camera alone, which is where
         // 120 and 240 fps live.
         var described = Self.describe(device.formats)
+        #if !RWATER
         if position == .back, let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), wide != device {
             described += Self.describe(wide.formats)
         }
+        #endif
+        #if RWATER
+        let candidates = [24, 25, 30, 50, 60, 120, 240]
+        #else
+        let candidates = [24, 30, 60, 120, 240]
+        #endif
         return DeviceInfo(
             focalLengths: focalLengths(),
             rawAvailable: !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty,
             appleLogActive: formatPlan.appleLog,
             appleLog2Active: formatPlan.appleLog && activeAppleLog2,
             didReconfigure: structural && wasRunning,
-            frameRates: [1920: FormatChooser.frameRates(described, width: 1920), 3840: FormatChooser.frameRates(described, width: 3840)],
+            frameRates: [1920: FormatChooser.frameRates(described, width: 1920, candidates: candidates), 3840: FormatChooser.frameRates(described, width: 3840, candidates: candidates)],
             deviceID: device.uniqueID,
-            singleCamera: position == .back && !device.isVirtualDevice
+            singleCamera: position == .back && !device.isVirtualDevice,
+            effectiveFormat: config.mode == .video ? config.format : nil
         )
     }
 
@@ -391,8 +438,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var meterRetryAt = Date.distantPast
     /// Catches a meter read the wrong way while the loop runs (see `MeterWatch`).
     private var meterWatch = MeterWatch()
-    /// The ETTR bias the loop used last, for the readout.
-    private var ettrInForce = 0.0
+    /// The ETTR bias the manual loop used last; nil while the meter is being tested or native AE runs.
+    private var ettrInForce: Double?
     /// How fast the held-shutter loop is moving the exposure (stops per second), and when it last stepped.
     private var motionVelocity = 0.0
     /// The last shutter and ISO the loop asked for.
@@ -402,6 +449,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var pictureLuma: (value: Double, at: Date)?
     private var videoFPS = 24
     private var userLocked = false
+    /// Explicit user override only. Nil is continuous autofocus; neither setting disables LiDAR hardware.
+    private var manualFocusPosition: Float?
     /// Exposure and white balance held where they were when the recording started.
     private var recordingExposureLock = false
     private var recordingWhiteBalanceLock = false
@@ -435,19 +484,21 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var capHeld = false
     private var capLifted = false
 
-    /// Reads exposure out in video mode, and with `autoMotion` runs AutoMotion (`MotionExposure`) at `fps`.
-    /// The loop steps every third frame (at most 30 times a second): a new exposure takes a couple of
-    /// frames to reach the meter, and stepping faster would overshoot. The readout alone runs 8 times a second.
-    /// `holdsShutter` runs `MotionExposure.Policy.holdShutter` (RWater); `ettr` is how far right Apple Log is
-    /// exposed with it, 0 when the camera is not in Log.
-    func setExposureMonitor(video: Bool, autoMotion: Bool, fps: Int, holdsShutter: Bool = false, ettr: Double = 0) {
+    /// Reads exposure in video and runs RWater's per-frame ISO glide while AutoMotion is on.
+    /// `ettr` is the Apple Log push; zero outside Log. The readout alone runs eight times a second.
+    func setExposureMonitor(video: Bool, autoMotion: Bool, fps: Int, holdsShutter: Bool = true, ettr: Double = 0) {
         sessionQueue.async {
+            let policyChanged = self.motionPolicy != (holdsShutter ? .holdShutter : .classic)
             self.motionPolicy = holdsShutter ? .holdShutter : .classic
-            if self.ettrTarget != ettr {
-                self.ettrTarget = ettr
+            let target = video && autoMotion && holdsShutter ? min(max(ettr, 0), 1.5) : 0
+            if self.ettrTarget != target {
+                self.ettrTarget = target
                 self.highlightGuard = HighlightGuard(bias: 0)
+                self.guardReadingTime = nil
+                self.clippedShare = nil
+                if target == 0 { self.ettrInForce = nil }
             }
-            if ettr > 0 {
+            if target > 0 {
                 self.hub.setHighlightHandler { [weak self] share in
                     self?.sessionQueue.async { self?.clippedShare = (share, Date()) }
                 }
@@ -468,10 +519,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let wasOn = self.motionEnabled
             self.motionEnabled = video && autoMotion
             // A new frame rate or a new switch-on starts the loop from the camera's own exposure again.
-            if self.motionEnabled, !wasOn || fpsChanged {
-                self.motionMode = .native
-                self.motionStrikes = 0
-                self.meterProbe = nil
+            if !self.motionEnabled || !wasOn || fpsChanged || policyChanged {
+                self.resetMotion()
             }
             // Holding the shutter, the loop turns the ISO every frame, in small steps; the classic loop ten times a second.
             let interval = self.motionEnabled ? (holdsShutter ? max(16, 1000 / max(fps, 1)) : max(33, 3000 / max(fps, 1))) : 120
@@ -493,13 +542,31 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             // Leaving AutoMotion hands exposure back to the camera, and video HDR with it.
             if wasOn, !self.motionEnabled, !self.userLocked, !self.recordingExposureLock, let device = self.videoInput?.device,
                device.isExposureModeSupported(.continuousAutoExposure) {
-                try? device.lockForConfiguration()
+                guard (try? device.lockForConfiguration()) != nil else { return }
                 if device.activeFormat.isVideoHDRSupported { device.automaticallyAdjustsVideoHDREnabled = true }
                 self.releaseCap(on: device)
                 device.exposureMode = .continuousAutoExposure
                 device.unlockForConfiguration()
             }
         }
+    }
+
+    /// Old ISO commands and ramp speed must not survive a new device, format or switch-on.
+    /// Called only on the session queue.
+    private func resetMotion() {
+        motionMode = .native
+        motionStrikes = 0
+        resetGlide()
+        meterProbe = nil
+        ettrInForce = nil
+    }
+
+    /// Resume from the exposure actually held by a lock, with no accumulated ramp speed.
+    private func resetGlide() {
+        motionVelocity = 0
+        lastCommanded = nil
+        lastMotionStep = Date()
+        meterWatch.reset()
     }
 
     private func meterTick() {
@@ -518,6 +585,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                     meterDetail = "held: recording"
                 } else {
                     // The camera takes no manual exposure here: its auto exposure is held to the 180° time instead.
+                    resetMotion()
                     if releaseVideoHDR(on: device) {
                         meterDetail = "video HDR off"
                     } else {
@@ -621,9 +689,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
         // Which way the meter reads is found out first, by changing the exposure a little and watching it.
         guard let sign = meterSign else {
+            ettrInForce = nil
             return testMeter(device: device, current: current, offset: offset, limits: limits)
         }
         if sign == 0 {
+            ettrInForce = nil
             // The meter did not answer: the camera's own exposure runs, and the test is tried again later.
             if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
@@ -646,22 +716,19 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             }
             bias = min(highlightGuard.bias, ettrTarget)
         }
-        ettrInForce = bias
         // A loop on a meter read the wrong way drives the picture to black while the meter says too bright (or to
         // white while it says too dark). The picture itself tells: then the camera's exposure takes over and the
         // meter is tested again. A dark scene that is simply dark reads dark on both and is left alone.
         let luma = pictureLuma.flatMap { Date().timeIntervalSince($0.at) < 1 ? $0.value : nil }
         if motionMode == .motion, meterWatch.check(offset: offset * sign, pictureLuma: luma) {
-            meterWatch.reset()
             meterSign = nil
-            meterProbe = nil
-            motionMode = .native
-            motionStrikes = 0
+            resetMotion()
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             meterDetail = "meter read the wrong way: testing again"
             return .settling
         }
         if motionMode != .motion { meterWatch.reset() }
+        ettrInForce = bias
         meterDetail = String(format: "meter %+.2f · ISO %d–%d · %@", offset * sign, Int(limits.minISO), Int(limits.maxISO), sign > 0 ? "+" : "−")
         if ettrTarget > 0 { meterDetail += String(format: " · ETTR %+.1f", bias) }
         // Stepping every frame, the camera's reading lags the last setting by a frame or two; the held-shutter loop
@@ -748,6 +815,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let hadWhiteBalance = self.recordingWhiteBalanceLock
             self.recordingExposureLock = exposure
             self.recordingWhiteBalanceLock = whiteBalance
+            if hadExposure, !exposure { self.resetGlide() }
             guard let device = self.videoInput?.device, (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
             // AutoMotion on its own shutter and ISO is held just by stopping the loop.
@@ -964,6 +1032,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// 12 MP photos (or the closest the format offers), and ProRAW where the format supports it unless Bayer RAW is wanted.
     /// `lean` keeps the photo output to its smallest size, without ProRAW, for video formats that need the camera's whole budget.
     private func configurePhotoOutput(device: AVCaptureDevice, resolution: PhotoResolution, rawFormat: RAWFormat, wantsRAW: Bool, lean: Bool = false) {
+        #if RWATER
+        photoOutput.maxPhotoQualityPrioritization = .quality
+        #endif
         let dimensions = device.activeFormat.supportedMaxPhotoDimensions
         // Bayer RAW is the sensor's plain 12 MP frame and only a single camera offers it: the combined back camera
         // (the one that switches lenses) has none, so there ProRAW is saved instead, at the size set. On a single
@@ -977,7 +1048,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let current = photoOutput.maxPhotoDimensions
             if current.width != best.width || current.height != best.height { photoOutput.maxPhotoDimensions = best }
         }
-        let proRAW = !lean && photoOutput.isAppleProRAWSupported && (rawFormat == .proRAW || device.isVirtualDevice)
+        let proRAW = wantsRAW && !lean && photoOutput.isAppleProRAWSupported && (rawFormat == .proRAW || device.isVirtualDevice)
         if proRAW != photoOutput.isAppleProRAWEnabled {
             photoOutput.isAppleProRAWEnabled = proRAW
         }
@@ -1182,6 +1253,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     func setLocked(_ locked: Bool) {
         sessionQueue.async {
             self.userLocked = locked
+            if !locked { self.resetGlide() }
             guard let device = self.videoInput?.device else { return }
             // Unlocking hands exposure back to AutoMotion when it runs.
             if !locked, self.motionEnabled {
@@ -1193,29 +1265,48 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             try? device.lockForConfiguration()
             let focus: AVCaptureDevice.FocusMode = locked ? .locked : .continuousAutoFocus
             let exposure: AVCaptureDevice.ExposureMode = locked ? .locked : .continuousAutoExposure
+            #if RWATER
+            if !locked, let position = self.manualFocusPosition, device.isLockingFocusWithCustomLensPositionSupported {
+                device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
+            } else if device.isFocusModeSupported(focus) { device.focusMode = focus }
+            #else
             if device.isFocusModeSupported(focus) { device.focusMode = focus }
+            #endif
             if device.isExposureModeSupported(exposure) { device.exposureMode = exposure }
             device.unlockForConfiguration()
         }
     }
 
-    /// Holds focus at a lens position (0 close ... 1 far), or with nil goes back to continuous autofocus.
-    /// Separate cameras (RWater: focus without LiDAR): a single physical camera has no fused depth, and the
-    /// depth the camera would otherwise use to smooth zooming and lens changes is switched off where the
-    /// camera offers that switch. Each step is taken only when the camera answers to it.
-    private func avoidDepthAssist(_ device: AVCaptureDevice) {
+    /// Use the selected physical lens and avoid face-driven focus jumps in the housing.
+    /// A physical camera does NOT establish that LiDAR-assisted AF is off. AVFoundation exposes no
+    /// documented LiDAR-off control here; depth output and virtual-camera switching are separate features.
+    private func configureSingleCameraFocus(_ device: AVCaptureDevice) {
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
+        #if !RWATER
         if device.responds(to: NSSelectorFromString("isContinuousZoomWithDepthSupported")),
            device.responds(to: NSSelectorFromString("setContinuousZoomWithDepthEnabled:")),
            (device.value(forKey: "continuousZoomWithDepthSupported") as? Bool) == true {
             device.setValue(false, forKey: "continuousZoomWithDepthEnabled")
         }
+        #endif
         // Fish and divers' masks are not faces: no face-driven focus jumps.
         if device.isFocusModeSupported(.continuousAutoFocus) {
             device.automaticallyAdjustsFaceDrivenAutoFocusEnabled = false
             device.isFaceDrivenAutoFocusEnabled = false
         }
+        #if RWATER
+        // Restore the desired focus mode on a new device/format, before queued capture is allowed.
+        // Normal operation stays automatic. A manual lens position is used only if the user requested it.
+        guard !userLocked else { return }
+        if device.isAutoFocusRangeRestrictionSupported { device.autoFocusRangeRestriction = .none }
+        if let position = manualFocusPosition, device.isLockingFocusWithCustomLensPositionSupported {
+            device.setFocusModeLocked(lensPosition: position, completionHandler: nil)
+        } else if device.isFocusModeSupported(.continuousAutoFocus) {
+            manualFocusPosition = nil
+            device.focusMode = .continuousAutoFocus
+        }
+        #endif
     }
 
     /// Diagnostics for RWater: the camera's Objective-C properties and methods (public and internal) whose names
@@ -1265,6 +1356,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     func setManualFocus(_ position: Float?) {
         sessionQueue.async {
+            self.manualFocusPosition = position.map { min(max($0, 0), 1) }
             guard let device = self.videoInput?.device, (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
             if let position, device.isLockingFocusWithCustomLensPositionSupported {
@@ -1295,7 +1387,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     // MARK: Photo
 
-    func capturePhoto(flash: FlashMode, wantsRAW: Bool, rawFormat: RAWFormat, completion: @escaping @Sendable (PhotoOutcome) -> Void) {
+    func capturePhoto(flash: FlashMode, wantsRAW: Bool, rawFormat: RAWFormat, quality: PhotoCaptureQuality? = nil, completion: @escaping @Sendable (PhotoOutcome) -> Void) {
         sessionQueue.async {
             let codec: AVVideoCodecType = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
             let settings: AVCapturePhotoSettings
@@ -1318,6 +1410,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 }
             }
 
+            if let quality, !wantsRAW {
+                settings.photoQualityPrioritization = switch quality {
+                case .speed: .speed
+                case .balanced: .balanced
+                case .quality: .quality
+                }
+            }
             let flashMode: AVCaptureDevice.FlashMode = switch flash {
             case .off: .off
             case .auto: .auto
@@ -1345,11 +1444,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     // MARK: Video
 
-    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, onStart: @escaping @Sendable () -> Void, onFail: @escaping @Sendable (Error) -> Void) {
+    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, onStart: @escaping @Sendable () -> Void, onFail: @escaping @Sendable (Error) -> Void) {
         // The audio queue owns the microphone session and its cached writer settings.
         audioQueue.async {
             let settings = self.audioSession.isRunning ? self.audioSettings : nil
-            self.hub.startRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: settings, onStart: onStart, onFail: onFail)
+            self.hub.startRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, bitrate: bitrate, audioSettings: settings, onStart: onStart, onFail: onFail)
         }
     }
 

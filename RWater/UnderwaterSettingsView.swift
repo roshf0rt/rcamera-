@@ -1,13 +1,20 @@
 import CameraCore
 import SwiftUI
 
-/// Few settings, set on the surface before the dive: quality, Log and its exposure, focus, and the housing keys.
+/// Only settings that affect the shot, recording quality, or focusing through the housing.
 struct UnderwaterSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
-    private static func ettrLabel(_ value: Double) -> String {
-        value == 0 ? "Off" : String(format: "+%.1f EV", value)
+    private var frameRates: [Int] {
+        let width = model.settings.videoResolution.size.width
+        return model.engine.frameRates[width] ?? [model.settings.videoFPS]
+    }
+
+    private var estimatedSize: Int {
+        let size = model.settings.videoResolution.size
+        let bitrate = model.settings.videoBitrate.bitsPerSecond(width: size.width, height: size.height, fps: model.settings.videoFPS)
+        return Int((Double(bitrate) * 60 / 8 / 1_000_000).rounded())
     }
 
     var body: some View {
@@ -15,136 +22,91 @@ struct UnderwaterSettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Resolution", selection: model.binding(\.videoResolution)) {
-                        ForEach(VideoResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                    Picker("Resolution", selection: Binding(
+                        get: { model.settings.videoResolution },
+                        set: { resolution in
+                            model.updateSettings {
+                                $0.videoResolution = resolution
+                                $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: engine.frameRates[resolution.size.width] ?? [30])
+                            }
+                        }
+                    )) {
+                        ForEach(VideoResolution.allCases.filter { engine.frameRates[$0.size.width]?.isEmpty != true }, id: \.self) {
+                            Text($0.label).tag($0)
+                        }
                     }
                     Picker("Frame rate", selection: model.binding(\.videoFPS)) {
-                        let rates = engine.frameRates[model.settings.videoResolution.size.width] ?? []
-                        ForEach(rates.isEmpty ? [24, 25, 30, 60] : rates, id: \.self) { Text("\($0) fps").tag($0) }
+                        ForEach(frameRates, id: \.self) { Text("\($0) fps").tag($0) }
+                    }
+                    Picker("Bitrate (HEVC)", selection: model.binding(\.videoBitrate)) {
+                        ForEach(VideoBitrate.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    HStack {
+                        Text("Approx. per minute")
+                        Spacer()
+                        Text("\(estimatedSize) MB").foregroundStyle(.secondary)
                     }
                     Picker("Stabilization", selection: model.binding(\.videoStabilization)) {
-                        ForEach(VideoStabilization.allCases, id: \.self) { Text($0.label.capitalized).tag($0) }
+                        Text("Off").tag(VideoStabilization.off)
+                        Text("Standard").tag(VideoStabilization.standard)
                     }
                     Toggle("Apple Log", isOn: model.binding(\.appleLogVideo))
                     if model.settings.appleLogVideo {
-                        if CaptureSessionController.supportsAppleLog2 {
-                            Toggle("Apple Log 2", isOn: model.binding(\.appleLog2))
-                        }
-                        Picker("Log exposure (ETTR)", selection: model.binding(\.logETTR)) {
-                            ForEach(AppSettings.logETTRChoices, id: \.self) { Text(Self.ettrLabel($0)).tag($0) }
-                        }
+                        Toggle("Save video with LUT", isOn: model.binding(\.instantGrade))
                     }
-                    Toggle("AutoMotion", isOn: model.binding(\.autoMotion))
                 } header: {
                     Text("Video")
                 } footer: {
-                    Text("AutoMotion keeps the shutter at 180° (1/\(model.settings.videoFPS * 2) s) and turns only ISO, so motion looks the same through the whole clip; the shutter moves only when ISO runs out. Log is recorded flat and exposed to the right by the chosen amount for cleaner shadows; a highlight guard pulls it back as soon as bright areas start to clip.")
+                    Text("Auto bitrate follows resolution and frame rate. Apple Log off gives faster switching. With Log on, turn off Save video with LUT to keep a flat original; the LUT still appears in the viewfinder. Exposure is automatic.")
                 }
-                .disabled(engine.isRecording)
 
                 Section {
                     Picker("Resolution", selection: model.binding(\.photoResolution)) {
-                        ForEach(PhotoResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                        Text("12 MP · fast").tag(PhotoResolution.mp12)
+                        Text("Maximum available").tag(PhotoResolution.mp48)
                     }
-                    Toggle("Capture RAW", isOn: model.binding(\.capturesRAW))
-                    if model.settings.capturesRAW {
-                        Picker("RAW format", selection: model.binding(\.rawFormat)) {
-                            ForEach(RAWFormat.allCases, id: \.self) { Text($0.label).tag($0) }
+                    Picker("Capture quality", selection: model.binding(\.photoCaptureQuality)) {
+                        ForEach(PhotoCaptureQuality.allCases.filter { $0 != .speed || model.settings.photoResolution == .mp12 }, id: \.self) {
+                            Text($0.label).tag($0)
                         }
                     }
                 } header: {
-                    Text("Photo")
+                    Text("Photo · HEIC")
                 } footer: {
-                    Text("Photos are real captures from the sensor, not frames of the video stream.")
+                    Text("12 MP and 1080p give the fastest photo/video switching. Maximum resolution uses the largest photo supported by the selected camera, up to 48 MP, and takes longer. The selected LUT is saved into photos.")
                 }
 
-                Section {
-                    Toggle("Manual focus", isOn: Binding(
+                Section("Focus & viewfinder") {
+                    Toggle("Hold focus manually", isOn: Binding(
                         get: { engine.manualFocus != nil },
                         set: { engine.setManualFocus($0 ? 0.5 : nil) }
                     ))
-                    if let position = engine.manualFocus {
+                    if engine.manualFocus != nil {
                         HStack {
-                            Image(systemName: "camera.macro").foregroundStyle(Theme.secondaryText)
-                            Slider(value: Binding(get: { position }, set: { engine.setManualFocus($0) }), in: 0 ... 1)
-                            Image(systemName: "mountain.2").foregroundStyle(Theme.secondaryText)
+                            Image(systemName: "camera.macro")
+                            Slider(value: Binding(get: { engine.manualFocus ?? 0.5 }, set: { engine.setManualFocus($0) }), in: 0 ... 1)
+                            Image(systemName: "mountain.2")
                         }
                     }
-                    Toggle("Focus without LiDAR", isOn: model.binding(\.separateCameras))
                     Toggle("Grid", isOn: model.binding(\.isGridEnabled))
-                    Toggle("Save location", isOn: model.binding(\.savesLocation))
-                } header: {
-                    Text("Camera")
-                } footer: {
-                    Text("Manual focus holds the lens where you put it, so it does not hunt in murky water or on passing fish. A tap on the picture goes back to autofocus. Focus without LiDAR runs one lens at a time instead of the combined camera, so no fused depth (LiDAR) steers focus or lens changes, and turns off face-driven focus; iOS has no direct LiDAR switch, so test it on land in dim light. Hold the picture to lock exposure.")
                 }
 
                 Section {
-                    Toggle("Housing buttons", isOn: model.binding(\.housingKeys))
-                    HStack {
-                        Text("Status")
-                        Spacer()
-                        Text(model.housing.isConnected ? "Connected" : "Not connected")
-                            .foregroundStyle(model.housing.isConnected ? Theme.accent : Theme.secondaryText)
-                    }
-                    ForEach(HousingRemote.legend, id: \.key) { item in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(item.key).font(.system(size: 15, weight: .semibold, design: .monospaced))
-                            Spacer(minLength: 12)
-                            Text(item.action)
-                                .multilineTextAlignment(.trailing)
-                                .foregroundStyle(Theme.secondaryText)
-                        }
-                    }
+                    Label(model.housing.isConnected ? "Housing connected" : "Housing not connected", systemImage: "keyboard")
                 } header: {
-                    Text("Housing")
+                    Text("Housing buttons")
                 } footer: {
-                    Text("Pair the housing in the iPhone's Bluetooth settings; it connects as a keyboard. The screen stays on while RWater is open.")
-                }
-
-                Section {
-                    NavigationLink("Focus internals") { FocusInternalsView() }
-                } header: {
-                    Text("Diagnostics")
-                } footer: {
-                    Text("Lists what the camera has inside for focus, depth and LiDAR, to look for a way to switch LiDAR-assisted focus off. Share the list with the developer.")
-                }
-
-                Section {} footer: {
-                    Text("RWater \(SettingsView.version)").font(.system(size: 12, design: .monospaced))
+                    Text("Volume / Space: shutter. 1 / 2: zoom (hold to move). 4: photo, stopping video first. Return: video. 3: front/back. Pair the housing in iPhone Bluetooth settings. The screen stays awake while the camera is open.")
                 }
             }
+            .disabled(engine.isRecording || engine.isPreparing || engine.isConfiguring)
             .scrollContentBackground(.hidden)
             .background(Color.black)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
         .preferredColorScheme(.dark)
         .tint(Theme.accent)
-    }
-}
-
-/// The camera's focus, depth and LiDAR internals, as text to share.
-struct FocusInternalsView: View {
-    @Environment(AppModel.self) private var model
-    @State private var lines: [String] = []
-
-    var body: some View {
-        List(lines, id: \.self) { line in
-            Text(line)
-                .font(.system(size: 12, design: .monospaced))
-                .textSelection(.enabled)
-        }
-        .navigationTitle("Focus internals")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                ShareLink(item: lines.joined(separator: "\n")) { Image(systemName: "square.and.arrow.up") }
-            }
-        }
-        .onAppear { lines = model.engine.focusInternals() }
     }
 }

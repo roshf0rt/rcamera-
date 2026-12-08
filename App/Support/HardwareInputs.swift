@@ -47,6 +47,11 @@ final class VolumeShutter {
 
     private var observation: NSKeyValueObservation?
     private var resting: Float = 0.5
+    private var originalVolume: Float = 0.5
+    private var lastPress = Date.distantPast
+    #if RWATER
+    private var volumePressGate = HousingRemote.VolumePressGate()
+    #endif
     private let volumeView: MPVolumeView = {
         let view = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
         view.alpha = 0.01
@@ -54,28 +59,50 @@ final class VolumeShutter {
     }()
 
     func start() {
+        guard observation == nil else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(true)
-        resting = session.outputVolume
-        observation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in self?.volumeChanged() }
+        originalVolume = session.outputVolume
+        resting = min(max(originalVolume, 0.1), 0.9)
+        lastPress = .distantPast
+        #if RWATER
+        volumePressGate = HousingRemote.VolumePressGate()
+        #endif
+        observation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let value = change.newValue else { return }
+            Task { @MainActor in self?.volumeChanged(to: value) }
         }
         if volumeView.superview == nil {
             let window = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first
             window?.addSubview(volumeView)
         }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.observation != nil else { return }
+            self.volumeView.subviews.compactMap { $0 as? UISlider }.first?.value = self.resting
+        }
     }
 
     func stop() {
+        let wasActive = observation != nil
         observation = nil
+        if wasActive { volumeView.subviews.compactMap { $0 as? UISlider }.first?.value = originalVolume }
         volumeView.removeFromSuperview()
     }
 
-    private func volumeChanged() {
-        let now = AVAudioSession.sharedInstance().outputVolume
+    private func volumeChanged(to now: Float) {
+        guard observation != nil else { return }
         // Putting the volume back fires this observer again; the same level means nothing was pressed.
         guard abs(now - resting) > 0.01 else { return }
-        onPress?()
+        #if RWATER
+        // The volume API has no key-up event. Treat a run of repeats as one housing press,
+        // so holding the shutter cannot repeatedly start and stop video.
+        if volumePressGate.accept(at: ProcessInfo.processInfo.systemUptime) { onPress?() }
+        #else
+        if Date().timeIntervalSince(lastPress) > 0.18 {
+            lastPress = Date()
+            onPress?()
+        }
+        #endif
         volumeView.subviews.compactMap { $0 as? UISlider }.first?.value = resting
     }
 }

@@ -20,6 +20,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private struct PendingRecording {
         var url: URL
         var fps: Int
+        var bitrate: VideoBitrate
         /// The phone held sideways: the file says to show the frames turned.
         var quarterTurns: Int
         /// Apple Log frames are written as they come, not graded.
@@ -71,6 +72,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var pending: PendingRecording?
     private var recorder: VideoRecorder?
     private var startNotification: (() -> Void)?
+    private var recordingFailure: ((Error) -> Void)?
     private var deliveredFrames = 0
 
     private let previewPool = PixelBufferPool()
@@ -222,10 +224,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     // MARK: Recording
 
-    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
+    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         lock.lock()
-        pending = PendingRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: audioSettings, requestTime: now, onStart: onStart, onFail: onFail)
+        pending = PendingRecording(url: url, fps: fps, bitrate: bitrate, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: audioSettings, requestTime: now, onStart: onStart, onFail: onFail)
         lock.unlock()
     }
 
@@ -235,6 +237,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let hadPending = pending != nil
         self.recorder = nil
         pending = nil
+        startNotification = nil
+        recordingFailure = nil
         lock.unlock()
 
         guard let recorder else {
@@ -425,6 +429,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                     quarterTurns: pending.quarterTurns,
                     keepsLog: pending.keepsLog,
                     pixelFormat: pending.keepsLog ? CVPixelBufferGetPixelFormatType(buffer) : kCVPixelFormatType_32BGRA,
+                    bitrate: pending.bitrate,
                     audioSettings: pending.audioSettings
                 )
             } catch {
@@ -438,15 +443,31 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             self.recorder = recorder
             self.pending = nil
             startNotification = pending.onStart
+            recordingFailure = pending.onFail
             lock.unlock()
         }
 
-        if let recorder, recorder.appendVideo(buffer, at: time) {
-            lock.lock()
-            let notify = startNotification
-            startNotification = nil
-            lock.unlock()
-            notify?()
+        if let recorder {
+            do {
+                if try recorder.appendVideo(buffer, at: time) {
+                    lock.lock()
+                    let notify = startNotification
+                    startNotification = nil
+                    lock.unlock()
+                    notify?()
+                }
+            } catch {
+                lock.lock()
+                let report = self.recorder === recorder ? recordingFailure : nil
+                if self.recorder === recorder {
+                    self.recorder = nil
+                    recordingFailure = nil
+                    startNotification = nil
+                }
+                lock.unlock()
+                recorder.cancel()
+                report?(error)
+            }
         }
     }
 

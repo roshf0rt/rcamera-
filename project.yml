@@ -71,6 +71,10 @@ targets:
           - Resources/Assets.xcassets/**
           - Resources/Assets.xcassets
       - path: RWater
+        excludes:
+          - Resources/LUTs/**
+      - path: RWater/Resources/LUTs
+        type: folder
     dependencies:
       - package: RCamera
         product: CameraCore
