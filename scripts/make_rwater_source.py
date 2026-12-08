@@ -46,7 +46,7 @@ def make_source(ipa: Path, repository: str, tag: str, asset_name: str, date: str
             "bundleIdentifier": info["CFBundleIdentifier"],
             "developerName": repository.split("/")[0],
             "subtitle": "Photo, video and seven LUTs for an underwater housing",
-            "localizedDescription": "Automatic exposure and continuous autofocus, housing buttons, fast photo/video switching, HEVC bitrate and FPS controls. Natural, Clear, JaneSu, Velvet, Solstice, Film 03 and Sanda. Unsigned IPA: sign with your certificate in Feather.",
+            "localizedDescription": "Automatic exposure and continuous autofocus, housing buttons, HEVC bitrate/FPS and Cinematic stabilization. Original photo/video capture, Natural Rec.709 video preview and a separate LUT editor: Natural, Clear, JaneSu, Velvet, Solstice, Film 03 and Sanda. Video LUT export is optional. Unsigned IPA: sign with your certificate in Feather.",
             "version": version,
             "versionDate": date or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "downloadURL": f"{base}/{quote(asset_name, safe='')}",

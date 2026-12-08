@@ -652,7 +652,14 @@ final class CameraEngine {
         if !info.frameRates.isEmpty { frameRates = info.frameRates }
         settleRotation(deviceID: info.deviceID)
         syncExposure()
-        // Apple Log asked for, but the camera has no Log format at this frame rate: say so once.
+        // Apple Log asked for, but the selected camera/format cannot deliver it: say so once.
+        #if RWATER
+        if appleLogRequested, !info.appleLogActive, info.budgetFallback == nil {
+            let note = "Apple Log недоступен на этой камере при \(Self.describe(activeVideoFormat)). Записывается SDR без LUT."
+            if lastLogNote != note { message = note }
+            lastLogNote = note
+        } else { lastLogNote = nil }
+        #else
         if appleLogRequested, !info.appleLogActive, info.budgetFallback == nil, config.format.fps > FormatChooser.highFrameRate {
             let note = "This iPhone has no Apple Log format at \(Self.describe(config.format)), so it is recorded with the preset. Pick a lower frame rate for Log."
             if lastLogNote != note { message = note }
@@ -660,6 +667,7 @@ final class CameraEngine {
         } else {
             lastLogNote = nil
         }
+        #endif
         if let fallback = info.budgetFallback {
             let load = info.budgetCost.map { " (load \(String(format: "%.2f", $0)), the limit is 1)" } ?? ""
             message = "\(Self.describe(config.format)) is more than the camera can run here\(load), so \(Self.describe(fallback)) is used."

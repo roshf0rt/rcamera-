@@ -222,13 +222,27 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let usePreset = config.wantsRAW && photoPresetPositions.contains(device.position)
             return FormatPlan(index: usePreset ? nil : photo?.index, appleLog: false, fallbackPreset: fallback)
         }
-        let choice = FormatChooser.videoFormat(
+        var choice = FormatChooser.videoFormat(
             formats,
             width: config.format.width,
             fps: config.format.fps,
             appleLog: config.appleLog && device.position == .back,
             photo: photo
         )
+        #if RWATER
+        // Prefer a format that really offers the chosen stabilization at this resolution/FPS.
+        // Never sacrifice Apple Log just to make a stabilization toggle appear to work.
+        if config.stabilization != .off {
+            let mode: AVCaptureVideoStabilizationMode = config.stabilization == .cinematic ? .cinematic : .standard
+            let stabilized = formats.filter { device.formats[$0.index].isVideoStabilizationModeSupported(mode) }
+            let sharedPhoto = photo.flatMap { candidate in stabilized.contains(where: { $0.index == candidate.index }) ? candidate : nil }
+            if let preferred = FormatChooser.videoFormat(stabilized, width: config.format.width, fps: config.format.fps,
+                                                        appleLog: config.appleLog && device.position == .back, photo: sharedPhoto),
+               preferred.appleLog || choice?.appleLog != true {
+                choice = preferred
+            }
+        }
+        #endif
         return FormatPlan(index: choice?.format.index, appleLog: choice?.appleLog ?? false, fallbackPreset: fallback)
     }
 

@@ -40,7 +40,9 @@ struct UnderwaterSettingsView: View {
                     Text("Видоискатель показывает Natural в Rec.709. В файл сохраняется оригинал: SDR или Apple Log. LUT применяется при сохранении копии в редакторе. Cinematic обрезает кадр и добавляет задержку; если формат его не поддерживает, применяется стандартная стабилизация или отключается.")
                 }
                 Section {
-                    Picker("Разрешение", selection: model.binding(\.photoResolution)) {
+                    Picker("Разрешение", selection: Binding(get: {
+                        engine.availablePhotoResolutions.contains(model.settings.photoResolution) ? model.settings.photoResolution : .mp12
+                    }, set: { value in model.updateSettings { $0.photoResolution = value } })) {
                         ForEach(engine.availablePhotoResolutions, id: \.self) { Text($0.label).tag($0) }
                     }
                 } header: { Text("Фото · HEIC") } footer: {
