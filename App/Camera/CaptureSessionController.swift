@@ -33,7 +33,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var separateCameras: Bool = false
         /// The setting: the combined camera may switch to the ultra wide by itself for close subjects.
         var autoMacro: Bool = false
-        var singleVideoOutput = false
     }
 
     struct DeviceInfo: Sendable {
@@ -99,6 +98,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var outputsInstalled = false
     private var hasRecordOutput = false
     private var wantsSeparateRecordStream = true
+    #if RWATER
+    private var currentLogOpenGate = false
+    #endif
     private var currentPosition: AVCaptureDevice.Position?
     /// True while the input is the physical wide camera for 120/240 fps video.
     private var currentHighFrameRate = false
@@ -298,7 +300,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let log2 = false
             #endif
             #if RWATER
-            let dataOutput = !format.unsupportedCaptureOutputClasses.contains { $0 == AVCaptureVideoDataOutput.self }
+            // ProRes RAW and Bayer descriptors can expose preview proxies. Those proxies do not
+            // establish availability of a native, full-resolution Log video data stream.
+            let rawSubtypes: [FourCharCode] = [0x6170726E, 0x61707268, 0x62703136, 0x62747032] // aprn, aprh, bp16, btp2
+            let dataOutput = !rawSubtypes.contains(subtype)
+                && !format.unsupportedCaptureOutputClasses.contains { $0 == AVCaptureVideoDataOutput.self }
             #else
             let dataOutput = true
             #endif
@@ -364,7 +370,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             virtualFormats: combinedFormats
         )
         let virtualGateAvailable = requestedOpenGate && !UnderwaterProfile.openGateRates(combinedFormats, appleLog: config.appleLog).isEmpty
-        let physicalRequired = needsPhysical && !(virtualGateAvailable && !gateLenses.contains(config.lens))
+        let physicalLogGate = requestedOpenGate && config.appleLog && gateLenses.contains(config.lens)
+        let physicalRequired = physicalLogGate || (needsPhysical && !(virtualGateAvailable && !gateLenses.contains(config.lens)))
         #else
         let physicalRequired = false
         #endif
@@ -409,13 +416,15 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
         #endif
         let leanPhotoOutput = config.mode == .video && (config.format.fps > FormatChooser.highFrameRate || config.format.openGate)
+        let formatPlan = self.plan(for: config, device: device)
         #if RWATER
-        let separateStream = config.mode == .video && config.appleLog
-            && config.format.fps <= FormatChooser.highFrameRate && !config.singleVideoOutput
+        let logOpenGate = config.mode == .video && config.format.openGate && formatPlan.appleLog
+        let separateStream = config.mode == .video && formatPlan.appleLog && !logOpenGate
+            && config.format.fps <= FormatChooser.highFrameRate
+        let usePhotoOutput = !formatPlan.appleLog
         #else
         let separateStream = !leanPhotoOutput
         #endif
-        let formatPlan = self.plan(for: config, device: device)
         let needsFormat = needsInput
             || formatPlan.index != currentFormatIndex
             || formatPlan.appleLog != currentAppleLog
@@ -423,6 +432,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             || (formatPlan.index == nil && session.sessionPreset != formatPlan.fallbackPreset)
         #if RWATER
         let structural = needsFormat || !outputsInstalled || wantsSeparateRecordStream != separateStream
+            || currentLogOpenGate != logOpenGate
         #else
         let structural = needsFormat || !outputsInstalled
         #endif
@@ -439,6 +449,15 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             session.beginConfiguration()
             session.automaticallyConfiguresCaptureDeviceForWideColor = false
             installOutputsIfNeeded()
+            #if RWATER
+            if logOpenGate || currentLogOpenGate {
+                // Release legacy pixel-format overrides before changing the device's active format.
+                previewOutput.videoSettings = [:]
+                recordOutput.videoSettings = [:]
+            }
+            if !usePhotoOutput, session.outputs.contains(photoOutput) { session.removeOutput(photoOutput) }
+            if formatPlan.appleLog { configureNativePreview(enabled: false) }
+            #endif
             setRecordStream(separate: separateStream)
             wantsSeparateRecordStream = separateStream
             if needsInput {
@@ -455,7 +474,17 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             currentFormatIndex = formatPlan.index
             currentAppleLog = formatPlan.appleLog
             currentAppleLog2Wanted = config.appleLog2
+            #if RWATER
+            currentLogOpenGate = logOpenGate
+            if usePhotoOutput, !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
+                session.addOutput(photoOutput)
+            }
+            if session.outputs.contains(photoOutput) {
+                configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput)
+            }
+            #else
             configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput)
+            #endif
             #if !RWATER
             if #available(iOS 18.0, *) { installControls(device: device) }
             #endif
@@ -469,7 +498,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             #if RWATER
             let nativeSize = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
             let nativeVideo = config.mode == .video && Int(nativeSize.width) * 9 == Int(nativeSize.height) * 16
-            setPixelFormat(tenBit: formatPlan.appleLog, nativeSDRRecording: position == .back && (config.format.openGate || nativeVideo))
+            setPixelFormat(tenBit: formatPlan.appleLog, nativeSDRRecording: position == .back && (config.format.openGate || nativeVideo),
+                prefer420: logOpenGate)
             configureNativePreview(enabled: !formatPlan.appleLog)
             #else
             setPixelFormat(tenBit: formatPlan.appleLog)
@@ -479,11 +509,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             // step down to the next lighter format and say which one runs.
             let cost = Double(session.hardwareCost)
             #if RWATER
-            if config.format.openGate, hasRecordOutput, cost > 1 {
-                var next = config
-                next.singleVideoOutput = true
-                return applyOnQueue(next)
-            }
             let lighter = lighterFormat(than: config.format, on: device, appleLog: config.appleLog)
             #else
             let lighter = FormatChooser.lighter(than: config.format)
@@ -499,12 +524,14 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
 
         // A new photo size does not need a new format, so it is applied on every configuration.
-        if !structural { configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput) }
+        if !structural, session.outputs.contains(photoOutput) {
+            configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput)
+        }
 
         // RAW is what Redevelop works from. If the chosen format has none, fall back to the photo preset once.
         let rawKey = rawFallbackKey(for: device)
         #if RWATER
-        let rawMissing = !photoOutput.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+        let rawMissing = config.mode == .photo && !photoOutput.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
         #else
         let rawMissing = photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         #endif
@@ -564,7 +591,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let recordSettings = (hasRecordOutput ? recordOutput : previewOutput).videoSettings
         let recordPixelFormat = (recordSettings?[kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?.uint32Value
         let nativeLog = device.activeColorSpace == .appleLog || activeAppleLog2
-        let keepsLog = nativeLog && (recordPixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        // The native output dictionary can omit its pixel format until frames arrive. For Open
+        // Gate, CameraEngine verifies the full-size 10-bit Log frame before arming the shutter.
+        let keepsLog = nativeLog && (logOpenGate || recordPixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             || recordPixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange)
         let usesNativePreview = !formatPlan.appleLog
         let dimensions = photoOutput.maxPhotoDimensions
@@ -583,7 +612,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         #endif
         return DeviceInfo(
             focalLengths: focals,
-            rawAvailable: !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty,
+            rawAvailable: session.outputs.contains(photoOutput) && !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty,
             appleLogActive: keepsLog,
             appleLog2Active: keepsLog && activeAppleLog2,
             didReconfigure: structural && wasRunning,
@@ -1166,14 +1195,18 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         outputsInstalled = true
 
         for output in [previewOutput, recordOutput] {
+            #if RWATER
+            output.videoSettings = [:]
+            #else
             output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            #endif
             output.alwaysDiscardsLateVideoFrames = true
             output.setSampleBufferDelegate(hub, queue: captureQueue)
         }
         if session.canAddOutput(previewOutput) { session.addOutput(previewOutput) }
-        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         // A second video output needs iOS 16 and a capable device. Without it the viewfinder stream is recorded.
         #if !RWATER
+        if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
         if session.canAddOutput(recordOutput) {
             session.addOutput(recordOutput)
             hasRecordOutput = true
@@ -1277,17 +1310,25 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         return false
     }
 
-    private func setPixelFormat(tenBit: Bool, nativeSDRRecording: Bool = false) {
+    private func setPixelFormat(tenBit: Bool, nativeSDRRecording: Bool = false, prefer420: Bool = false) {
         for output in hasRecordOutput ? [previewOutput, recordOutput] : [previewOutput] {
             let available = output.availableVideoPixelFormatTypes
             let wanted: OSType
-            if tenBit, available.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
+            if tenBit, prefer420, available.contains(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
+                wanted = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else if tenBit, available.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
                 wanted = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
             } else if tenBit, available.contains(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
                 wanted = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             } else if nativeSDRRecording, available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
                 wanted = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             } else {
+                #if RWATER
+                guard !tenBit, available.contains(kCVPixelFormatType_32BGRA) else {
+                    output.videoSettings = [:]
+                    continue
+                }
+                #endif
                 wanted = kCVPixelFormatType_32BGRA
             }
             let current = (output.videoSettings?[kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?.uint32Value

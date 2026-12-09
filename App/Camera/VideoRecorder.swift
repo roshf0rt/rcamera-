@@ -56,6 +56,9 @@ final class VideoRecorder {
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: compression,
         ]
+        #if RWATER
+        guard writer.canApply(outputSettings: videoSettings, forMediaType: .video) else { throw RecorderError.cannotAddInput }
+        #endif
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
         // A positive angle shows the frames turned clockwise, so counter-clockwise turns are negative.

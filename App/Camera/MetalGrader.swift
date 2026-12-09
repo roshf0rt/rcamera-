@@ -83,6 +83,8 @@ private struct GradeParams {
     var vibrance: Float = 0
     var hasRolloff: Int32 = 0
     var rolloffThreshold: Float = 1
+    var sourceStepX: Float = 1
+    var sourceStepY: Float = 1
 }
 
 /// Where one overlay layer samples its texture, in the shader's terms (`applyOverlay` in Grade.metal).
@@ -262,13 +264,15 @@ final class MetalGrader: @unchecked Sendable {
         }
         let outputFormat: MTLPixelFormat = CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_64RGBAHalf ? .rgba16Float : .bgra8Unorm
         guard let destination = texture(from: output, plane: nil, format: outputFormat, holders: &holders),
-              destination.width == crop.width, destination.height == crop.height
+              destination.width > 0, destination.height > 0
         else { return false }
 
         params.originX = Int32(crop.x)
         params.originY = Int32(crop.y)
-        params.width = Int32(crop.width)
-        params.height = Int32(crop.height)
+        params.width = Int32(destination.width)
+        params.height = Int32(destination.height)
+        params.sourceStepX = Float(crop.width) / Float(destination.width)
+        params.sourceStepY = Float(crop.height) / Float(destination.height)
         params.mirror = mirror ? 1 : 0
 
         let lut = look.texture(on: device)
@@ -429,7 +433,7 @@ final class MetalGrader: @unchecked Sendable {
         mixerValues.withUnsafeBytes { bytes in
             encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 2)
         }
-        dispatch(encoder, state: gradeState, width: crop.width, height: crop.height)
+        dispatch(encoder, state: gradeState, width: destination.width, height: destination.height)
         encoder.endEncoding()
 
         commandBuffer.commit()

@@ -2,6 +2,39 @@
 import XCTest
 
 final class UnderwaterSettingsTests: XCTestCase {
+    func testOpeningAfterAnOldLogOpenGateCrashKeepsLogAndOtherPreferences() {
+        var settings = AppSettings()
+        settings.underwaterRevision = 4
+        settings.videoOpenGate = true
+        settings.appleLogVideo = true
+        settings.videoFPS = 25
+        settings.videoBitrate = .mbps100
+        settings.photoResolution = .mp24
+
+        XCTAssertTrue(UnderwaterProfile.recoverLogOpenGate(&settings, interrupted: false))
+        UnderwaterProfile.prepare(&settings)
+        XCTAssertFalse(settings.videoOpenGate)
+        XCTAssertTrue(settings.appleLogVideo)
+        XCTAssertEqual(settings.videoFPS, 25)
+        XCTAssertEqual(settings.videoBitrate, .mbps100)
+        XCTAssertEqual(settings.photoResolution, .mp24)
+
+        settings.videoOpenGate = true
+        XCTAssertFalse(UnderwaterProfile.recoverLogOpenGate(&settings, interrupted: false))
+        XCTAssertTrue(settings.videoOpenGate)
+        XCTAssertTrue(UnderwaterProfile.recoverLogOpenGate(&settings, interrupted: true))
+        XCTAssertFalse(settings.videoOpenGate)
+    }
+
+    func testInterruptedAttemptDoesNotDisableSDROpenGate() {
+        var settings = AppSettings()
+        UnderwaterProfile.prepare(&settings)
+        settings.videoOpenGate = true
+        settings.appleLogVideo = false
+        XCTAssertFalse(UnderwaterProfile.recoverLogOpenGate(&settings, interrupted: true))
+        XCTAssertTrue(settings.videoOpenGate)
+    }
+
     func testUpgradingOldRWaterRemovesTheExposureLoopAndExpensiveDefaults() throws {
         var settings = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"autoMotion":true,"motionHoldsShutter":true,"logETTR":1,"appleLogVideo":true,"capturesRAW":true}"#.utf8))
         UnderwaterProfile.prepare(&settings)

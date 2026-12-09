@@ -47,10 +47,15 @@ final class AppModel {
         settingsStore = SettingsStore(url: base.appendingPathComponent("settings.json"))
 
         #if RWATER
-        var loaded = settingsStore.load()
-        let needsMigration = loaded.underwaterRevision != UnderwaterProfile.revision
+        let savedSettings = settingsStore.load()
+        var loaded = savedSettings
+        let recoveryURL = base.appendingPathComponent("opening-log-open-gate")
+        let interrupted = FileManager.default.fileExists(atPath: recoveryURL.path)
+        let recovered = UnderwaterProfile.recoverLogOpenGate(&loaded, interrupted: interrupted)
         UnderwaterProfile.prepare(&loaded)
-        if needsMigration {
+        if recovered {
+            if (try? settingsStore.save(loaded)) != nil { try? FileManager.default.removeItem(at: recoveryURL) }
+        } else if loaded != savedSettings {
             let store = settingsStore
             let snapshot = loaded
             settingsQueue.async { try? store.save(snapshot) }
@@ -65,7 +70,12 @@ final class AppModel {
         presets = presetLibrary.presets
         #endif
         captures = captureStore.records
+        #if RWATER
+        engine = CameraEngine(settings: loaded, logOpenGateRecoveryURL: recoveryURL)
+        if recovered { engine.showNotice("Восстановлен запуск камеры. Open Gate выключен, Apple Log сохранён.") }
+        #else
         engine = CameraEngine(settings: loaded)
+        #endif
 
         #if !RWATER
         _ = try? captureStore.purgeExpiredRAW()

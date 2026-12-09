@@ -126,13 +126,19 @@ final class CameraEngine {
     private(set) var openGateLogFrameRates: [Int] = []
     private(set) var activePhotoResolution: PhotoResolution = .mp12
     private(set) var usesNativePreview = true
+    private(set) var logOpenGateReady = false
+    private let logOpenGateRecoveryURL: URL?
+    @ObservationIgnored private var logOpenGateAttempt: UUID?
     @ObservationIgnored private var openGateLenses: Set<LensID> = []
 
     var viewfinderLayer: CALayer { usesNativePreview ? controller.nativePreviewLayer : displayLayer }
 
     var recordingBlockReason: String? {
         guard mode == .video, settings.videoOpenGate, !isConfiguring, !isPreparing else { return nil }
-        if settings.appleLogVideo, !(activeVideoFormat.openGate && appleLogActive) {
+        if settings.appleLogVideo, !logOpenGateReady {
+            if activeVideoFormat.openGate && appleLogActive {
+                return "Камера не подтвердила 10-битный кадр Open Gate. Переключите формат и попробуйте снова."
+            }
             return lens == .front ? "Log Open Gate доступен на задней камере при поддержке формата."
                 : "Этот объектив не даёт 10-битный Log Open Gate. Смените формат в настройках."
         }
@@ -153,8 +159,11 @@ final class CameraEngine {
 
     var displayLayer: AVSampleBufferDisplayLayer { controller.hub.displayLayer }
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, logOpenGateRecoveryURL: URL? = nil) {
         self.settings = settings
+        #if RWATER
+        self.logOpenGateRecoveryURL = logOpenGateRecoveryURL
+        #endif
         machine = CameraStateMachine(configuration: CameraConfiguration(
             mode: settings.lastCaptureMode,
             format: settings.videoFormat,
@@ -784,6 +793,11 @@ final class CameraEngine {
             separateCameras: separateCameras,
             autoMacro: settings.autoMacro
         )
+        #if RWATER
+        let attemptsLogOpenGate = config.mode == .video && config.format.openGate && config.appleLog
+        logOpenGateReady = false
+        let attempt = attemptsLogOpenGate ? beginLogOpenGateAttempt() : nil
+        #endif
         let info = await controller.apply(config)
         activeVideoFormat = info.effectiveFormat ?? machine.configuration.format
         #if RWATER
@@ -854,8 +868,43 @@ final class CameraEngine {
         }
         refreshStops()
         updateHub()
+        #if RWATER
+        if let attempt {
+            await finishLogOpenGateAttempt(attempt, info: info)
+        }
+        #endif
         return info
     }
+
+    #if RWATER
+    private func beginLogOpenGateAttempt() -> UUID {
+        let attempt = UUID()
+        if let logOpenGateRecoveryURL { try? Data().write(to: logOpenGateRecoveryURL, options: .atomic) }
+        logOpenGateAttempt = attempt
+        return attempt
+    }
+
+    private func finishLogOpenGateAttempt(_ attempt: UUID, info: CaptureSessionController.DeviceInfo) async {
+        guard logOpenGateAttempt == attempt, !Task.isCancelled else { return }
+        if let format = info.effectiveFormat, format.openGate, info.appleLogActive {
+            let firstFrame = controller.hub.openGateLogFrameCount
+            for _ in 0 ..< 60 {
+                guard logOpenGateAttempt == attempt, !Task.isCancelled else { return }
+                if controller.hub.hasFullSizeLogFrame(after: firstFrame, format: format) {
+                    logOpenGateReady = true
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        guard logOpenGateAttempt == attempt, !Task.isCancelled else { return }
+        // An unsupported combination with a running fallback preview completed safely too.
+        if logOpenGateReady || (info.deviceID != nil && info.effectiveFormat?.openGate != true) {
+            if let logOpenGateRecoveryURL { try? FileManager.default.removeItem(at: logOpenGateRecoveryURL) }
+            logOpenGateAttempt = nil
+        }
+    }
+    #endif
 
     /// "4K 120 fps".
     private static func describe(_ format: VideoFormat) -> String {

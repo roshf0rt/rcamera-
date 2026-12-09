@@ -92,6 +92,8 @@ struct GradeParams {
     float vibrance;         // 0 = off
     int hasRolloff;
     float rolloffThreshold;
+    float sourceStepX;
+    float sourceStepY;
 };
 
 constant float3 kLuma = float3(0.299, 0.587, 0.114);
@@ -102,7 +104,9 @@ constexpr sampler linearRepeat(coord::normalized, address::repeat, filter::linea
 
 static uint2 sourcePoint(uint2 gid, constant GradeParams &p) {
     uint x = p.mirror != 0 ? uint(p.width - 1) - gid.x : gid.x;
-    return uint2(uint(p.originX) + x, uint(p.originY) + gid.y);
+    uint sourceX = uint((float(x) + 0.5) * p.sourceStepX);
+    uint sourceY = uint((float(gid.y) + 0.5) * p.sourceStepY);
+    return uint2(uint(p.originX) + sourceX, uint(p.originY) + sourceY);
 }
 
 /// A point inside the crop, offset by `d` and clamped to the crop's edges.

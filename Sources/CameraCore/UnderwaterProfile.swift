@@ -2,7 +2,7 @@ import Foundation
 
 /// RWater's small, fixed catalogue. No grain, overlays or adjustable film simulation.
 public enum UnderwaterProfile {
-    public static let revision = 4
+    public static let revision = 5
     public static let frameRateChoices = [24, 25, 30, 50, 60, 120, 240]
     public static let originalPreset = Preset(id: "rwater-original", name: "Original", accentIndex: 0)
     public static let looks: [(id: String, name: String)] = [
@@ -15,6 +15,16 @@ public enum UnderwaterProfile {
         looks.enumerated().map { index, look in
             Preset(id: look.id, name: look.name, accentIndex: index)
         }
+    }
+
+    /// Old builds committed the format preference before opening the camera. Back out once on
+    /// upgrade or after an interrupted attempt, while keeping the user's Log and photo settings.
+    @discardableResult
+    public static func recoverLogOpenGate(_ settings: inout AppSettings, interrupted: Bool) -> Bool {
+        guard settings.appleLogVideo, settings.videoOpenGate,
+              interrupted || settings.underwaterRevision < 5 else { return false }
+        settings.videoOpenGate = false
+        return true
     }
 
     /// Adopt defaults once, retain recording choices, and keep native photo quality and lens handoffs.

@@ -83,6 +83,9 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var startNotification: (() -> Void)?
     private var recordingFailure: ((Error) -> Void)?
     private var deliveredFrames = 0
+    #if RWATER
+    private var lastOpenGateLogFrame = (count: 0, width: 0, height: 0)
+    #endif
     /// Reuse the display format until pixel format, dimensions or color attachments change.
     private var displayFormat: CMVideoFormatDescription?
 
@@ -235,6 +238,23 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         return deliveredFrames
     }
 
+    #if RWATER
+    var openGateLogFrameCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastOpenGateLogFrame.count
+    }
+
+    func hasFullSizeLogFrame(after count: Int, format: VideoFormat) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let frame = lastOpenGateLogFrame
+        return frame.count > count
+            && max(frame.width, frame.height) == max(format.width, format.height)
+            && min(frame.width, frame.height) == min(format.width, format.height)
+    }
+    #endif
+
     // MARK: Recording
 
     func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, style: RecordingStyle = .preview, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
@@ -295,6 +315,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let aspect = aspect, mirror = mirror, nativePreview = nativePreview
         let separateRecordStream = recordOutput != nil
         let isRecordStream = separateRecordStream && output === recordOutput
+        #if RWATER
+        if !isRecordStream, aspect == nil, Self.isNativeLog(source) {
+            lastOpenGateLogFrame = (lastOpenGateLogFrame.count + 1,
+                CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source))
+        }
+        #endif
         let wantsRecording = recorder != nil || pending != nil
         // Apple Log recordings keep the camera's frames as they come, and the preset is applied afterwards.
         let keepsLog = (recorder?.keepsLog ?? pending?.keepsLog) ?? false
@@ -387,7 +413,13 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
         #endif
 
-        guard let rendered = render(source, pool: previewPool, look: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror, assist: frameAssist) else { return }
+        #if RWATER
+        let previewLimit: Int? = aspect == nil && isLog ? 1280 : nil
+        #else
+        let previewLimit: Int? = nil
+        #endif
+        guard let rendered = render(source, pool: previewPool, look: look, previous: previous, previousMix: previousMix,
+                                    aspect: aspect, mirror: mirror, assist: frameAssist, maxDimension: previewLimit) else { return }
         if frameAssist?.counts == true, let scopes = grader?.takeScopes(), scopes.waveform != nil || scopes.histogram != nil {
             scopesHandler?(scopes.waveform.flatMap(Self.image(of:)), scopes.histogram)
         }
@@ -451,6 +483,14 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         return format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
     }
 
+    #if RWATER
+    private static func isNativeLog(_ buffer: CVPixelBuffer) -> Bool {
+        guard isTenBit(buffer) else { return false }
+        if #available(iOS 17.2, *) { return CVBufferHasAttachment(buffer, kCVImageBufferLogTransferFunctionKey) }
+        return true
+    }
+    #endif
+
     private static func crop(_ source: CVPixelBuffer, aspect: AspectOption?) -> CropRect {
         let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
         return aspect?.cropRect(sourceWidth: width, sourceHeight: height) ?? CropRect(x: 0, y: 0, width: width, height: height)
@@ -464,10 +504,15 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         previousMix: Float,
         aspect: AspectOption?,
         mirror: Bool,
-        assist: AssistPass? = nil
+        assist: AssistPass? = nil,
+        maxDimension: Int? = nil
     ) -> (buffer: CVPixelBuffer, crop: CropRect)? {
         let crop = Self.crop(source, aspect: aspect)
-        guard let output = pool.buffer(width: crop.width, height: crop.height) else { return nil }
+        let longSide = max(crop.width, crop.height)
+        let scale = min(1, Double(maxDimension ?? longSide) / Double(longSide))
+        let width = max(2, Int((Double(crop.width) * scale).rounded()) & ~1)
+        let height = max(2, Int((Double(crop.height) * scale).rounded()) & ~1)
+        guard let output = pool.buffer(width: width, height: height) else { return nil }
         if let grader, grader.grade(source: source, crop: crop, mirror: mirror, look: look, into: output, previous: previous, previousMix: previousMix, assist: assist) {
             return (output, crop)
         }
@@ -480,6 +525,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
         if mirror {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -CGFloat(crop.width), y: 0))
+        }
+        if width != crop.width || height != crop.height {
+            image = image.transformed(by: CGAffineTransform(scaleX: Double(width) / Double(crop.width),
+                y: Double(height) / Double(crop.height)))
         }
         fallbackContext.render(image, to: output)
         return (output, crop)
@@ -496,8 +545,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             #if RWATER
             // A buffer from the previous configuration can still be queued at a format switch.
             if pending.keepsLog {
-                guard Self.isTenBit(buffer) else { return }
-                if #available(iOS 17.2, *), !CVBufferHasAttachment(buffer, kCVImageBufferLogTransferFunctionKey) { return }
+                guard Self.isNativeLog(buffer) else { return }
             }
             #endif
             do {
