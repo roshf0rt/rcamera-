@@ -73,27 +73,17 @@ struct UnderwaterSettingsView: View {
                         : "В SDR видоискатель показывает прямой поток камеры. В Apple Log виден Natural, а в файл пишется исходный Log.")
                 }
                 Section {
-                    Picker("Формат", selection: model.binding(\.capturesRAW)) {
-                        Text("HEIF").tag(false)
-                        Text("Bayer RAW · 12 МП").tag(true)
+                    UnderwaterPhotoFormatPicker()
+                    if UnderwaterPhotoFormat(settings: model.settings) != .bayer {
+                        UnderwaterPhotoResolutionPicker()
                     }
                     if !model.settings.capturesRAW {
-                        Picker("Разрешение", selection: model.binding(\.photoResolution)) {
-                            ForEach(PhotoResolution.allCases.filter {
-                                engine.availablePhotoResolutions.contains($0) || $0 == model.settings.photoResolution
-                            }, id: \.self) { resolution in
-                                let title = engine.availablePhotoResolutions.contains(resolution) ? resolution.label : "\(resolution.label) · недоступно"
-                                Text(title).tag(resolution)
-                            }
-                        }
                         if model.settings.photoResolution == .mp12 {
                             UnderwaterPhotoQualityPicker(selection: model.binding(\.photoCaptureQuality))
                         }
                     }
                 } header: { Text("Фото") } footer: {
-                    Text(model.settings.capturesRAW
-                        ? "DNG с сенсора на поддерживаемом объективе. Для просмотра в галерее используется HEIF с того же кадра."
-                        : "Поддерживаемые камеры сохраняют финальный HEIF 24 МП через «Фото». RWater сразу показывает предпросмотр.")
+                    Text(photoFormatDescription)
                 }
                 Section("Фокус и видоискатель") {
                     Toggle("Ручной фокус", isOn: Binding(get: { engine.manualFocus != nil }, set: { engine.setManualFocus($0 ? 0.5 : nil) }))
@@ -118,6 +108,48 @@ struct UnderwaterSettingsView: View {
             .navigationTitle("Настройки").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
         }.preferredColorScheme(.dark).tint(Theme.accent)
+    }
+
+    private var photoFormatDescription: String {
+        switch UnderwaterPhotoFormat(settings: model.settings) {
+        case .heif: "Поддерживаемые камеры сохраняют финальный HEIF 24 МП через «Фото». RWater сразу показывает предпросмотр."
+        case .bayer: "Один кадр с сенсора в DNG 12 МП. В редакторе доступны проявка RAW и парное фото камеры."
+        case .proRAW: "DNG с обработкой Apple на поддерживаемых объективах. Парное фото и проявки RAW доступны в редакторе."
+        }
+    }
+}
+
+struct UnderwaterPhotoFormatPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Picker("Формат", selection: Binding(
+            get: { UnderwaterPhotoFormat(settings: model.settings) },
+            set: { format in model.updateSettings { format.select(in: &$0) } }
+        )) {
+            ForEach(UnderwaterPhotoFormat.allCases, id: \.self) { format in
+                Text(format == .bayer ? "Bayer RAW · 12 МП" : format.label).tag(format)
+            }
+        }
+    }
+}
+
+struct UnderwaterPhotoResolutionPicker: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let current = UnderwaterProfile.photoResolution(for: model.settings)
+        let available = model.engine.availablePhotoResolutions
+        Picker("Разрешение", selection: Binding(
+            get: { UnderwaterProfile.photoResolution(for: model.settings) },
+            set: { resolution in model.updateSettings { $0.photoResolution = resolution } }
+        )) {
+            ForEach(PhotoResolution.allCases.filter {
+                (!model.settings.capturesRAW || $0 != .mp24) && (available.contains($0) || $0 == current)
+            }, id: \.self) { resolution in
+                Text(available.contains(resolution) ? resolution.label : "\(resolution.label) · недоступно").tag(resolution)
+            }
+        }
     }
 }
 

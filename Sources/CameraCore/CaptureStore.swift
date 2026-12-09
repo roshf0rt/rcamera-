@@ -31,6 +31,9 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     /// EV offset that makes a developed RAW match the camera's own processed image in brightness.
     public var rawExposureOffset: Double
     public var prefersNativeRAWExposure: Bool?
+    /// Capture-time DNG format. Earlier RWater records with RAW used Bayer.
+    public var capturedRAWFormat: RAWFormat?
+    public var underwaterPhotoEdit: UnderwaterPhotoEdit?
     /// Front-camera photo saved mirrored; redevelop mirrors it again.
     public var mirrored: Bool
     /// How much film grain and halation the saved image has. Redevelop can change them.
@@ -107,7 +110,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
-        case texture, crossover, logVersion2, deferredPhotoID, prefersNativeRAWExposure
+        case texture, crossover, logVersion2, deferredPhotoID, prefersNativeRAWExposure, capturedRAWFormat, underwaterPhotoEdit
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -123,6 +126,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(isFavorite, forKey: .isFavorite)
         try c.encode(rawExposureOffset, forKey: .rawExposureOffset)
         try c.encodeIfPresent(prefersNativeRAWExposure, forKey: .prefersNativeRAWExposure)
+        try c.encodeIfPresent(capturedRAWFormat, forKey: .capturedRAWFormat)
+        try c.encodeIfPresent(underwaterPhotoEdit, forKey: .underwaterPhotoEdit)
         try c.encode(mirrored, forKey: .mirrored)
         try c.encode(frame, forKey: .frame)
         try c.encode(grainLevel, forKey: .grainLevel)
@@ -150,6 +155,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         isFavorite = (try? c.decode(Bool.self, forKey: .isFavorite)) ?? false
         rawExposureOffset = (try? c.decode(Double.self, forKey: .rawExposureOffset)) ?? 0
         prefersNativeRAWExposure = try? c.decode(Bool.self, forKey: .prefersNativeRAWExposure)
+        capturedRAWFormat = try? c.decode(RAWFormat.self, forKey: .capturedRAWFormat)
+        underwaterPhotoEdit = try? c.decode(UnderwaterPhotoEdit.self, forKey: .underwaterPhotoEdit)
         mirrored = (try? c.decode(Bool.self, forKey: .mirrored)) ?? false
         frame = (try? c.decode(FrameStyle.self, forKey: .frame)) ?? .off
         // Earlier index files only know on or off.

@@ -114,6 +114,26 @@ final class UnderwaterSettingsTests: XCTestCase {
         settings.photoResolution = .mp12
         XCTAssertEqual(UnderwaterProfile.photoQuality(for: settings), .speed)
     }
+
+    func testProRAWSelectionSurvivesSettingsPreparationAndUsesOnlyRAWResolutions() throws {
+        var settings = AppSettings()
+        settings.underwaterRevision = 5
+        settings.capturesRAW = true
+        settings.photoResolution = .mp48
+        UnderwaterProfile.prepare(&settings)
+        XCTAssertEqual(UnderwaterPhotoFormat(settings: settings), .bayer)
+        XCTAssertEqual(UnderwaterProfile.photoResolution(for: settings), .mp12)
+
+        UnderwaterPhotoFormat.proRAW.select(in: &settings)
+        var restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        UnderwaterProfile.prepare(&restored)
+        XCTAssertEqual(UnderwaterPhotoFormat(settings: restored), .proRAW)
+        XCTAssertEqual(UnderwaterProfile.photoResolution(for: restored), .mp48)
+        restored.photoResolution = .mp24
+        XCTAssertEqual(UnderwaterProfile.photoResolution(for: restored), .mp12)
+        UnderwaterPhotoFormat.heif.select(in: &restored)
+        XCTAssertEqual(UnderwaterProfile.photoResolution(for: restored), .mp24)
+    }
 }
 
 final class CaptureIntentQueueTests: XCTestCase {
@@ -195,6 +215,17 @@ final class UnderwaterRGBClippingTests: XCTestCase {
         let decoded = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))
         XCTAssertEqual(decoded.prefersNativeRAWExposure, true)
         XCTAssertEqual(decoded.rawExposureOffset, 1.5)
+    }
+
+    func testPhotoEditKeepsTheDNGFormatAndRemembersTheDevelopmentRecipe() throws {
+        var record = CaptureRecord(kind: .photo, presetID: "video-natural", evPushPull: 0.6, hasRAW: true)
+        let legacy = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))
+        XCTAssertNil(legacy.underwaterPhotoEdit)
+        XCTAssertNil(legacy.capturedRAWFormat)
+        record.capturedRAWFormat = .proRAW
+        record.underwaterPhotoEdit = UnderwaterPhotoEdit(development: .neutralRAW, filterAmount: 0.35)
+        let reopened = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(reopened, record)
     }
 }
 

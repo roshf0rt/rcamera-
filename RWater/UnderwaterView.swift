@@ -335,15 +335,21 @@ struct UnderwaterView: View {
 
     @ViewBuilder
     private func captureFormat(engine: CameraEngine) -> some View {
-        if engine.mode == .photo, !model.settings.capturesRAW, model.settings.photoResolution == .mp12 {
+        if engine.mode == .photo {
             Menu {
-                UnderwaterPhotoQualityPicker(selection: model.binding(\.photoCaptureQuality))
+                UnderwaterPhotoFormatPicker()
+                if UnderwaterPhotoFormat(settings: model.settings) != .bayer {
+                    UnderwaterPhotoResolutionPicker()
+                }
+                if !model.settings.capturesRAW, model.settings.photoResolution == .mp12 {
+                    UnderwaterPhotoQualityPicker(selection: model.binding(\.photoCaptureQuality))
+                }
             } label: {
                 formatLabel(engine: engine)
                     .frame(minHeight: 44)
             }
-            .disabled(busy)
-            .accessibilityHint("Открывает приоритет обработки HEIF")
+            .disabled(busy || engine.isCapturing)
+            .accessibilityHint("Открывает форматы фото")
         } else {
             formatLabel(engine: engine)
         }
@@ -361,9 +367,11 @@ struct UnderwaterView: View {
             let color = engine.appleLog2Active ? "LOG 2" : (engine.appleLogActive ? "LOG" : "SDR")
             detail = "\(format.fps) FPS  ·  \(color)"
         } else {
-            title = model.settings.capturesRAW ? "BAYER RAW" : "HEIF"
+            let photoFormat = UnderwaterPhotoFormat(settings: model.settings)
+            title = photoFormat == .proRAW ? "PRO RAW" : photoFormat.label.uppercased()
+            let resolution = model.settings.capturesRAW && !engine.rawAvailable && !busy ? "НЕДОСТУПНО" : engine.activePhotoResolution.label
             detail = engine.isCapturing ? "СЪЁМКА" : (!engine.photoReady && !busy ? "ОЖИДАНИЕ" :
-                (model.settings.capturesRAW ? "12 МП" : engine.activePhotoResolution.label))
+                resolution)
         }
         return VStack(spacing: 2) {
             Text(title)

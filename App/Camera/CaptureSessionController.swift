@@ -75,6 +75,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         /// Why no RAW came with the photo although it was asked for; nil when it did, or was not asked for.
         var rawNote: String?
         var deferredProxy: Data?
+        var rawPixelCount: Int?
     }
 
     let session = AVCaptureSession()
@@ -101,6 +102,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var wantsSeparateRecordStream = true
     #if RWATER
     private var currentLogOpenGate = false
+    private var currentProRAWRequested = false
     private var heldWhiteBalance: (deviceID: String, gains: AVCaptureDevice.WhiteBalanceGains)?
     @MainActor private var readinessCoordinator: AVCapturePhotoOutputReadinessCoordinator?
     @MainActor private var readinessDelegate: PhotoReadinessDelegate?
@@ -264,7 +266,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             ? .photo
             : (config.format.width >= 3840 ? .hd4K3840x2160 : .hd1920x1080)
         if config.mode == .photo {
-            let usePreset = config.wantsRAW && photoPresetDevices.contains(rawFallbackKey(for: device))
+            #if RWATER
+            let canUseRawFallback = config.wantsRAW && config.rawFormat == .bayer
+            #else
+            let canUseRawFallback = config.wantsRAW
+            #endif
+            let usePreset = canUseRawFallback && photoPresetDevices.contains(rawFallbackKey(for: device))
             return FormatPlan(index: usePreset ? nil : photo?.index, appleLog: false, fallbackPreset: fallback)
         }
         var choice = FormatChooser.videoFormat(
@@ -340,7 +347,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var config = requested
         let position: AVCaptureDevice.Position = config.lens == .front ? .front : .back
         #if RWATER
-        if config.wantsRAW { config.photoResolution = .mp12 }
+        config.wantsRAW = config.wantsRAW && config.mode == .photo
+        let proRAWRequested = config.wantsRAW && config.rawFormat == .proRAW
         let combined = backDevice()
         let requestedOpenGate = config.mode == .video && config.format.openGate
         let rearLenses: [LensID] = [.wide, .ultraWide, .telephoto]
@@ -436,7 +444,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             || (formatPlan.index == nil && session.sessionPreset != formatPlan.fallbackPreset)
         #if RWATER
         let structural = needsFormat || !outputsInstalled || wantsSeparateRecordStream != separateStream
-            || currentLogOpenGate != logOpenGate
+            || currentLogOpenGate != logOpenGate || currentProRAWRequested != proRAWRequested
         #else
         let structural = needsFormat || !outputsInstalled
         #endif
@@ -480,6 +488,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             currentAppleLog2Wanted = config.appleLog2
             #if RWATER
             currentLogOpenGate = logOpenGate
+            currentProRAWRequested = proRAWRequested
             if usePhotoOutput, !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
                 session.addOutput(photoOutput)
             }
@@ -535,7 +544,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // RAW is what Redevelop works from. If the chosen format has none, fall back to the photo preset once.
         let rawKey = rawFallbackKey(for: device)
         #if RWATER
-        let rawMissing = config.mode == .photo && !photoOutput.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+        let rawMissing = config.mode == .photo && config.rawFormat == .bayer
+            && !photoOutput.availableRawPhotoPixelFormatTypes.contains(where: AVCapturePhotoOutput.isBayerRAWPixelFormat)
         #else
         let rawMissing = photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         #endif
@@ -610,6 +620,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let pixels = Int(dimensions.width) * Int(dimensions.height)
         let photoResolution: PhotoResolution = pixels >= 30_000_000 ? .mp48
             : (photoOutput.isAutoDeferredPhotoDeliveryEnabled ? .mp24 : .mp12)
+        let rawAvailable = session.outputs.contains(photoOutput)
+            && photoOutput.availableRawPhotoPixelFormatTypes.contains { type in
+                config.rawFormat == .proRAW ? AVCapturePhotoOutput.isAppleProRAWPixelFormat(type)
+                    : AVCapturePhotoOutput.isBayerRAWPixelFormat(type)
+            }
         #else
         let supportsManualFocus = device.isLockingFocusWithCustomLensPositionSupported
         let supports24MP = false
@@ -619,10 +634,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let keepsLog = formatPlan.appleLog
         let usesNativePreview = false
         let photoResolution: PhotoResolution = .mp12
+        let rawAvailable = session.outputs.contains(photoOutput) && !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         #endif
         return DeviceInfo(
             focalLengths: focals,
-            rawAvailable: session.outputs.contains(photoOutput) && !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty,
+            rawAvailable: rawAvailable,
             appleLogActive: keepsLog,
             appleLog2Active: keepsLog && activeAppleLog2,
             didReconfigure: structural && wasRunning,
@@ -1423,7 +1439,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // (the one that switches lenses) has none, so there ProRAW is saved instead, at the size set. On a single
         // camera a 48 MP setting is held at 12 MP while Bayer RAW is on, as the camera has no Bayer RAW above that.
         #if RWATER
-        let limit = wantsRAW || (resolution == .mp24 && !deferred) ? FormatChooser.preferredPhotoPixels : (resolution.pixelLimit ?? Int.max)
+        let limit = (wantsRAW && rawFormat == .bayer) || (resolution == .mp24 && !deferred)
+            ? FormatChooser.preferredPhotoPixels : (resolution.pixelLimit ?? Int.max)
         #else
         let bayerOnly = wantsRAW && rawFormat == .bayer && !device.isVirtualDevice
         let limit = bayerOnly ? FormatChooser.preferredPhotoPixels : (resolution.pixelLimit ?? Int.max)
@@ -1436,7 +1453,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             if current.width != best.width || current.height != best.height { photoOutput.maxPhotoDimensions = best }
         }
         #if RWATER
-        let proRAW = false
+        let proRAW = wantsRAW && !lean && rawFormat == .proRAW && photoOutput.isAppleProRAWSupported
         #else
         let proRAW = wantsRAW && !lean && photoOutput.isAppleProRAWSupported && (rawFormat == .proRAW || device.isVirtualDevice)
         #endif
@@ -1823,24 +1840,27 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let codec: AVVideoCodecType = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
             let settings: AVCapturePhotoSettings
             let rawTypes = wantsRAW ? self.photoOutput.availableRawPhotoPixelFormatTypes : []
-            // ProRAW carries Apple's merge and tone mapping; Bayer RAW is the plain sensor frame. Either falls back to the other.
             let bayer = rawTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+            let proRAW = rawTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
             #if RWATER
-            let rawType = bayer
-            if wantsRAW, bayer == nil {
-                completion(PhotoOutcome(rawNote: "Bayer RAW 12 МП недоступен на этом объективе. Выберите другой объектив или HEIF."))
+            let rawType = rawFormat == .proRAW ? proRAW : bayer
+            if wantsRAW, rawType == nil {
+                completion(PhotoOutcome(rawNote: "\(rawFormat.label) недоступен на этом объективе. Выберите другой формат или объектив."))
                 return
             }
             #else
-            let proRAW = rawTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
             let rawType = rawFormat == .bayer ? bayer ?? proRAW : proRAW ?? bayer
             #endif
             var skipped: String?
             if wantsRAW, let rawType {
                 settings = AVCapturePhotoSettings(rawPixelFormatType: rawType, processedFormat: [AVVideoCodecKey: codec])
+                #if RWATER
+                settings.photoQualityPrioritization = rawFormat == .proRAW ? .quality : .speed
+                #else
                 // Above 12 MP the camera merges frames for the full size; "speed" would hold it to the binned frame.
                 let big = Int(self.photoOutput.maxPhotoDimensions.width) * Int(self.photoOutput.maxPhotoDimensions.height) > FormatChooser.preferredPhotoPixels
                 settings.photoQualityPrioritization = big ? .balanced : .speed
+                #endif
             } else {
                 settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
                 if wantsRAW {
@@ -1880,6 +1900,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let delegate = PhotoCaptureDelegate { outcome in
                 self.sessionQueue.async { self.photoDelegates[id] = nil }
                 var outcome = outcome
+                #if RWATER
+                if wantsRAW, rawFormat == .bayer, let pixels = outcome.rawPixelCount,
+                   !(10_000_000 ... FormatChooser.preferredPhotoPixels).contains(pixels) {
+                    completion(.init(rawNote: "Камера не вернула Bayer RAW 12 МП."))
+                    return
+                }
+                #endif
                 if wantsRAW, outcome.raw == nil, outcome.processed != nil {
                     outcome.rawNote = rawSkipped ?? "the camera returned no RAW file."
                 }
@@ -1956,11 +1983,7 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
         outcome.deferredProxy = deferredProxy
         if raw != nil {
             let size = resolvedSettings.rawPhotoDimensions
-            let pixels = Int(size.width) * Int(size.height)
-            if !(10_000_000 ... FormatChooser.preferredPhotoPixels).contains(pixels) {
-                completion(.init(rawNote: "Камера не вернула Bayer RAW 12 МП."))
-                return
-            }
+            outcome.rawPixelCount = Int(size.width) * Int(size.height)
         }
         #endif
         completion(outcome)

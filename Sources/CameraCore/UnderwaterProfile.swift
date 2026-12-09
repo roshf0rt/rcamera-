@@ -2,7 +2,7 @@ import Foundation
 
 /// RWater's small, fixed catalogue. No grain, overlays or adjustable film simulation.
 public enum UnderwaterProfile {
-    public static let revision = 5
+    public static let revision = 6
     public static let frameRateChoices = [24, 25, 30, 50, 60, 120, 240]
     public static let originalPreset = Preset(id: "rwater-original", name: "Original", accentIndex: 0)
     public static let looks: [(id: String, name: String)] = [
@@ -43,6 +43,7 @@ public enum UnderwaterProfile {
             settings.capturesRAW = false
             settings.photoCaptureQuality = .balanced
         }
+        if settings.underwaterRevision < 6 { settings.rawFormat = .bayer }
         settings.underwaterRevision = revision
         settings.instantGrade = false
         settings.digitalZoomStop = .x2
@@ -50,7 +51,6 @@ public enum UnderwaterProfile {
         settings.motionHoldsShutter = false
         settings.logETTR = 0
         settings.appleLog2 = false
-        settings.rawFormat = .bayer
         settings.separateCameras = false
         settings.autoMacro = false
         settings.grainLevel = .off
@@ -122,5 +122,54 @@ public enum UnderwaterProfile {
 
     public static func photoQuality(for settings: AppSettings) -> PhotoCaptureQuality {
         settings.photoResolution == .mp12 ? settings.photoCaptureQuality : .quality
+    }
+
+    public static func photoResolution(for settings: AppSettings) -> PhotoResolution {
+        guard settings.capturesRAW else { return settings.photoResolution }
+        return settings.rawFormat == .proRAW && settings.photoResolution == .mp48 ? .mp48 : .mp12
+    }
+}
+
+public enum UnderwaterPhotoFormat: String, CaseIterable, Sendable {
+    case heif, bayer, proRAW
+
+    public init(settings: AppSettings) {
+        self = settings.capturesRAW ? (settings.rawFormat == .proRAW ? .proRAW : .bayer) : .heif
+    }
+
+    public var label: String {
+        switch self {
+        case .heif: "HEIF"
+        case .bayer: "Bayer RAW"
+        case .proRAW: "Apple ProRAW"
+        }
+    }
+
+    public func select(in settings: inout AppSettings) {
+        settings.capturesRAW = self != .heif
+        if self != .heif { settings.rawFormat = self == .proRAW ? .proRAW : .bayer }
+    }
+}
+
+public struct UnderwaterPhotoEdit: Codable, Equatable, Sendable {
+    public enum Development: String, CaseIterable, Codable, Hashable, Sendable {
+        case apple, matchedRAW, defaultRAW, neutralRAW
+
+        public var label: String {
+            switch self {
+            case .apple: "Камера Apple"
+            case .matchedRAW: "RAW по яркости HEIF"
+            case .defaultRAW: "Стандартный RAW"
+            case .neutralRAW: "Нейтральный RAW"
+            }
+        }
+    }
+
+    public var development: Development
+    public var filterAmount: Double
+
+    public init(development: Development, filterAmount: Double = 1) {
+        self.development = development
+        self.filterAmount = filterAmount
     }
 }

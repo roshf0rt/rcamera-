@@ -33,6 +33,7 @@ final class CameraEngine {
         /// How the phone was held when the shutter was pressed.
         var orientation: DeviceOrientation = .portrait
         var deferredProxy: Data?
+        var rawFormat: RAWFormat?
     }
 
     /// How the phone is held now; photos and videos are turned to match, and the waveform runs across.
@@ -830,9 +831,11 @@ final class CameraEngine {
         #if RWATER
         let separateCameras = settings.separateCameras || manualFocus != nil
         let preferLog2 = true
+        let photoResolution = UnderwaterProfile.photoResolution(for: settings)
         #else
         let separateCameras = settings.separateCameras
         let preferLog2 = settings.appleLog2
+        let photoResolution = settings.photoResolution
         #endif
         let config = CaptureSessionController.Config(
             lens: machine.configuration.lens,
@@ -845,7 +848,7 @@ final class CameraEngine {
             exposureBias: evBias,
             wantsRAW: settings.capturesRAW,
             rawFormat: settings.rawFormat,
-            photoResolution: settings.photoResolution,
+            photoResolution: photoResolution,
             motion: settings.autoMotion && machine.configuration.mode == .video,
             separateCameras: separateCameras,
             autoMacro: settings.autoMacro
@@ -883,8 +886,9 @@ final class CameraEngine {
         openGateLenses = info.openGateLenses
         if mode == .photo {
             activePhotoResolution = info.photoResolution
-            if !settings.capturesRAW, activePhotoResolution != settings.photoResolution {
-                showNotice("На этом объективе используется HEIF \(activePhotoResolution.label).")
+            if activePhotoResolution != config.photoResolution, !settings.capturesRAW || info.rawAvailable {
+                let format = UnderwaterPhotoFormat(settings: settings)
+                showNotice("На этом объективе используется \(format.label) \(activePhotoResolution.label).")
             }
         }
         digitalZoom = min(digitalZoom, maximumDigitalZoom)
@@ -1104,16 +1108,18 @@ final class CameraEngine {
         let aspect = settings.aspect
         let heldAs = deviceOrientation
         let expectsRAW = settings.capturesRAW
+        let rawFormat = settings.rawFormat
         #if RWATER
         let quality: PhotoCaptureQuality? = UnderwaterProfile.photoQuality(for: settings)
         let nativeOrientation: DeviceOrientation? = heldAs
         let expectsDeferredPhoto = !expectsRAW && settings.photoResolution == .mp24 && activePhotoResolution == .mp24
+        let expects48MPProRAW = expectsRAW && rawFormat == .proRAW && activePhotoResolution == .mp48
         let capture = Self.performance.beginInterval("Shutter to capture")
         #else
         let quality: PhotoCaptureQuality? = nil
         let nativeOrientation: DeviceOrientation? = nil
         #endif
-        controller.capturePhoto(flash: settings.flash, wantsRAW: expectsRAW, rawFormat: settings.rawFormat, quality: quality, nativeOrientation: nativeOrientation, mirror: mirror) { [weak self] outcome in
+        controller.capturePhoto(flash: settings.flash, wantsRAW: expectsRAW, rawFormat: rawFormat, quality: quality, nativeOrientation: nativeOrientation, mirror: mirror) { [weak self] outcome in
             Task { @MainActor in
                 #if RWATER
                 Self.performance.endInterval("Shutter to capture", capture)
@@ -1123,7 +1129,7 @@ final class CameraEngine {
                 #if RWATER
                 defer { self.drainZoomIntent(); self.drainCaptureIntents() }
                 if expectsRAW, outcome.raw == nil {
-                    self.message = outcome.rawNote ?? outcome.error?.localizedDescription ?? "Не удалось снять Bayer RAW."
+                    self.message = outcome.rawNote ?? outcome.error?.localizedDescription ?? "Не удалось снять \(rawFormat.label)."
                     return
                 }
                 #endif
@@ -1135,6 +1141,9 @@ final class CameraEngine {
                 if expectsDeferredPhoto, outcome.deferredProxy == nil {
                     self.showNotice("Для этого кадра iPhone выбрал меньшее разрешение.")
                 }
+                if expects48MPProRAW, let pixels = outcome.rawPixelCount, pixels < 30_000_000 {
+                    self.showNotice("Для этого кадра iPhone сохранил ProRAW с меньшим разрешением.")
+                }
                 #endif
                 self.onPhoto?(PhotoResult(
                     raw: outcome.raw,
@@ -1143,7 +1152,8 @@ final class CameraEngine {
                     mirror: nativeOrientation == nil ? mirror : false,
                     date: Date(),
                     orientation: nativeOrientation == nil ? heldAs : .portrait,
-                    deferredProxy: outcome.deferredProxy
+                    deferredProxy: outcome.deferredProxy,
+                    rawFormat: outcome.raw == nil ? nil : rawFormat
                 ))
                 if let note = outcome.rawNote { self.message = "RAW not saved: \(note)" }
             }

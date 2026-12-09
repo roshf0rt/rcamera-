@@ -612,13 +612,14 @@ final class AppModel {
             } else {
                 deferredID = nil
             }
-            let developed = await Task.detached(priority: .userInitiated) {
-                if let raw = photo.raw {
-                    return PhotoPipeline.develop(raw: raw, processed: photo.processed, look: .identity,
-                        aspect: photo.aspect, mirror: photo.mirror, orientation: photo.orientation)
-                        ?? PhotoPipeline.native(photo.processed)
+            let (developed, development) = await Task.detached(priority: .userInitiated) { () -> (PhotoPipeline.Developed?, UnderwaterPhotoEdit.Development) in
+                if let native = PhotoPipeline.native(photo.processed ?? photo.deferredProxy) {
+                    return (native, UnderwaterPhotoEdit.Development.apple)
                 }
-                return PhotoPipeline.native(photo.processed ?? photo.deferredProxy)
+                guard let raw = photo.raw else { return (nil, .apple) }
+                let neutral = PhotoPipeline.redevelop(source: .neutralRAW(raw), look: .identity, pushPull: 0,
+                    aspect: photo.aspect, mirror: photo.mirror, orientation: photo.orientation, filterAmount: 0)
+                return (neutral, .neutralRAW)
             }.value
             #else
             let look = await cameraLook(for: preset, slot: .photo)
@@ -660,6 +661,8 @@ final class AppModel {
             )
             #if RWATER
             record.deferredPhotoID = deferredID
+            record.capturedRAWFormat = photo.rawFormat
+            record.underwaterPhotoEdit = UnderwaterPhotoEdit(development: development)
             #endif
             do {
                 #if RWATER
@@ -672,12 +675,8 @@ final class AppModel {
                     try developed.heic.write(to: processedURL, options: .atomic)
                     // The initial processed photo equals the original. A hard link saves a second write;
                     // future edits use atomic replacement, leaving the original inode untouched.
-                    if let original = photo.processed, photo.raw != nil {
-                        try original.write(to: originalURL, options: .atomic)
-                    } else {
-                        do { try FileManager.default.linkItem(at: processedURL, to: originalURL) }
-                        catch { try developed.heic.write(to: originalURL, options: .atomic) }
-                    }
+                    do { try FileManager.default.linkItem(at: processedURL, to: originalURL) }
+                    catch { try developed.heic.write(to: originalURL, options: .atomic) }
                     try developed.thumbnail.write(to: thumbnailURL, options: .atomic)
                     if let raw = photo.raw { try raw.write(to: rawURL, options: .atomic) }
                 }.value
@@ -876,6 +875,50 @@ final class AppModel {
         }.value
     }
 
+    #if RWATER
+    struct PhotoLabSources: Sendable {
+        var apple: Data?
+        var raw: Data?
+        var exposureOffset: Double
+
+        var developments: [UnderwaterPhotoEdit.Development] {
+            var result: [UnderwaterPhotoEdit.Development] = apple == nil ? [] : [.apple]
+            if raw != nil {
+                result.append(contentsOf: [.neutralRAW, .defaultRAW])
+                if apple != nil { result.append(.matchedRAW) }
+            }
+            return result
+        }
+
+        func source(for development: UnderwaterPhotoEdit.Development) -> PhotoPipeline.Source? {
+            switch development {
+            case .apple: apple.map { .original($0) }
+            case .neutralRAW: raw.map { .neutralRAW($0) }
+            case .defaultRAW: raw.map { .raw($0, exposureOffset: 0) }
+            case .matchedRAW: raw.map { .raw($0, exposureOffset: exposureOffset) }
+            }
+        }
+    }
+
+    func photoLabSources(for record: CaptureRecord) async -> PhotoLabSources {
+        if let identifier = record.deferredPhotoID {
+            let original = await PhotoLibrarySaver.originalPhoto(id: identifier)
+            return PhotoLabSources(apple: original, raw: nil, exposureOffset: 0)
+        }
+        let rawURL = captureStore.url(.rawDNG, for: record.id)
+        let originalURL = captureStore.url(.original, for: record.id)
+        return await Task.detached(priority: .userInitiated) {
+            let raw = record.hasRAW ? try? Data(contentsOf: rawURL, options: .mappedIfSafe) : nil
+            let original = try? Data(contentsOf: originalURL, options: .mappedIfSafe)
+            var offset = record.rawExposureOffset
+            if offset == 0, let raw, let original {
+                offset = PhotoPipeline.rawExposureOffset(raw: raw, processed: original)
+            }
+            return PhotoLabSources(apple: original, raw: raw, exposureOffset: offset)
+        }.value
+    }
+    #endif
+
     /// Re-renders a stored photo with a different preset and push/pull, replacing the processed image.
     func redevelop(
         _ record: CaptureRecord,
@@ -885,7 +928,7 @@ final class AppModel {
         crossover: Double?,
         shadowLift: Double = 0,
         originalSource: PhotoPipeline.Source? = nil,
-        prefersNativeRAWExposure: Bool? = nil
+        photoEdit: UnderwaterPhotoEdit? = nil
     ) async -> Bool {
         guard let preset = preset(id: presetID) else { return false }
         let capturedSource: PhotoPipeline.Source?
@@ -898,8 +941,15 @@ final class AppModel {
         let mirror = record.mirrored
         let orientation = record.orientation
 
+        let filterAmount = photoEdit != nil && presetID == UnderwaterProfile.originalPreset.id ? 0 : (photoEdit?.filterAmount ?? 1)
         let developed = await Task.detached(priority: .userInitiated) {
-            PhotoPipeline.redevelop(
+            #if RWATER
+            if case let .original(data) = source, filterAmount == 0, pushPull == 0,
+               aspect == .ratio4x3, !mirror, orientation == .portrait, record.frame == .off {
+                return PhotoPipeline.native(data)
+            }
+            #endif
+            return PhotoPipeline.redevelop(
                 source: source,
                 look: look,
                 pushPull: pushPull,
@@ -908,7 +958,8 @@ final class AppModel {
                 frame: record.frame,
                 label: preset.name,
                 accentIndex: preset.accentIndex,
-                orientation: orientation
+                orientation: orientation,
+                filterAmount: filterAmount
             )
         }.value
         guard let developed else { return false }
@@ -924,9 +975,7 @@ final class AppModel {
             updated.texture = texture == PhotoTexture(grain: updated.grainLevel, halation: updated.halationLevel) ? nil : texture
             updated.crossover = crossover
             updated.shadowLift = shadowLift
-            if let prefersNativeRAWExposure, case .raw = source {
-                updated.prefersNativeRAWExposure = prefersNativeRAWExposure
-            }
+            if let photoEdit { updated.underwaterPhotoEdit = photoEdit }
             try captureStore.update(updated)
             captures = captureStore.records
             #if RWATER

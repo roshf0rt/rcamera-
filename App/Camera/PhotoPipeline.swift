@@ -26,8 +26,17 @@ enum PhotoPipeline {
     }
 
     /// `scale` below 1 develops RAW at reduced size, which keeps interactive previews fast.
-    private static func rawImage(_ data: Data, exposure: Double, scale: Float = 1) -> CIImage? {
+    private static func rawImage(_ data: Data, exposure: Double, scale: Float = 1, neutral: Bool = false) -> CIImage? {
         guard let filter = CIRAWFilter(imageData: data, identifierHint: nil) else { return nil }
+        if neutral {
+            filter.boostAmount = 0
+            filter.boostShadowAmount = 0
+            if filter.isLocalToneMapSupported { filter.localToneMapAmount = 0 }
+            if filter.isLuminanceNoiseReductionSupported { filter.luminanceNoiseReductionAmount = 0 }
+            if filter.isColorNoiseReductionSupported { filter.colorNoiseReductionAmount = 0 }
+            if filter.isSharpnessSupported { filter.sharpnessAmount = 0 }
+            if filter.isDetailSupported { filter.detailAmount = 0 }
+        }
         filter.exposure = Float(exposure)
         if scale < 1 { filter.scaleFactor = scale }
         guard let output = filter.outputImage else { return nil }
@@ -67,7 +76,7 @@ enum PhotoPipeline {
         return min(max(log2(processedLuma / rawLuma), -3), 2)
     }
 
-    static func finish(_ image: CIImage, look: FilmLook, aspect: AspectOption, mirror: Bool) -> CIImage {
+    static func finish(_ image: CIImage, look: FilmLook, aspect: AspectOption, mirror: Bool, filterAmount: Double = 1) -> CIImage {
         let extent = image.extent.integral
         let crop = aspect.cropRect(sourceWidth: Int(extent.width), sourceHeight: Int(extent.height))
         let rect = CGRect(
@@ -80,13 +89,21 @@ enum PhotoPipeline {
             .cropped(to: rect)
             .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
         // The same GPU grade as the viewfinder, so the photo matches what was on screen.
-        if let graded = MetalGrader.shared?.grade(image: result, look: look, context: context) {
-            result = graded
+        if filterAmount > 0, let graded = MetalGrader.shared?.grade(image: result, look: look, context: context) {
+            result = blend(source: result, graded: graded, amount: filterAmount)
         }
         if mirror {
             result = result.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -rect.width, y: 0))
         }
         return result
+    }
+
+    private static func blend(source: CIImage, graded: CIImage, amount: Double) -> CIImage {
+        guard amount < 1 else { return graded }
+        return source.applyingFilter("CIDissolveTransition", parameters: [
+            kCIInputTargetImageKey: graded,
+            kCIInputTimeKey: max(0, amount),
+        ]).cropped(to: graded.extent)
     }
 
     /// The camera file's metadata (camera, lens, exposure, date) for the saved photo: the picture is upright
@@ -206,7 +223,14 @@ enum PhotoPipeline {
     /// What a redevelop starts from: the RAW when it is still kept, otherwise the camera's own image.
     enum Source: @unchecked Sendable {
         case raw(Data, exposureOffset: Double)
+        case neutralRAW(Data)
         case original(Data)
+
+        var data: Data {
+            switch self {
+            case .raw(let data, _), .neutralRAW(let data), .original(let data): data
+            }
+        }
     }
 
     /// `scale` below 1 renders smaller, for interactive previews.
@@ -214,6 +238,8 @@ enum PhotoPipeline {
         switch source {
         case let .raw(data, offset):
             return rawImage(data, exposure: offset + pushPull, scale: scale)
+        case let .neutralRAW(data):
+            return rawImage(data, exposure: pushPull, scale: scale, neutral: true)
         case let .original(data):
             guard var image = processedImage(data) else { return nil }
             if scale < 1 {
@@ -236,16 +262,21 @@ enum PhotoPipeline {
         frame: FrameStyle = .off,
         label: String = "",
         accentIndex: Int = 0,
-        orientation: DeviceOrientation = .portrait
+        orientation: DeviceOrientation = .portrait,
+        filterAmount: Double = 1
     ) -> Developed? {
         guard let base = baseImage(source, pushPull: pushPull, scale: 1) else { return nil }
         let offset: Double
         if case let .raw(_, value) = source { offset = value } else { offset = 0 }
-        let finished = turned(finish(base, look: look, aspect: aspect, mirror: mirror), orientation)
+        let finished = turned(finish(base, look: look, aspect: aspect, mirror: mirror, filterAmount: filterAmount), orientation)
         let framed = framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex)
         // Camera, lens and exposure details go with the photo, as in a photo from the system camera.
+        #if RWATER
+        let original: Data? = source.data
+        #else
         var original: Data?
         if case let .original(data) = source { original = data }
+        #endif
         return encode(framed.settingProperties(metadata(of: original)), rawExposureOffset: offset)
     }
 
@@ -354,7 +385,7 @@ enum PhotoPipeline {
 
     /// The source developed, cropped and mirrored at reduced size, as an sRGB buffer. Decoding is the slow
     /// part, so the Redevelop screen keeps this and only re-grades it when the preset or effects change.
-    static func previewBase(source: Source, pushPull: Double, aspect: AspectOption, mirror: Bool, scale: Float) -> CVPixelBuffer? {
+    static func previewBase(source: Source, pushPull: Double, aspect: AspectOption, mirror: Bool, scale: Float, orientation: DeviceOrientation = .portrait) -> CVPixelBuffer? {
         guard let base = baseImage(source, pushPull: pushPull, scale: scale) else { return nil }
         // Only whole pixels: a scaled image ends on a fraction, and a row the picture covers in part would show as a line.
         let whole = base.extent
@@ -368,8 +399,9 @@ enum PhotoPipeline {
         if mirror {
             image = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -rect.width, y: 0))
         }
-        guard let buffer = MetalGrader.makePixelBuffer(width: crop.width, height: crop.height) else { return nil }
-        context.render(image, to: buffer, bounds: CGRect(x: 0, y: 0, width: crop.width, height: crop.height), colorSpace: sRGB)
+        image = turned(image, orientation)
+        guard let buffer = MetalGrader.makePixelBuffer(width: Int(image.extent.width), height: Int(image.extent.height)) else { return nil }
+        context.render(image, to: buffer, bounds: image.extent, colorSpace: sRGB)
         return buffer
     }
 
@@ -405,13 +437,18 @@ enum PhotoPipeline {
     }
 
     /// Grades a preview base with a look. A few milliseconds on the GPU.
-    static func gradePreview(_ base: CVPixelBuffer, look: FilmLook) -> UIImage? {
-        let width = CVPixelBufferGetWidth(base), height = CVPixelBufferGetHeight(base)
-        guard let grader = MetalGrader.shared,
-              let output = MetalGrader.makePixelBuffer(width: width, height: height),
-              grader.grade(source: base, crop: CropRect(x: 0, y: 0, width: width, height: height), mirror: false, look: look, into: output, cachedMasks: false)
-        else { return nil }
-        let image = CIImage(cvPixelBuffer: output, options: [.colorSpace: sRGB])
+    static func gradePreview(_ base: CVPixelBuffer, look: FilmLook, filterAmount: Double = 1) -> UIImage? {
+        let source = CIImage(cvPixelBuffer: base, options: [.colorSpace: sRGB])
+        var image = source
+        if filterAmount > 0 {
+            let width = CVPixelBufferGetWidth(base), height = CVPixelBufferGetHeight(base)
+            guard let grader = MetalGrader.shared,
+                  let output = MetalGrader.makePixelBuffer(width: width, height: height),
+                  grader.grade(source: base, crop: CropRect(x: 0, y: 0, width: width, height: height), mirror: false, look: look, into: output, cachedMasks: false)
+            else { return nil }
+            let graded = CIImage(cvPixelBuffer: output, options: [.colorSpace: sRGB])
+            image = blend(source: source, graded: graded, amount: filterAmount)
+        }
         guard let cgImage = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: sRGB) else { return nil }
         return UIImage(cgImage: cgImage)
     }
