@@ -311,6 +311,12 @@ struct CaptureViewer: View {
     @State private var landscapeDismissed = false
     @State private var confirmDelete = false
 
+    init(startID: UUID, close: @escaping () -> Void) {
+        self.startID = startID
+        self.close = close
+        _current = State(initialValue: startID)
+    }
+
     private var record: CaptureRecord? { model.captures.first { $0.id == (current ?? startID) } }
 
     /// A wide clip shown while the phone is held sideways fills the screen turned to match, as in Kino, so the
@@ -367,7 +373,9 @@ struct CaptureViewer: View {
             }
             if landscapeTurn != 0 { landscapeChrome }
         }
+        #if !RWATER
         .onAppear { current = startID }
+        #endif
         .onChange(of: model.orientation.current) { landscapeDismissed = false }
         .onChange(of: current) {
             grade = nil

@@ -12,6 +12,8 @@ struct UnderwaterView: View {
     @State private var showExposure = false
     @State private var focusPoint: CGPoint?
     @State private var zoomStart: Double?
+    @State private var pinching = false
+    @GestureState private var zoomGestureActive = false
     @State private var blink = false
     private let panel = Color(red: 0.045, green: 0.07, blue: 0.08)
 
@@ -57,6 +59,9 @@ struct UnderwaterView: View {
         }
         .onChange(of: model.orientation.current) { _, _ in zoomStart = nil; focusPoint = nil }
         .onChange(of: engine.lens == .front) { _, _ in zoomStart = nil; focusPoint = nil }
+        .onChange(of: zoomGestureActive) { _, active in
+            if !active { zoomStart = nil; pinching = false }
+        }
         .task(id: focusPoint.map { "\($0.x)|\($0.y)" }) {
             guard focusPoint != nil else { return }
             try? await Task.sleep(for: .seconds(1.6))
@@ -192,23 +197,29 @@ struct UnderwaterView: View {
                 engine.setManualFocus(nil)
                 engine.focus(atNormalized: CGPoint(x: value.location.x / geo.size.width, y: value.location.y / geo.size.height))
             })
-            .simultaneousGesture(zoomAndModeGesture(engine: engine))
+            .simultaneousGesture(viewfinderZoom(engine: engine))
             .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in engine.toggleLock() })
         }
     }
 
-    private func zoomAndModeGesture(engine: CameraEngine) -> some Gesture {
-        MagnifyGesture().exclusively(before: DragGesture(minimumDistance: 8, coordinateSpace: .global))
+    private func viewfinderZoom(engine: CameraEngine) -> some Gesture {
+        MagnifyGesture().simultaneously(with: DragGesture(minimumDistance: 8, coordinateSpace: .global))
+            .updating($zoomGestureActive) { _, active, _ in active = true }
             .onChanged { value in
-                switch value {
-                case .first(let magnify):
-                    if zoomStart == nil { zoomStart = engine.absoluteZoom }
+                if let magnify = value.first {
+                    if !pinching {
+                        zoomStart = engine.absoluteZoom
+                        pinching = true
+                    }
                     engine.setContinuousZoom((zoomStart ?? engine.absoluteZoom) * Double(magnify.magnification))
-                case .second(let drag):
+                } else if let drag = value.second, !pinching {
                     dragZoom(drag.translation, engine: engine)
                 }
             }
-            .onEnded { _ in zoomStart = nil }
+            .onEnded { _ in
+                zoomStart = nil
+                pinching = false
+            }
     }
 
     private func dragZoom(_ translation: CGSize, engine: CameraEngine) {
