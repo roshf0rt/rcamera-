@@ -1610,7 +1610,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         sessionQueue.async {
             let codec: AVVideoCodecType = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
             let settings: AVCapturePhotoSettings
-            let rawTypes = self.photoOutput.availableRawPhotoPixelFormatTypes
+            let rawTypes = wantsRAW ? self.photoOutput.availableRawPhotoPixelFormatTypes : []
             // ProRAW carries Apple's merge and tone mapping; Bayer RAW is the plain sensor frame. Either falls back to the other.
             let bayer = rawTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
             #if RWATER

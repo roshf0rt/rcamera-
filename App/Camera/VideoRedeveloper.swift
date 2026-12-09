@@ -35,6 +35,14 @@ enum VideoRedeveloper {
         let fps = max(1, Int((try await video.load(.nominalFrameRate)).rounded()))
         let audio = try await asset.loadTracks(withMediaType: .audio).first
         let width = Int(size.width), height = Int(size.height)
+        #if RWATER
+        let audioFormats = try await audio?.load(.formatDescriptions) ?? []
+        let audioHint = audioFormats.count == 1
+            ? audioFormats.first(where: { CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC })
+            : nil
+        #else
+        let audioHint: CMFormatDescription? = nil
+        #endif
 
         let reader = try AVAssetReader(asset: asset)
         // Log frames come out as 10-bit 4:2:0, the format the grader reads.
@@ -46,13 +54,16 @@ enum VideoRedeveloper {
         reader.add(videoOutput)
         var audioOutput: AVAssetReaderTrackOutput?
         if let audio {
-            let output = AVAssetReaderTrackOutput(track: audio, outputSettings: [
+            let output = AVAssetReaderTrackOutput(track: audio, outputSettings: audioHint == nil ? [
                 AVFormatIDKey: kAudioFormatLinearPCM,
                 AVLinearPCMBitDepthKey: 16,
                 AVLinearPCMIsFloatKey: false,
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false,
-            ])
+            ] : nil)
+            #if RWATER
+            output.alwaysCopiesSampleData = false
+            #endif
             if reader.canAdd(output) {
                 reader.add(output)
                 audioOutput = output
@@ -79,12 +90,12 @@ enum VideoRedeveloper {
         writer.add(videoInput)
         var audioInput: AVAssetWriterInput?
         if audioOutput != nil {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioHint == nil ? [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVNumberOfChannelsKey: 2,
                 AVSampleRateKey: 44_100,
                 AVEncoderBitRateKey: 128_000,
-            ])
+            ] : nil, sourceFormatHint: audioHint)
             if writer.canAdd(input) {
                 writer.add(input)
                 audioInput = input
@@ -154,7 +165,17 @@ enum VideoRedeveloper {
                     fail(writer.error ?? Failure.cannotWrite)
                     return
                 }
-                if duration > 0 { progress(min(1, max(0, (time.seconds - start.seconds) / duration))) }
+                if duration > 0 {
+                    #if RWATER
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - grading.lastProgressTime >= 0.1 {
+                        grading.lastProgressTime = now
+                        progress(min(1, max(0, (time.seconds - start.seconds) / duration)))
+                    }
+                    #else
+                    progress(min(1, max(0, (time.seconds - start.seconds) / duration)))
+                    #endif
+                }
             }
         }
 
@@ -201,6 +222,9 @@ enum VideoRedeveloper {
     /// The reader's first picture is taken before writing starts, so it is handed out first.
     private final class Grading: @unchecked Sendable {
         private var pending: CMSampleBuffer?
+        #if RWATER
+        var lastProgressTime = 0.0
+        #endif
         var error: Error?
         var videoFinished = false
         var audioFinished = false

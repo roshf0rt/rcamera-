@@ -378,8 +378,9 @@ final class CameraEngine {
         #if RWATER
         guard !isCapturing, !isPreparing, !isConfiguring else { pendingZoomIntent = .stop(stop); return }
         if !isSingleCamera, lens != .front, stop.lens != .front {
+            let target = min(max(zoomValue(stop), nativeZoomRange.lowerBound), nativeZoomRange.upperBound)
             let previous = digitalZoom
-            digitalZoom = stop.digitalZoom
+            digitalZoom = target / zoomValue(ZoomStop(lens: stop.lens, label: ""))
             if stop.lens != lens, !send(.updateZoomLens(stop.lens)) { digitalZoom = previous; return }
             controller.setZoom(lens: stop.lens, digital: digitalZoom, move: .glide)
             zoomFactor = digitalZoom

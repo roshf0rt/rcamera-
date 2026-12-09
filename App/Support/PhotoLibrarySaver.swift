@@ -1,4 +1,7 @@
 import Photos
+#if RWATER
+import ImageIO
+#endif
 
 enum PhotoLibrarySaver {
     enum SaveError: LocalizedError {
@@ -53,11 +56,18 @@ enum PhotoLibrarySaver {
         options.version = .original
         options.deliveryMode = .highQualityFormat
         options.isNetworkAccessAllowed = true
-        return await withCheckedContinuation { continuation in
+        let data: Data? = await withCheckedContinuation { continuation in
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
                 if (info?[PHImageResultIsDegradedKey] as? Bool) != true { continuation.resume(returning: data) }
             }
         }
+        guard let data,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              max(width, height) >= 5712, min(width, height) >= 4284 else { return nil }
+        return data
     }
     #endif
 }

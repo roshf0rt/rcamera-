@@ -14,8 +14,26 @@ enum ImageDecoding {
     /// Long side of grid thumbnails: three to a row at the phone's pixel density.
     static let thumbnailPixels = 600
 
+    #if RWATER
+    private static let thumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 12 * 1024 * 1024
+        return cache
+    }()
+    #endif
+
     /// The picture at `url`, decoded, its long side at most `maxPixels`.
     static func image(at url: URL, maxPixels: Int) -> UIImage? {
+        #if RWATER
+        let key: NSString?
+        if maxPixels <= thumbnailPixels,
+           let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+            key = "\(url.path)|\(maxPixels)|\(modified.timeIntervalSinceReferenceDate)" as NSString
+        } else {
+            key = nil
+        }
+        if let key, let cached = thumbnails.object(forKey: key) { return cached }
+        #endif
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -24,7 +42,11 @@ enum ImageDecoding {
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: cgImage)
+        let image = UIImage(cgImage: cgImage)
+        #if RWATER
+        if let key { thumbnails.setObject(image, forKey: key, cost: cgImage.bytesPerRow * cgImage.height) }
+        #endif
+        return image
     }
 
     /// The long side of the picture at `url` in pixels, read from its header without decoding it.

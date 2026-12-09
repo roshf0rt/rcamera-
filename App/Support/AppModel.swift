@@ -531,7 +531,14 @@ final class AppModel {
 
     /// What Share sends: the photo, or the video as it is shown.
     func shareURL(for record: CaptureRecord) -> URL {
-        record.kind == .video ? videoURL(for: record) : url(.processed, for: record)
+        if record.kind == .video { return videoURL(for: record) }
+        #if RWATER
+        if record.hasRAW, record.presetID == UnderwaterProfile.originalPreset.id,
+           captureStore.fileExists(.rawDNG, for: record.id) {
+            return url(.rawDNG, for: record)
+        }
+        #endif
+        return url(.processed, for: record)
     }
 
     func fileExists(_ file: CaptureFile, for record: CaptureRecord) -> Bool {
