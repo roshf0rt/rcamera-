@@ -38,9 +38,9 @@ enum RGBClipMeter {
         let matrixName = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
         let matrix: RGBClipping.Matrix
         switch matrixName {
-        case kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String: matrix = .bt601
-        case kCVImageBufferYCbCrMatrix_ITU_R_2020 as String: matrix = .bt2020
-        case kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String: matrix = .bt709
+        case (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String): matrix = .bt601
+        case (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String): matrix = .bt2020
+        case (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String): matrix = .bt709
         default: matrix = is10Bit ? .bt2020 : .bt709
         }
         let yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
