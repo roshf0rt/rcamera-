@@ -48,8 +48,13 @@ final class AppModel {
 
         #if RWATER
         var loaded = settingsStore.load()
+        let needsMigration = loaded.underwaterRevision != UnderwaterProfile.revision
         UnderwaterProfile.prepare(&loaded)
-        try? settingsStore.save(loaded)
+        if needsMigration {
+            let store = settingsStore
+            let snapshot = loaded
+            settingsQueue.async { try? store.save(snapshot) }
+        }
         #else
         let loaded = settingsStore.load()
         #endif
@@ -62,8 +67,10 @@ final class AppModel {
         captures = captureStore.records
         engine = CameraEngine(settings: loaded)
 
+        #if !RWATER
         _ = try? captureStore.purgeExpiredRAW()
         captures = captureStore.records
+        #endif
 
         engine.onPhoto = { [weak self] result in self?.ingest(photo: result) }
         engine.onVideo = { [weak self] url, keepsLog, log2 in self?.ingest(videoAt: url, keepsLog: keepsLog, log2: log2) }
@@ -565,7 +572,11 @@ final class AppModel {
         let preset = selectedPreset
         #endif
         let saveLocation = settings.savesLocation
+        #if RWATER
+        let keepRAW = photo.raw != nil
+        #else
         let keepRAW = settings.capturesRAW
+        #endif
         let grainLevel = settings.grainLevel
         let halationLevel = settings.halationLevel
         let frame = settings.frame
@@ -573,8 +584,19 @@ final class AppModel {
         Task {
             let place = saveLocation ? await location.currentPlaceName() : nil
             #if RWATER
+            let deferredID: String?
+            if let proxy = photo.deferredProxy {
+                do {
+                    deferredID = try await PhotoLibrarySaver.saveProxy(proxy)
+                } catch {
+                    alert = error.localizedDescription
+                    deferredID = nil
+                }
+            } else {
+                deferredID = nil
+            }
             let developed = await Task.detached(priority: .userInitiated) {
-                PhotoPipeline.native(photo.processed)
+                PhotoPipeline.native(photo.processed ?? photo.deferredProxy ?? photo.raw)
             }.value
             #else
             let look = await cameraLook(for: preset, slot: .photo)
@@ -599,7 +621,7 @@ final class AppModel {
             }
 
             let hasRAW = keepRAW && photo.raw != nil
-            let record = CaptureRecord(
+            var record = CaptureRecord(
                 date: photo.date,
                 kind: .photo,
                 presetID: preset.id,
@@ -614,11 +636,15 @@ final class AppModel {
                 orientation: photo.orientation,
                 crossover: preset.id == ArriLook.presetID ? preset.adjustments.crossover : nil
             )
+            #if RWATER
+            record.deferredPhotoID = deferredID
+            #endif
             do {
                 #if RWATER
                 let processedURL = captureStore.url(.processed, for: record.id)
                 let originalURL = captureStore.url(.original, for: record.id)
                 let thumbnailURL = captureStore.url(.thumbnail, for: record.id)
+                let rawURL = captureStore.url(.rawDNG, for: record.id)
                 try await Task.detached(priority: .userInitiated) {
                     try FileManager.default.createDirectory(at: processedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try developed.heic.write(to: processedURL, options: .atomic)
@@ -627,6 +653,7 @@ final class AppModel {
                     do { try FileManager.default.linkItem(at: processedURL, to: originalURL) }
                     catch { try developed.heic.write(to: originalURL, options: .atomic) }
                     try developed.thumbnail.write(to: thumbnailURL, options: .atomic)
+                    if let raw = photo.raw { try raw.write(to: rawURL, options: .atomic) }
                 }.value
                 #else
                 try captureStore.write(developed.heic, as: .processed, for: record.id)
@@ -646,14 +673,16 @@ final class AppModel {
 
             do {
                 #if RWATER
-                let libraryPhoto = captureStore.url(.original, for: record.id)
+                if photo.deferredProxy != nil { return }
+                let libraryPhoto = captureStore.url(hasRAW ? .rawDNG : .original, for: record.id)
+                try await PhotoLibrarySaver.savePhoto(heicURL: libraryPhoto, rawURL: nil)
                 #else
                 let libraryPhoto = captureStore.url(.processed, for: record.id)
-                #endif
                 try await PhotoLibrarySaver.savePhoto(
                     heicURL: libraryPhoto,
                     rawURL: hasRAW ? captureStore.url(.rawDNG, for: record.id) : nil
                 )
+                #endif
             } catch {
                 alert = error.localizedDescription
             }
@@ -757,9 +786,18 @@ final class AppModel {
         if let thumbnail = await Self.videoThumbnail(url: captureStore.url(.processedVideo, for: id)) {
             try? captureStore.write(thumbnail, as: .thumbnail, for: id)
         }
-        // The render always goes to Photos as well, with no sheet to choose from.
+        #if RWATER
+        do {
+            try await PhotoLibrarySaver.saveVideo(url: captureStore.url(.processedVideo, for: id))
+            return true
+        } catch {
+            alert = error.localizedDescription
+            return false
+        }
+        #else
         try? await PhotoLibrarySaver.saveVideo(url: captureStore.url(.processedVideo, for: id))
         return true
+        #endif
     }
 
     private static func videoThumbnail(url: URL) async -> Data? {
@@ -790,6 +828,12 @@ final class AppModel {
     }
 
     func redevelopSource(for record: CaptureRecord) async -> PhotoPipeline.Source? {
+        #if RWATER
+        if let identifier = record.deferredPhotoID {
+            guard let data = await PhotoLibrarySaver.originalPhoto(id: identifier) else { return nil }
+            return .original(data)
+        }
+        #endif
         let rawURL = captureStore.url(.rawDNG, for: record.id)
         let originalURL = captureStore.url(.original, for: record.id)
         let hasRAW = record.hasRAW
@@ -806,11 +850,14 @@ final class AppModel {
         pushPull: Double,
         texture: PhotoTexture,
         crossover: Double?,
-        shadowLift: Double = 0
+        shadowLift: Double = 0,
+        originalSource: PhotoPipeline.Source? = nil
     ) async -> Bool {
-        guard let preset = preset(id: presetID),
-              let source = await redevelopSource(for: record)
-        else { return false }
+        guard let preset = preset(id: presetID) else { return false }
+        let capturedSource: PhotoPipeline.Source?
+        if let originalSource { capturedSource = originalSource }
+        else { capturedSource = await redevelopSource(for: record) }
+        guard let source = capturedSource else { return false }
         let crossover = presetID == ArriLook.presetID ? crossover : nil
         let look = await photoLook(for: preset, texture: texture, crossover: crossover, shadowLift: shadowLift)
         let aspect = record.aspect
@@ -845,7 +892,11 @@ final class AppModel {
             updated.shadowLift = shadowLift
             try captureStore.update(updated)
             captures = captureStore.records
+            #if RWATER
+            try await PhotoLibrarySaver.savePhoto(heicURL: captureStore.url(.processed, for: record.id), rawURL: nil)
+            #else
             try? await PhotoLibrarySaver.savePhoto(heicURL: captureStore.url(.processed, for: record.id), rawURL: nil)
+            #endif
             return true
         } catch {
             alert = error.localizedDescription

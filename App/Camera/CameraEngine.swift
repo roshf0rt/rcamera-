@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import CameraCore
 import Observation
 import UIKit
@@ -30,6 +31,7 @@ final class CameraEngine {
         var date: Date
         /// How the phone was held when the shutter was pressed.
         var orientation: DeviceOrientation = .portrait
+        var deferredProxy: Data?
     }
 
     /// How the phone is held now; photos and videos are turned to match, and the waveform runs across.
@@ -118,6 +120,10 @@ final class CameraEngine {
     private(set) var isConfiguring = false
     private(set) var activeVideoFormat = VideoFormat.hd1080p30
     #if RWATER
+    private static let performance = OSSignposter(subsystem: "com.rcamera.rwater", category: "Camera")
+    private(set) var openGateFrameRates: [Int] = []
+    private(set) var activePhotoResolution: PhotoResolution = .mp12
+    @ObservationIgnored private var lastOpenGateNotice = false
     @ObservationIgnored private var recordingWatchdog: Task<Void, Never>?
     @ObservationIgnored private var captureIntents = CaptureIntentQueue()
     @ObservationIgnored private var reconfigurationTask: Task<Void, Never>?
@@ -147,6 +153,8 @@ final class CameraEngine {
         #if RWATER
         startRequested = true
         guard !isPreparing, !isRunning else { return }
+        let startup = Self.performance.beginInterval("Camera startup")
+        defer { Self.performance.endInterval("Camera startup", startup) }
         isPreparing = true
         lifecycleGeneration += 1
         let generation = lifecycleGeneration
@@ -163,14 +171,12 @@ final class CameraEngine {
         }
         access = .granted
         #if RWATER
-        _ = await controller.requestMicrophoneAccess()
         guard generation == lifecycleGeneration else { return }
         #else
         if mode == .video { _ = await controller.requestMicrophoneAccess() }
         #endif
         let info = await applyConfig()
         #if RWATER
-        await controller.waitForAudioReady()
         guard generation == lifecycleGeneration else { controller.stop(); return }
         guard info.deviceID != nil else {
             message = "The camera could not be started. Close and reopen RWater."
@@ -178,6 +184,10 @@ final class CameraEngine {
         }
         isRunning = true
         send(.reconfigurationSessionDidFinish)
+        Task {
+            guard await controller.requestMicrophoneAccess(), generation == lifecycleGeneration, isRunning else { return }
+            controller.prepareMicrophone()
+        }
         #endif
     }
 
@@ -214,6 +224,13 @@ final class CameraEngine {
     func update(settings new: AppSettings) {
         let old = settings
         settings = new
+        #if RWATER
+        if new.lastCaptureMode != old.lastCaptureMode {
+            var previous = old
+            previous.lastCaptureMode = new.lastCaptureMode
+            if previous == new { return }
+        }
+        #endif
         if new.videoFormat != old.videoFormat, !isRecording {
             send(.updateVideoConfiguration(new.videoFormat))
         } else if new.autoMotion != old.autoMotion, mode == .video, lens != .front, !isRecording {
@@ -296,6 +313,9 @@ final class CameraEngine {
         digitalZoom = 1
         #endif
         if send(.switchMode(new)) {
+            #if RWATER
+            showsSwitchBlur = true
+            #endif
             // Crop and look follow at once; when photo and video share a format this is the whole switch.
             refreshStops()
             updateHub()
@@ -311,8 +331,18 @@ final class CameraEngine {
         switch action {
         case .zoomIn, .zoomOut:
             guard lens != .front else { return }
+            #if RWATER
+            let current: Double
+            switch pendingZoomIntent {
+            case .continuous(let target): current = target
+            case .stop(let stop): current = zoomValue(stop)
+            case nil: current = absoluteZoom
+            }
+            setContinuousZoom(HousingRemote.zoom(current, action, factor: factor, range: zoomRange))
+            #else
             let lowest = zoomStops.map { zoomValue($0) }.min() ?? 1
             setContinuousZoom(HousingRemote.zoom(absoluteZoom, action, factor: factor, range: lowest ... Self.maxZoom))
+            #endif
         case .flipCamera:
             guard !isRecording else {
                 showNotice("Stop the recording to switch cameras.")
@@ -412,10 +442,12 @@ final class CameraEngine {
         #if RWATER
         guard !isCapturing, !isPreparing, !isConfiguring else { pendingZoomIntent = .continuous(zoom); return }
         #endif
-        let lowest = zoomStops.map { zoomValue($0) }.min() ?? 1
         #if RWATER
+        guard zoom.isFinite, zoom > 0 else { return }
         let target = min(max(zoom, zoomRange.lowerBound), zoomRange.upperBound)
+        guard abs(log2(target / absoluteZoom)) >= 0.002 else { return }
         #else
+        let lowest = zoomStops.map { zoomValue($0) }.min() ?? 1
         let target = min(max(zoom, lowest), Self.maxZoom)
         #endif
         // On a single camera nothing hands the lenses over, so a pinch swaps to the lens the zoom has reached (not
@@ -449,7 +481,12 @@ final class CameraEngine {
         let lenses = focalLengths.keys.filter { $0 != .front }
         let factor: (LensID) -> Double = { self.zoomValue(ZoomStop(lens: $0, label: "")) }
         let current = factor(lens)
-        if zoom < current - 0.04 {
+        #if RWATER
+        let releaseThreshold = current * 0.97
+        #else
+        let releaseThreshold = current - 0.04
+        #endif
+        if zoom < releaseThreshold {
             return lenses.filter { factor($0) <= zoom + 0.001 }.max { factor($0) < factor($1) } ?? lenses.min { factor($0) < factor($1) }
         }
         return lenses.filter { factor($0) > current + 0.001 && factor($0) <= zoom }.max { factor($0) < factor($1) }
@@ -637,8 +674,10 @@ final class CameraEngine {
             }
             while configurationPending, generation == lifecycleGeneration, !Task.isCancelled {
                 configurationPending = false
+                let configuration = Self.performance.beginInterval("Camera transition")
                 let info = await applyConfig()
-                if info.didReconfigure { await waitForFreshFrames() }
+                if showsSwitchBlur || info.didReconfigure { await waitForFreshFrames() }
+                Self.performance.endInterval("Camera transition", configuration)
             }
         }
         #else
@@ -662,10 +701,17 @@ final class CameraEngine {
     /// After a rebuild the first frames can still be dark or mid-exposure, so wait for a few.
     private func waitForFreshFrames() async {
         let start = controller.hub.frameCount
+        #if RWATER
+        for _ in 0 ..< 45 {
+            if Task.isCancelled || controller.hub.frameCount > start { return }
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        #else
         for _ in 0 ..< 60 {
             if controller.hub.frameCount >= start + 3 { return }
             try? await Task.sleep(for: .milliseconds(16))
         }
+        #endif
     }
 
     /// Apple Log depends only on the setting, mode and camera, never on the preset, so switching presets
@@ -706,7 +752,13 @@ final class CameraEngine {
         let info = await controller.apply(config)
         activeVideoFormat = info.effectiveFormat ?? machine.configuration.format
         #if RWATER
-        if let effective = info.effectiveFormat, effective != config.format, info.budgetFallback == nil {
+        if let effective = info.effectiveFormat, config.format.openGate, !effective.openGate {
+            if !lastOpenGateNotice { showNotice("Open Gate недоступен на этом объективе. Используется 16:9.") }
+            lastOpenGateNotice = true
+        } else if info.effectiveFormat != nil {
+            lastOpenGateNotice = false
+        }
+        if let effective = info.effectiveFormat, !config.format.openGate, effective != config.format, info.budgetFallback == nil {
             showNotice("Using \(Self.describe(effective)) on this camera.")
             onFormatFallback?(effective)
         }
@@ -718,9 +770,18 @@ final class CameraEngine {
         #if RWATER
         if !supportsManualFocus, manualFocus != nil { manualFocus = nil; controller.setManualFocus(nil) }
         #endif
-        availablePhotoResolutions = info.supports48MP ? [.mp12, .mp48] : [.mp12]
         #if RWATER
+        availablePhotoResolutions = [.mp12] + (info.supports24MP ? [.mp24] : []) + (info.supports48MP ? [.mp48] : [])
+        openGateFrameRates = info.openGateFrameRates
+        if mode == .photo {
+            activePhotoResolution = info.photoResolution
+            if !settings.capturesRAW, activePhotoResolution != settings.photoResolution {
+                showNotice("На этом объективе используется HEIF \(activePhotoResolution.label).")
+            }
+        }
         digitalZoom = min(digitalZoom, maximumDigitalZoom)
+        #else
+        availablePhotoResolutions = info.supports48MP ? [.mp12, .mp48] : [.mp12]
         #endif
         focalLengths = info.focalLengths
         rawAvailable = info.rawAvailable
@@ -748,7 +809,11 @@ final class CameraEngine {
         if let fallback = info.budgetFallback {
             let load = info.budgetCost.map { " (load \(String(format: "%.2f", $0)), the limit is 1)" } ?? ""
             message = "\(Self.describe(config.format)) is more than the camera can run here\(load), so \(Self.describe(fallback)) is used."
+            #if RWATER
+            if !config.format.openGate { onFormatFallback?(fallback) }
+            #else
             onFormatFallback?(fallback)
+            #endif
         }
         refreshStops()
         updateHub()
@@ -757,6 +822,7 @@ final class CameraEngine {
 
     /// "4K 120 fps".
     private static func describe(_ format: VideoFormat) -> String {
+        if format.openGate { return "\(format.width)×\(format.height) \(format.fps) fps" }
         "\(format.width >= 3840 ? "4K" : "\(format.height)p") \(format.fps) fps"
     }
 
@@ -833,13 +899,15 @@ final class CameraEngine {
         #if RWATER
         // Photo and Log can change source encoding. Never mix a look for the old encoding into new frames.
         let crossfade = false
+        let aspect: AspectOption? = mode == .photo ? settings.aspect : (activeVideoFormat.openGate ? nil : .ratio16x9)
         #else
         let crossfade = true
+        let aspect: AspectOption? = mode == .photo ? settings.aspect : .ratio16x9
         #endif
         controller.hub.configure(
             look: look,
             logLook: mode == .video ? logLook : nil,
-            aspect: mode == .photo ? settings.aspect : .ratio16x9,
+            aspect: aspect,
             mirror: mirrorsOutput,
             crossfade: crossfade
         )
@@ -874,21 +942,30 @@ final class CameraEngine {
         let mirror = mirrorsOutput
         let aspect = settings.aspect
         let heldAs = deviceOrientation
+        let expectsRAW = settings.capturesRAW
         #if RWATER
-        let quality: PhotoCaptureQuality? = settings.photoCaptureQuality
+        let quality: PhotoCaptureQuality? = UnderwaterProfile.photoQuality(for: settings)
         let nativeOrientation: DeviceOrientation? = heldAs
+        let capture = Self.performance.beginInterval("Shutter to capture")
         #else
         let quality: PhotoCaptureQuality? = nil
         let nativeOrientation: DeviceOrientation? = nil
         #endif
-        controller.capturePhoto(flash: settings.flash, wantsRAW: settings.capturesRAW, rawFormat: settings.rawFormat, quality: quality, nativeOrientation: nativeOrientation, mirror: mirror) { [weak self] outcome in
+        controller.capturePhoto(flash: settings.flash, wantsRAW: expectsRAW, rawFormat: settings.rawFormat, quality: quality, nativeOrientation: nativeOrientation, mirror: mirror) { [weak self] outcome in
             Task { @MainActor in
+                #if RWATER
+                Self.performance.endInterval("Shutter to capture", capture)
+                #endif
                 guard let self else { return }
                 self.isCapturing = false
                 #if RWATER
                 defer { self.drainZoomIntent(); self.drainCaptureIntents() }
+                if expectsRAW, outcome.raw == nil {
+                    self.message = outcome.rawNote ?? outcome.error?.localizedDescription ?? "Не удалось снять Bayer RAW."
+                    return
+                }
                 #endif
-                if outcome.raw == nil, outcome.processed == nil {
+                if outcome.raw == nil, outcome.processed == nil, outcome.deferredProxy == nil {
                     self.message = outcome.error?.localizedDescription ?? "The photo could not be captured."
                     return
                 }
@@ -898,7 +975,8 @@ final class CameraEngine {
                     aspect: aspect,
                     mirror: nativeOrientation == nil ? mirror : false,
                     date: Date(),
-                    orientation: nativeOrientation == nil ? heldAs : .portrait
+                    orientation: nativeOrientation == nil ? heldAs : .portrait,
+                    deferredProxy: outcome.deferredProxy
                 ))
                 if let note = outcome.rawNote { self.message = "RAW not saved: \(note)" }
             }

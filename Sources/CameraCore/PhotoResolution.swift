@@ -4,11 +4,13 @@ import Foundation
 /// offers (48 MP on the models that have it).
 public enum PhotoResolution: String, CaseIterable, Codable, Sendable {
     case mp12
+    case mp24
     case mp48
 
     public var label: String {
         switch self {
         case .mp12: "12MP"
+        case .mp24: "24MP"
         case .mp48: "48MP"
         }
     }
@@ -17,12 +19,12 @@ public enum PhotoResolution: String, CaseIterable, Codable, Sendable {
     public var pixelLimit: Int? {
         switch self {
         case .mp12: FormatChooser.preferredPhotoPixels
+        case .mp24: 5712 * 4284
         case .mp48: nil
         }
     }
 
     public var next: PhotoResolution {
-        let all = PhotoResolution.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
+        self == .mp12 ? .mp48 : .mp12
     }
 }

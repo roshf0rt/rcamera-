@@ -51,6 +51,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     public var texture: PhotoTexture?
     /// ARRI photos: the Crossover mix they were shot or redeveloped with (`ArriLook`). Nil: the preset's.
     public var crossover: Double?
+    /// Photos asset that holds the final image from RWater's deferred capture.
+    public var deferredPhotoID: String?
 
     /// The fine texture, or the one the levels stand for.
     public var resolvedTexture: PhotoTexture { texture ?? PhotoTexture(grain: grainLevel, halation: halationLevel) }
@@ -75,7 +77,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         logVideo: Bool = false,
         logVersion2: Bool = false,
         texture: PhotoTexture? = nil,
-        crossover: Double? = nil
+        crossover: Double? = nil,
+        deferredPhotoID: String? = nil
     ) {
         self.id = id
         self.date = date
@@ -97,12 +100,13 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         self.logVersion2 = logVersion2
         self.texture = texture
         self.crossover = crossover
+        self.deferredPhotoID = deferredPhotoID
     }
 
     enum CodingKeys: String, CodingKey {
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
-        case texture, crossover, logVersion2
+        case texture, crossover, logVersion2, deferredPhotoID
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -127,6 +131,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(logVersion2, forKey: .logVersion2)
         try c.encodeIfPresent(texture, forKey: .texture)
         try c.encodeIfPresent(crossover, forKey: .crossover)
+        try c.encodeIfPresent(deferredPhotoID, forKey: .deferredPhotoID)
     }
 
     /// Index files from earlier releases lack newer keys; they keep their captures.
@@ -155,6 +160,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         logVersion2 = (try? c.decode(Bool.self, forKey: .logVersion2)) ?? false
         texture = try? c.decodeIfPresent(PhotoTexture.self, forKey: .texture)
         crossover = try? c.decodeIfPresent(Double.self, forKey: .crossover)
+        deferredPhotoID = try c.decodeIfPresent(String.self, forKey: .deferredPhotoID)
     }
 }
 

@@ -13,7 +13,7 @@ final class UnderwaterSettingsTests: XCTestCase {
         XCTAssertEqual(settings.videoFormat, .hd1080p30)
         XCTAssertEqual(settings.selectedPresetID, "video-natural")
         XCTAssertFalse(settings.separateCameras, "use native virtual-camera handoffs instead of replacing inputs")
-        XCTAssertEqual(settings.photoCaptureQuality, .quality)
+        XCTAssertEqual(settings.photoCaptureQuality, .balanced)
         XCTAssertEqual(settings.photoResolution, .mp12)
         XCTAssertTrue(settings.housingKeys)
         XCTAssertTrue(settings.volumeShutter)
@@ -26,6 +26,9 @@ final class UnderwaterSettingsTests: XCTestCase {
         UnderwaterProfile.prepare(&settings)
         settings.videoResolution = .uhd4K
         settings.videoFPS = 60
+        settings.videoOpenGate = true
+        settings.capturesRAW = true
+        settings.photoResolution = .mp24
         settings.videoBitrate = .mbps100
         settings.photoCaptureQuality = .quality
         settings.appleLogVideo = true
@@ -36,6 +39,10 @@ final class UnderwaterSettingsTests: XCTestCase {
         UnderwaterProfile.prepare(&loaded)
         XCTAssertEqual(loaded.videoResolution, .uhd4K)
         XCTAssertEqual(loaded.videoFPS, 60)
+        XCTAssertTrue(loaded.videoFormat.openGate)
+        XCTAssertTrue(loaded.capturesRAW)
+        XCTAssertEqual(loaded.rawFormat, .bayer)
+        XCTAssertEqual(loaded.photoResolution, .mp24)
         XCTAssertEqual(loaded.videoBitrate, .mbps100)
         XCTAssertEqual(loaded.photoCaptureQuality, .quality, "native photo processing favors quality")
         XCTAssertTrue(loaded.appleLogVideo)
@@ -68,7 +75,11 @@ final class UnderwaterSettingsTests: XCTestCase {
         settings.photoResolution = .mp48
         settings.photoCaptureQuality = .speed
         UnderwaterProfile.prepare(&settings)
-        XCTAssertEqual(settings.photoCaptureQuality, .quality)
+        XCTAssertEqual(UnderwaterProfile.photoQuality(for: settings), .quality)
+        settings.photoResolution = .mp24
+        XCTAssertEqual(UnderwaterProfile.photoQuality(for: settings), .quality)
+        settings.photoResolution = .mp12
+        XCTAssertEqual(UnderwaterProfile.photoQuality(for: settings), .speed)
     }
 }
 

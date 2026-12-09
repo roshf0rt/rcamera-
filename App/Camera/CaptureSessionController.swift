@@ -33,6 +33,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var separateCameras: Bool = false
         /// The setting: the combined camera may switch to the ultra wide by itself for close subjects.
         var autoMacro: Bool = false
+        var singleVideoOutput = false
     }
 
     struct DeviceInfo: Sendable {
@@ -58,6 +59,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var supports48MP = false
         var zoomRange: ClosedRange<Double>?
         var supportsManualFocus = false
+        var supports24MP = false
+        var openGateFrameRates: [Int] = []
+        var photoResolution: PhotoResolution = .mp12
     }
 
     struct PhotoOutcome: @unchecked Sendable {
@@ -66,6 +70,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var error: Error?
         /// Why no RAW came with the photo although it was asked for; nil when it did, or was not asked for.
         var rawNote: String?
+        var deferredProxy: Data?
     }
 
     let session = AVCaptureSession()
@@ -85,6 +90,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var videoInput: AVCaptureDeviceInput?
     private var outputsInstalled = false
     private var hasRecordOutput = false
+    private var wantsSeparateRecordStream = true
     private var currentPosition: AVCaptureDevice.Position?
     /// True while the input is the physical wide camera for 120/240 fps video.
     private var currentHighFrameRate = false
@@ -95,7 +101,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var activeAppleLog2 = false
     /// Cameras whose hand-picked 4:3 format gave no RAW. Their photos use the `.photo` preset instead,
     /// which always offers RAW where the camera has it, at the cost of a rebuild when switching to video.
-    private var photoPresetPositions: Set<AVCaptureDevice.Position> = []
+    private var photoPresetDevices: Set<String> = []
     /// Zoom factor of the virtual device at which each lens takes over. 1 is the widest lens.
     private var lensZoomFactors: [LensID: Double] = [.wide: 1]
     private var photoDelegates: [Int64: PhotoCaptureDelegate] = [:]
@@ -177,12 +183,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         setMicrophone(enabled: false)
     }
 
-    /// Wait for the already requested microphone setup before arming the housing's volume observer.
-    func waitForAudioReady() async {
-        await withCheckedContinuation { continuation in
-            audioQueue.async { continuation.resume() }
-        }
-    }
+    func prepareMicrophone() { setMicrophone(enabled: true) }
 
     private func backDevice() -> AVCaptureDevice? {
         let types: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
@@ -217,15 +218,31 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var fallbackPreset: AVCaptureSession.Preset
     }
 
+    private func rawFallbackKey(for device: AVCaptureDevice) -> String {
+        #if RWATER
+        device.uniqueID
+        #else
+        String(device.position.rawValue)
+        #endif
+    }
+
     private func plan(for config: Config, device: AVCaptureDevice) -> FormatPlan {
         let formats = describedFormats(of: device)
         // 48 MP photos may need a format of their own; video keeps sharing the light 12 MP one.
+        #if RWATER
+        let photo = FormatChooser.underwaterPhotoFormat(formats, resolution: config.mode == .photo ? config.photoResolution : .mp12)
+        if config.mode == .video, config.format.openGate,
+           let openGate = FormatChooser.openGateFormat(formats, fps: config.format.fps, appleLog: config.appleLog) {
+            return FormatPlan(index: openGate.index, appleLog: config.appleLog, fallbackPreset: .photo)
+        }
+        #else
         let photo = FormatChooser.photoFormat(formats, maxPixels: config.mode == .photo ? config.photoResolution.pixelLimit : FormatChooser.preferredPhotoPixels)
+        #endif
         let fallback: AVCaptureSession.Preset = config.mode == .photo
             ? .photo
             : (config.format.width >= 3840 ? .hd4K3840x2160 : .hd1920x1080)
         if config.mode == .photo {
-            let usePreset = config.wantsRAW && photoPresetPositions.contains(device.position)
+            let usePreset = config.wantsRAW && photoPresetDevices.contains(rawFallbackKey(for: device))
             return FormatPlan(index: usePreset ? nil : photo?.index, appleLog: false, fallbackPreset: fallback)
         }
         var choice = FormatChooser.videoFormat(
@@ -256,6 +273,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         formats.enumerated().map { index, format in
             let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             let subtype = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+            let photoPixels = format.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }
             return FormatDescriptor(
                 index: index,
                 width: Int(dimensions.width),
@@ -263,8 +281,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 maxFPS: format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0,
                 supportsAppleLog: format.supportedColorSpaces.contains(.appleLog),
                 isFullRange8Bit: subtype == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                maxPhotoPixels: format.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0,
-                frameRateRanges: format.videoSupportedFrameRateRanges.map { $0.minFrameRate ... $0.maxFrameRate }
+                maxPhotoPixels: photoPixels.max() ?? 0,
+                frameRateRanges: format.videoSupportedFrameRateRanges.map { $0.minFrameRate ... $0.maxFrameRate },
+                photoPixelCounts: photoPixels
             )
         }
     }
@@ -280,11 +299,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private func applyOnQueue(_ requested: Config) -> DeviceInfo {
         var config = requested
         let position: AVCaptureDevice.Position = config.lens == .front ? .front : .back
+        #if RWATER
+        if config.wantsRAW { config.photoResolution = .mp12 }
+        #endif
         // The multi-camera virtual device offers no formats above 60 fps; the main camera alone does.
         let highFrameRate = config.mode == .video && config.format.fps > FormatChooser.highFrameRate && position == .back
         // 4K at 120 fps takes nearly all of the camera's budget: the photo output asks for as little as it can, and
         // the recording takes the viewfinder's own stream instead of a second one at full size.
-        let leanPhotoOutput = config.mode == .video && config.format.fps > FormatChooser.highFrameRate
         // Bayer RAW photos come from one camera at a time: the lens asked for, on its own. So does video with AutoMotion:
         // the combined back camera takes no custom exposure (Apple's documentation says so for the triple camera), so
         // shutter and ISO can only be set on a single camera.
@@ -317,24 +338,47 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // Validate against the selected lens, never borrow another lens's frame rates.
         if config.mode == .video {
             let formats = describedFormats(of: device)
-            let candidates = [24, 25, 30, 50, 60, 120, 240]
-            var rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates, appleLog: config.appleLog)
-            if rates.isEmpty { rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates) }
-            if rates.isEmpty {
-                config.format.width = 1920
-                config.format.height = 1080
-                rates = FormatChooser.frameRates(formats, width: 1920, candidates: candidates)
+            let candidates = UnderwaterProfile.frameRateChoices
+            if config.format.openGate {
+                var gateRates = candidates.filter { FormatChooser.openGateFormat(formats, fps: $0, appleLog: config.appleLog) != nil }
+                if gateRates.isEmpty, config.appleLog {
+                    gateRates = candidates.filter { FormatChooser.openGateFormat(formats, fps: $0, appleLog: false) != nil }
+                    if !gateRates.isEmpty { config.appleLog = false }
+                }
+                if let chosen = FormatChooser.openGateFormat(formats,
+                    fps: UnderwaterProfile.supportedFPS(config.format.fps, available: gateRates), appleLog: config.appleLog) {
+                    config.format = VideoFormat(width: chosen.width, height: chosen.height,
+                        fps: UnderwaterProfile.supportedFPS(config.format.fps, available: gateRates), openGate: true)
+                    config.stabilization = .off
+                } else {
+                    config.format.openGate = false
+                }
             }
-            config.format.fps = UnderwaterProfile.supportedFPS(config.format.fps, available: rates)
+            if !config.format.openGate {
+                var rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates, appleLog: config.appleLog)
+                if rates.isEmpty { rates = FormatChooser.frameRates(formats, width: config.format.width, candidates: candidates) }
+                if rates.isEmpty {
+                    config.format.width = 1920
+                    config.format.height = 1080
+                    rates = FormatChooser.frameRates(formats, width: 1920, candidates: candidates)
+                }
+                config.format.fps = UnderwaterProfile.supportedFPS(config.format.fps, available: rates)
+            }
         }
         #endif
+        let leanPhotoOutput = config.mode == .video && (config.format.fps > FormatChooser.highFrameRate || config.format.openGate)
+        let separateStream = config.mode == .photo || (config.format.fps <= FormatChooser.highFrameRate && !config.singleVideoOutput)
         let formatPlan = self.plan(for: config, device: device)
         let needsFormat = needsInput
             || formatPlan.index != currentFormatIndex
             || formatPlan.appleLog != currentAppleLog
             || (formatPlan.appleLog && config.appleLog2 != currentAppleLog2Wanted)
             || (formatPlan.index == nil && session.sessionPreset != formatPlan.fallbackPreset)
+        #if RWATER
+        let structural = needsFormat || !outputsInstalled || wantsSeparateRecordStream != separateStream
+        #else
         let structural = needsFormat || !outputsInstalled
+        #endif
         let wasRunning = session.isRunning
 
         if structural {
@@ -348,7 +392,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             session.beginConfiguration()
             session.automaticallyConfiguresCaptureDeviceForWideColor = false
             installOutputsIfNeeded()
-            setRecordStream(separate: !leanPhotoOutput)
+            setRecordStream(separate: separateStream)
+            wantsSeparateRecordStream = separateStream
             if needsInput {
                 swapInput(to: device, position: position)
                 currentHighFrameRate = highFrameRate
@@ -374,12 +419,22 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             #endif
             session.commitConfiguration()
             // 10-bit Y'CbCr keeps Apple Log precise. The list of pixel formats is only valid after the commit.
-            setPixelFormat(tenBit: formatPlan.appleLog)
+            setPixelFormat(tenBit: formatPlan.appleLog, nativeSDRRecording: config.format.openGate && position == .back)
 
             // A configuration over the camera's hardware budget stalls or stops the session; as Kino does,
             // step down to the next lighter format and say which one runs.
             let cost = Double(session.hardwareCost)
-            if config.mode == .video, cost > 1, let lighter = FormatChooser.lighter(than: config.format) {
+            #if RWATER
+            if config.format.openGate, hasRecordOutput, cost > 1 {
+                var next = config
+                next.singleVideoOutput = true
+                return applyOnQueue(next)
+            }
+            let lighter = lighterFormat(than: config.format, on: device, appleLog: config.appleLog)
+            #else
+            let lighter = FormatChooser.lighter(than: config.format)
+            #endif
+            if config.mode == .video, cost > 1, let lighter {
                 var next = config
                 next.format = lighter
                 var info = applyOnQueue(next)
@@ -393,15 +448,25 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         if !structural { configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput) }
 
         // RAW is what Redevelop works from. If the chosen format has none, fall back to the photo preset once.
+        let rawKey = rawFallbackKey(for: device)
+        #if RWATER
+        let rawMissing = !photoOutput.availableRawPhotoPixelFormatTypes.contains { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+        #else
+        let rawMissing = photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+        #endif
         if structural, config.mode == .photo, config.wantsRAW, position == .back, formatPlan.index != nil,
-           photoOutput.availableRawPhotoPixelFormatTypes.isEmpty, !photoPresetPositions.contains(position) {
-            photoPresetPositions.insert(position)
+           rawMissing, !photoPresetDevices.contains(rawKey) {
+            photoPresetDevices.insert(rawKey)
             return applyOnQueue(config)
         }
 
         // Queued frames of a 4K 120 fps recording would fill memory; past 60 fps late frames are dropped
         // (the recorder repeats the previous one).
+        #if RWATER
+        if hasRecordOutput, !recordOutput.alwaysDiscardsLateVideoFrames { recordOutput.alwaysDiscardsLateVideoFrames = true }
+        #else
         if hasRecordOutput { recordOutput.alwaysDiscardsLateVideoFrames = config.format.fps > FormatChooser.highFrameRate }
+        #endif
         configureDevice(config, device: device, rampZoom: !structural)
         applyMacroBehavior(autoMacro: config.autoMacro, on: device)
         applyWhiteBalance(on: device)
@@ -423,7 +488,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
         #endif
         #if RWATER
-        let candidates = [24, 25, 30, 50, 60, 120, 240]
+        let candidates = UnderwaterProfile.frameRateChoices
         #else
         let candidates = [24, 30, 60, 120, 240]
         #endif
@@ -438,8 +503,17 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let maxZoom = Double(min(device.maxAvailableVideoZoomFactor, 30)) * zoomScale
         #if RWATER
         let supportsManualFocus = (physical ?? device).isLockingFocusWithCustomLensPositionSupported
+        let supports24MP = described.contains { $0.photoPixelCounts.contains(PhotoResolution.mp24.pixelLimit ?? 0) }
+        let openGateRates = candidates.filter { fps in FormatChooser.openGateFormat(described, fps: fps, appleLog: false) != nil }
+        let dimensions = photoOutput.maxPhotoDimensions
+        let pixels = Int(dimensions.width) * Int(dimensions.height)
+        let photoResolution: PhotoResolution = pixels >= 30_000_000 ? .mp48
+            : (photoOutput.isAutoDeferredPhotoDeliveryEnabled ? .mp24 : .mp12)
         #else
         let supportsManualFocus = device.isLockingFocusWithCustomLensPositionSupported
+        let supports24MP = false
+        let openGateRates: [Int] = []
+        let photoResolution: PhotoResolution = .mp12
         #endif
         return DeviceInfo(
             focalLengths: focals,
@@ -454,9 +528,26 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             maxDigitalZoom: Double(device.maxAvailableVideoZoomFactor),
             supports48MP: described.contains { $0.maxPhotoPixels > 30_000_000 },
             zoomRange: minZoom ... max(minZoom, maxZoom),
-            supportsManualFocus: supportsManualFocus
+            supportsManualFocus: supportsManualFocus,
+            supports24MP: supports24MP,
+            openGateFrameRates: openGateRates,
+            photoResolution: photoResolution
         )
     }
+
+    #if RWATER
+    private func lighterFormat(than format: VideoFormat, on device: AVCaptureDevice, appleLog: Bool) -> VideoFormat? {
+        let formats = describedFormats(of: device)
+        let candidates = UnderwaterProfile.frameRateChoices
+        let rates = format.openGate
+            ? candidates.filter { FormatChooser.openGateFormat(formats, fps: $0, appleLog: appleLog) != nil }
+            : FormatChooser.frameRates(formats, width: format.width, candidates: candidates, appleLog: appleLog)
+        if let lower = rates.last(where: { $0 < format.fps }) {
+            return VideoFormat(width: format.width, height: format.height, fps: lower, openGate: format.openGate)
+        }
+        return format.width > 1920 ? .hd1080p30 : nil
+    }
+    #endif
 
     /// Sets how far a camera's frames are turned, and turns them at once when it is the camera in use.
     func setPortraitAngle(_ angle: CGFloat, deviceID: String) {
@@ -1092,7 +1183,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         return false
     }
 
-    private func setPixelFormat(tenBit: Bool) {
+    private func setPixelFormat(tenBit: Bool, nativeSDRRecording: Bool = false) {
         for output in hasRecordOutput ? [previewOutput, recordOutput] : [previewOutput] {
             let available = output.availableVideoPixelFormatTypes
             let wanted: OSType
@@ -1100,6 +1191,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 wanted = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
             } else if tenBit, available.contains(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
                 wanted = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else if nativeSDRRecording, output === recordOutput, available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                wanted = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             } else {
                 wanted = kCVPixelFormatType_32BGRA
             }
@@ -1113,21 +1206,29 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// 12 MP photos (or the closest the format offers), and ProRAW where the format supports it unless Bayer RAW is wanted.
     /// `lean` keeps the photo output to its smallest size, without ProRAW, for video formats that need the camera's whole budget.
     private func configurePhotoOutput(device: AVCaptureDevice, resolution: PhotoResolution, rawFormat: RAWFormat, wantsRAW: Bool, lean: Bool = false) {
+        let dimensions = device.activeFormat.supportedMaxPhotoDimensions
         #if RWATER
         if photoOutput.maxPhotoQualityPrioritization != .quality { photoOutput.maxPhotoQualityPrioritization = .quality }
-        if photoOutput.isZeroShutterLagSupported, photoOutput.isZeroShutterLagEnabled == lean {
-            photoOutput.isZeroShutterLagEnabled = !lean
+        let responsive = !lean && !wantsRAW
+        if photoOutput.isZeroShutterLagSupported, photoOutput.isZeroShutterLagEnabled != responsive {
+            photoOutput.isZeroShutterLagEnabled = responsive
         }
-        if photoOutput.isResponsiveCaptureSupported, photoOutput.isResponsiveCaptureEnabled == lean {
-            photoOutput.isResponsiveCaptureEnabled = !lean
+        if photoOutput.isResponsiveCaptureSupported, photoOutput.isResponsiveCaptureEnabled != responsive {
+            photoOutput.isResponsiveCaptureEnabled = responsive
         }
+        let deferred = responsive && resolution == .mp24 && dimensions.contains { $0.width == 5712 && $0.height == 4284 }
+            && photoOutput.isAutoDeferredPhotoDeliverySupported
+        if photoOutput.isAutoDeferredPhotoDeliveryEnabled != deferred { photoOutput.isAutoDeferredPhotoDeliveryEnabled = deferred }
         #endif
-        let dimensions = device.activeFormat.supportedMaxPhotoDimensions
         // Bayer RAW is the sensor's plain 12 MP frame and only a single camera offers it: the combined back camera
         // (the one that switches lenses) has none, so there ProRAW is saved instead, at the size set. On a single
         // camera a 48 MP setting is held at 12 MP while Bayer RAW is on, as the camera has no Bayer RAW above that.
+        #if RWATER
+        let limit = wantsRAW || (resolution == .mp24 && !deferred) ? FormatChooser.preferredPhotoPixels : (resolution.pixelLimit ?? Int.max)
+        #else
         let bayerOnly = wantsRAW && rawFormat == .bayer && !device.isVirtualDevice
         let limit = bayerOnly ? FormatChooser.preferredPhotoPixels : (resolution.pixelLimit ?? Int.max)
+        #endif
         let fitting = dimensions.filter { Int($0.width) * Int($0.height) <= limit }
         let pixels: (CMVideoDimensions) -> Int = { Int($0.width) * Int($0.height) }
         let smallest = dimensions.min(by: { pixels($0) < pixels($1) })
@@ -1135,7 +1236,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let current = photoOutput.maxPhotoDimensions
             if current.width != best.width || current.height != best.height { photoOutput.maxPhotoDimensions = best }
         }
+        #if RWATER
+        let proRAW = false
+        #else
         let proRAW = wantsRAW && !lean && photoOutput.isAppleProRAWSupported && (rawFormat == .proRAW || device.isVirtualDevice)
+        #endif
         if proRAW != photoOutput.isAppleProRAWEnabled {
             photoOutput.isAppleProRAWEnabled = proRAW
         }
@@ -1242,7 +1347,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             // A zoom that changes on a running camera glides, so a lens change is as smooth as on the stock camera.
             moveZoom(to: clampedZoom(zoomFactor(lens: config.lens, digital: config.digitalZoom), for: device), on: device, move: rampZoom ? .glide : .jump)
             let bias = min(max(Float(config.exposureBias), device.minExposureTargetBias), device.maxExposureTargetBias)
+            #if RWATER
+            if abs(device.exposureTargetBias - bias) > 0.001 { device.setExposureTargetBias(bias) }
+            #else
             device.setExposureTargetBias(bias)
+            #endif
         } catch {
             // The device keeps its previous configuration.
         }
@@ -1503,9 +1612,17 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let settings: AVCapturePhotoSettings
             let rawTypes = self.photoOutput.availableRawPhotoPixelFormatTypes
             // ProRAW carries Apple's merge and tone mapping; Bayer RAW is the plain sensor frame. Either falls back to the other.
-            let proRAW = rawTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
             let bayer = rawTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
+            #if RWATER
+            let rawType = bayer
+            if wantsRAW, bayer == nil {
+                completion(PhotoOutcome(rawNote: "Bayer RAW 12 МП недоступен на этом объективе. Выберите другой объектив или HEIF."))
+                return
+            }
+            #else
+            let proRAW = rawTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
             let rawType = rawFormat == .bayer ? bayer ?? proRAW : proRAW ?? bayer
+            #endif
             var skipped: String?
             if wantsRAW, let rawType {
                 settings = AVCapturePhotoSettings(rawPixelFormatType: rawType, processedFormat: [AVVideoCodecKey: codec])
@@ -1580,11 +1697,21 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
     private var raw: Data?
     private var processed: Data?
     private var failure: Error?
+    #if RWATER
+    private var deferredProxy: Data?
+    #endif
     private let completion: (CaptureSessionController.PhotoOutcome) -> Void
 
     init(completion: @escaping (CaptureSessionController.PhotoOutcome) -> Void) {
         self.completion = completion
     }
+
+    #if RWATER
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCapturingDeferredPhotoProxy photo: AVCaptureDeferredPhotoProxy?, error: Error?) {
+        failure = error
+        deferredProxy = photo?.fileDataRepresentation()
+    }
+    #endif
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error {
@@ -1599,7 +1726,19 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        completion(.init(raw: raw, processed: processed, error: error ?? failure))
+        var outcome = CaptureSessionController.PhotoOutcome(raw: raw, processed: processed, error: error ?? failure)
+        #if RWATER
+        outcome.deferredProxy = deferredProxy
+        if raw != nil {
+            let size = resolvedSettings.rawPhotoDimensions
+            let pixels = Int(size.width) * Int(size.height)
+            if !(10_000_000 ... FormatChooser.preferredPhotoPixels).contains(pixels) {
+                completion(.init(rawNote: "Камера не вернула Bayer RAW 12 МП."))
+                return
+            }
+        }
+        #endif
+        completion(outcome)
     }
 }
 

@@ -73,7 +73,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     /// time for the recording. Zero draws every frame.
     private var previewRate = 0.0
     private var lastPreviewTime = CMTime.invalid
-    private var aspect: AspectOption = .ratio4x3
+    private var aspect: AspectOption? = .ratio4x3
     private var mirror = false
     private weak var recordOutput: AVCaptureOutput?
     private var geometry: Geometry?
@@ -96,7 +96,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     /// `logLook` grades 10-bit Apple Log frames; everything else uses `look`.
     /// A change of LUT crossfades over `fadeDuration`, so switching presets feels smooth rather than abrupt.
-    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption, mirror: Bool, crossfade: Bool = true) {
+    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption?, mirror: Bool, crossfade: Bool = true) {
         lock.lock()
         let lutChanged = look.lutIdentity != self.look.lutIdentity
             || logLook?.lutIdentity != self.logLook?.lutIdentity
@@ -369,15 +369,13 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         if look.lutIdentity == FilmLook.identity.lutIdentity, look.grain == 0, look.halation == 0,
            look.adjustments == .neutral, look.overlays.isEmpty, previous == nil, !mirror,
            frameAssist == nil, !isLog {
-            let crop = aspect.cropRect(sourceWidth: CVPixelBufferGetWidth(source), sourceHeight: CVPixelBufferGetHeight(source))
-            if crop.width == CVPixelBufferGetWidth(source), crop.height == CVPixelBufferGetHeight(source) {
-                lock.lock()
-                geometry = Geometry(source: CGSize(width: crop.width, height: crop.height), crop: crop)
-                deliveredFrames += 1
-                lock.unlock()
-                display(source, at: time)
-                return
-            }
+            let crop = Self.crop(source, aspect: aspect)
+            lock.lock()
+            geometry = Geometry(source: CGSize(width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source)), crop: crop)
+            deliveredFrames += 1
+            lock.unlock()
+            enqueueForDisplay(sampleBuffer)
+            return
         }
         #endif
 
@@ -402,14 +400,14 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     /// Recording is resolved from the camera frame, never from a Natural-graded preview buffer.
-    private func recordStyled(_ source: CVPixelBuffer, at time: CMTime, style: RecordingStyle, preview: FilmLook, previous: FilmLook?, previousMix: Float, aspect: AspectOption, mirror: Bool) {
+    private func recordStyled(_ source: CVPixelBuffer, at time: CMTime, style: RecordingStyle, preview: FilmLook, previous: FilmLook?, previousMix: Float, aspect: AspectOption?, mirror: Bool) {
         let look: FilmLook
         switch style {
         case .preview: look = preview
         case .original: look = .identity
         }
         let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
-        let crop = aspect.cropRect(sourceWidth: width, sourceHeight: height)
+        let crop = Self.crop(source, aspect: aspect)
         if case .original = style, !mirror, crop.width == width, crop.height == height {
             record(source, at: time, width: width, height: height)
             return
@@ -445,17 +443,22 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         return format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
     }
 
+    private static func crop(_ source: CVPixelBuffer, aspect: AspectOption?) -> CropRect {
+        let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+        return aspect?.cropRect(sourceWidth: width, sourceHeight: height) ?? CropRect(x: 0, y: 0, width: width, height: height)
+    }
+
     private func render(
         _ source: CVPixelBuffer,
         pool: PixelBufferPool,
         look: FilmLook,
         previous: FilmLook?,
         previousMix: Float,
-        aspect: AspectOption,
+        aspect: AspectOption?,
         mirror: Bool,
         assist: AssistPass? = nil
     ) -> (buffer: CVPixelBuffer, crop: CropRect)? {
-        let crop = aspect.cropRect(sourceWidth: CVPixelBufferGetWidth(source), sourceHeight: CVPixelBufferGetHeight(source))
+        let crop = Self.crop(source, aspect: aspect)
         guard let output = pool.buffer(width: crop.width, height: crop.height) else { return nil }
         if let grader, grader.grade(source: source, crop: crop, mirror: mirror, look: look, into: output, previous: previous, previousMix: previousMix, assist: assist) {
             return (output, crop)
@@ -490,7 +493,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                     fps: pending.fps,
                     quarterTurns: pending.quarterTurns,
                     keepsLog: pending.keepsLog,
-                    pixelFormat: pending.keepsLog ? CVPixelBufferGetPixelFormatType(buffer) : kCVPixelFormatType_32BGRA,
+                    pixelFormat: CVPixelBufferGetPixelFormatType(buffer),
                     bitrate: pending.bitrate,
                     audioSettings: pending.audioSettings
                 )
@@ -552,7 +555,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             sampleBufferOut: &sampleBuffer
         )
         guard let sampleBuffer else { return }
+        enqueueForDisplay(sampleBuffer)
+    }
 
+    private func enqueueForDisplay(_ sampleBuffer: CMSampleBuffer) {
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0 {
             let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)

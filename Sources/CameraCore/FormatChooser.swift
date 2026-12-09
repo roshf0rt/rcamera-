@@ -15,8 +15,9 @@ public struct FormatDescriptor: Equatable, Sendable {
     public var isFullRange8Bit: Bool
     /// Pixel count of the largest photo the format can take.
     public var maxPhotoPixels: Int
+    public var photoPixelCounts: [Int]
 
-    public init(index: Int, width: Int, height: Int, maxFPS: Double, supportsAppleLog: Bool = false, isFullRange8Bit: Bool = true, maxPhotoPixels: Int = 0, frameRateRanges: [ClosedRange<Double>] = []) {
+    public init(index: Int, width: Int, height: Int, maxFPS: Double, supportsAppleLog: Bool = false, isFullRange8Bit: Bool = true, maxPhotoPixels: Int = 0, frameRateRanges: [ClosedRange<Double>] = [], photoPixelCounts: [Int] = []) {
         self.index = index
         self.width = width
         self.height = height
@@ -25,6 +26,7 @@ public struct FormatDescriptor: Equatable, Sendable {
         self.supportsAppleLog = supportsAppleLog
         self.isFullRange8Bit = isFullRange8Bit
         self.maxPhotoPixels = maxPhotoPixels
+        self.photoPixelCounts = photoPixelCounts
     }
 
     var isFourByThree: Bool { abs(width * 3 - height * 4) <= 8 }
@@ -60,6 +62,29 @@ public enum FormatChooser {
         let best = all.map(\.maxPhotoPixels).max() ?? 0
         let pool = light.contains { $0.maxPhotoPixels >= best } ? light : all
         return pool.max { largeScore($0).lexicographicallyPrecedes(largeScore($1)) }
+    }
+
+    public static func underwaterPhotoFormat(_ formats: [FormatDescriptor], resolution: PhotoResolution) -> FormatDescriptor? {
+        guard resolution == .mp24, let pixels = resolution.pixelLimit else {
+            return photoFormat(formats, maxPixels: resolution.pixelLimit)
+        }
+        let native24 = formats.filter { $0.photoPixelCounts.contains(pixels) }
+        return photoFormat(native24, maxPixels: nil) ?? photoFormat(formats)
+    }
+
+    /// Full-height 4:3 video from a native high-resolution stream, with no crop or upscaling.
+    public static func openGateFormats(_ formats: [FormatDescriptor]) -> [FormatDescriptor] {
+        formats.filter { $0.isFourByThree && $0.width >= 3840 }
+    }
+
+    public static func openGateFormat(_ formats: [FormatDescriptor], fps: Int, appleLog: Bool) -> FormatDescriptor? {
+        openGateFormats(formats)
+            .filter { $0.supports(fps: fps) && (!appleLog || $0.supportsAppleLog) }
+            .max { lhs, rhs in
+                let left = [lhs.width * lhs.height] + videoScore(lhs, appleLog: appleLog)
+                let right = [rhs.width * rhs.height] + videoScore(rhs, appleLog: appleLog)
+                return left.lexicographicallyPrecedes(right)
+            }
     }
 
     private static func largeScore(_ format: FormatDescriptor) -> [Int] {

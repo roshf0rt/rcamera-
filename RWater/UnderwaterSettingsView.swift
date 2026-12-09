@@ -4,9 +4,13 @@ import SwiftUI
 struct UnderwaterSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    private var frameRates: [Int] { model.engine.frameRates[model.settings.videoResolution.size.width] ?? [model.settings.videoFPS] }
+    private var frameRates: [Int] {
+        let settings = model.settings
+        let available = settings.videoOpenGate ? model.engine.openGateFrameRates : model.engine.frameRates[settings.videoResolution.size.width] ?? []
+        return Set(available + [settings.videoFPS]).sorted()
+    }
     private var estimatedSize: Int {
-        let size = model.settings.videoResolution.size
+        let size = model.settings.videoOpenGate ? (width: 4032, height: 3024) : model.settings.videoResolution.size
         return Int(Double(model.settings.videoBitrate.bitsPerSecond(width: size.width, height: size.height, fps: model.settings.videoFPS)) * 60 / 8 / 1_000_000)
     }
 
@@ -15,6 +19,18 @@ struct UnderwaterSettingsView: View {
         NavigationStack {
             Form {
                 Section {
+                    Toggle("Open Gate · 4:3", isOn: Binding(get: { model.settings.videoOpenGate }, set: { enabled in
+                        let width = model.settings.videoResolution.size.width
+                        let rates = enabled ? engine.openGateFrameRates : engine.frameRates[width] ?? []
+                        model.updateSettings {
+                            $0.videoOpenGate = enabled
+                            $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: rates)
+                        }
+                    }))
+                    .disabled(engine.openGateFrameRates.isEmpty && !model.settings.videoOpenGate)
+                    if model.settings.videoOpenGate {
+                        LabeledContent("Кадр", value: engine.openGateFrameRates.isEmpty ? "Недоступен на этом объективе" : "Полный кадр 4:3")
+                    } else {
                     Picker("Разрешение", selection: Binding(get: { model.settings.videoResolution }, set: { resolution in
                         model.updateSettings {
                             $0.videoResolution = resolution
@@ -22,6 +38,7 @@ struct UnderwaterSettingsView: View {
                         }
                     })) {
                         ForEach(VideoResolution.allCases.filter { engine.frameRates[$0.size.width]?.isEmpty != true }, id: \.self) { Text($0.label).tag($0) }
+                    }
                     }
                     Picker("Частота кадров", selection: model.binding(\.videoFPS)) {
                         ForEach(frameRates, id: \.self) { Text("\($0) кадр/с").tag($0) }
@@ -34,19 +51,39 @@ struct UnderwaterSettingsView: View {
                         Text("Выкл.").tag(VideoStabilization.off)
                         Text("Стандартная").tag(VideoStabilization.standard)
                         Text("Cinematic").tag(VideoStabilization.cinematic)
-                    }
+                    }.disabled(model.settings.videoOpenGate)
                     Toggle("Apple Log", isOn: model.binding(\.appleLogVideo))
                 } header: { Text("Видео") } footer: {
-                    Text("Видоискатель показывает Natural в Rec.709. В файл сохраняется оригинал: SDR или Apple Log. LUT применяется при сохранении копии в редакторе. Cinematic обрезает кадр и добавляет задержку; если формат его не поддерживает, применяется стандартная стабилизация или отключается.")
+                    Text(model.settings.videoOpenGate
+                        ? "Open Gate использует нативный поток 4:3. Стабилизация выключена, чтобы сохранить весь кадр. Доступность зависит от объектива."
+                        : "LUT виден в видоискателе. В файл записывается оригинал в SDR или Apple Log.")
                 }
                 Section {
-                    Picker("Разрешение", selection: Binding(get: {
-                        engine.availablePhotoResolutions.contains(model.settings.photoResolution) ? model.settings.photoResolution : .mp12
-                    }, set: { value in model.updateSettings { $0.photoResolution = value } })) {
-                        ForEach(engine.availablePhotoResolutions, id: \.self) { Text($0.label).tag($0) }
+                    Picker("Формат", selection: model.binding(\.capturesRAW)) {
+                        Text("HEIF").tag(false)
+                        Text("Bayer RAW · 12 МП").tag(true)
                     }
-                } header: { Text("Фото · HEIC") } footer: {
-                    Text("Родной HEIC iPhone с приоритетом качества, без повторного сжатия и LUT. 12 МП снимаются быстрее; 48 МП доступны на поддерживаемой камере.")
+                    if !model.settings.capturesRAW {
+                        Picker("Разрешение", selection: model.binding(\.photoResolution)) {
+                            ForEach(PhotoResolution.allCases.filter {
+                                engine.availablePhotoResolutions.contains($0) || $0 == model.settings.photoResolution
+                            }, id: \.self) { resolution in
+                                let title = engine.availablePhotoResolutions.contains(resolution) ? resolution.label : "\(resolution.label) · недоступно"
+                                Text(title).tag(resolution)
+                            }
+                        }
+                        if model.settings.photoResolution == .mp12 {
+                            Picker("Приоритет съёмки", selection: model.binding(\.photoCaptureQuality)) {
+                                Text("Скорость").tag(PhotoCaptureQuality.speed)
+                                Text("Баланс").tag(PhotoCaptureQuality.balanced)
+                                Text("Качество").tag(PhotoCaptureQuality.quality)
+                            }
+                        }
+                    }
+                } header: { Text("Фото") } footer: {
+                    Text(model.settings.capturesRAW
+                        ? "DNG с сенсора на поддерживаемом объективе. Для просмотра в галерее используется HEIF с того же кадра."
+                        : "Поддерживаемые камеры сохраняют финальный HEIF 24 МП через «Фото». RWater сразу показывает предпросмотр.")
                 }
                 Section("Фокус и видоискатель") {
                     Toggle("Ручной фокус", isOn: Binding(get: { engine.manualFocus != nil }, set: { engine.setManualFocus($0 ? 0.5 : nil) }))

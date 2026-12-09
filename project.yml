@@ -109,4 +109,5 @@ targets:
         NSCameraUsageDescription: RWater needs the camera to take photos and videos.
         NSMicrophoneUsageDescription: RWater needs the microphone to record video sound.
         NSPhotoLibraryAddUsageDescription: RWater saves your photos and videos to the library.
+        NSPhotoLibraryUsageDescription: RWater opens the full-resolution 24 MP photo from your library when you edit it.
         NSLocationWhenInUseUsageDescription: RWater can add the place to your photos.

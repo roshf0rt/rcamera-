@@ -147,6 +147,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var photoResolution: PhotoResolution = .mp12
 
     public var videoResolution: VideoResolution = .hd1080
+    public var videoOpenGate = false
     public var videoFPS = 30
     public var videoBitrate: VideoBitrate = .automatic
     public var photoCaptureQuality: PhotoCaptureQuality = .balanced
@@ -201,14 +202,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public var videoFormat: VideoFormat {
         let size = videoResolution.size
-        return VideoFormat(width: size.width, height: size.height, fps: videoFPS)
+        return VideoFormat(width: size.width, height: size.height, fps: videoFPS, openGate: videoOpenGate)
     }
 
     enum CodingKeys: String, CodingKey {
         case selectedPresetID, lastCaptureMode, aspect, flash, timer
         case isGridEnabled, isLevelEnabled, mirrorFrontCamera, capturesRAW, rawFormat, savesLocation, digitalZoomStop
         case grainLevel, halationLevel, frame, volumeShutter, photoResolution
-        case videoResolution, videoFPS, videoStabilization, appleLogVideo, appleLog2, instantGrade, autoMotion, separateCameras, autoMacro, revision
+        case videoResolution, videoOpenGate, videoFPS, videoStabilization, appleLogVideo, appleLog2, instantGrade, autoMotion, separateCameras, autoMacro, revision
         case zebra, focusPeaking, falseColor, histogram, waveform, lockExposureWhileRecording, lockWhiteBalanceWhileRecording
         case whiteBalanceKelvin, whiteBalanceTint
         case housingKeys, logETTR, motionHoldsShutter, videoBitrate, photoCaptureQuality, underwaterRevision
@@ -249,6 +250,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         volumeShutter = (try? c.decode(Bool.self, forKey: .volumeShutter)) ?? volumeShutter
         photoResolution = (try? c.decode(PhotoResolution.self, forKey: .photoResolution)) ?? photoResolution
         videoResolution = (try? c.decode(VideoResolution.self, forKey: .videoResolution)) ?? videoResolution
+        videoOpenGate = (try? c.decode(Bool.self, forKey: .videoOpenGate)) ?? videoOpenGate
         videoFPS = (try? c.decode(Int.self, forKey: .videoFPS)) ?? videoFPS
         videoBitrate = (try? c.decode(VideoBitrate.self, forKey: .videoBitrate)) ?? videoBitrate
         photoCaptureQuality = (try? c.decode(PhotoCaptureQuality.self, forKey: .photoCaptureQuality)) ?? photoCaptureQuality

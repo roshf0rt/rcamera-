@@ -14,11 +14,13 @@ public struct VideoFormat: Equatable, Sendable {
     public var width: Int
     public var height: Int
     public var fps: Int
+    public var openGate: Bool
 
-    public init(width: Int, height: Int, fps: Int) {
+    public init(width: Int, height: Int, fps: Int, openGate: Bool = false) {
         self.width = width
         self.height = height
         self.fps = fps
+        self.openGate = openGate
     }
 
     public static let hd1080p30 = VideoFormat(width: 1920, height: 1080, fps: 30)

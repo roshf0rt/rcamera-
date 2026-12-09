@@ -90,7 +90,7 @@ final class UnderwaterOptimizationTests: XCTestCase {
         XCTAssertEqual(DeviceOrientation.landscapeLeft.captureRotation(portraitAngle: 0), 270)
     }
 
-    func testUpdatingExistingInstallsEnablesNativeQualityAndHandoffsWithoutResettingRecordingChoices() {
+    func testUpdatingExistingInstallsEnablesBalancedCaptureAndKeepsRecordingChoices() {
         var settings = AppSettings()
         settings.underwaterRevision = 2
         settings.photoCaptureQuality = .speed
@@ -101,8 +101,8 @@ final class UnderwaterOptimizationTests: XCTestCase {
         settings.videoStabilization = .cinematic
         settings.appleLogVideo = true
         UnderwaterProfile.prepare(&settings)
-        XCTAssertEqual(settings.underwaterRevision, 3)
-        XCTAssertEqual(settings.photoCaptureQuality, .quality)
+        XCTAssertEqual(settings.underwaterRevision, UnderwaterProfile.revision)
+        XCTAssertEqual(settings.photoCaptureQuality, .balanced)
         XCTAssertFalse(settings.separateCameras)
         XCTAssertEqual(settings.videoResolution, .uhd4K)
         XCTAssertEqual(settings.videoFPS, 60)
@@ -110,5 +110,29 @@ final class UnderwaterOptimizationTests: XCTestCase {
         XCTAssertEqual(settings.videoStabilization, .cinematic)
         XCTAssertTrue(settings.appleLogVideo)
         XCTAssertFalse(settings.instantGrade)
+    }
+
+    func testOpenGateRequiresAHighResolutionFourByThreeStreamAtTheRequestedRate() {
+        let cropped = FormatDescriptor(index: 1, width: 3840, height: 2160, maxFPS: 60, supportsAppleLog: true)
+        let full = FormatDescriptor(index: 2, width: 4032, height: 3024, maxFPS: 30, supportsAppleLog: true,
+            frameRateRanges: [24 ... 30])
+        let formats = [photo, cropped, full]
+        XCTAssertEqual(FormatChooser.openGateFormat(formats, fps: 25, appleLog: true), full)
+        XCTAssertNil(FormatChooser.openGateFormat(formats, fps: 60, appleLog: false))
+        let gate = VideoFormat(width: 3840, height: 2160, fps: 30, openGate: true)
+        XCTAssertFalse(UnderwaterProfile.needsPhysicalCamera(mode: .video, format: gate, appleLog: true,
+            photoResolution: .mp12, virtualFormats: formats))
+        XCTAssertTrue(UnderwaterProfile.needsPhysicalCamera(mode: .video, format: gate, appleLog: true,
+            photoResolution: .mp12, virtualFormats: [photo, cropped]))
+    }
+
+    func testSelecting24MPRequiresAnAdvertisedNative24MPPhotoDimension() {
+        let fortyEight = FormatDescriptor(index: 1, width: 1920, height: 1440, maxFPS: 30, maxPhotoPixels: 48_000_000,
+            photoPixelCounts: [12_000_000, 48_000_000])
+        let twentyFour = FormatDescriptor(index: 2, width: 4032, height: 3024, maxFPS: 30, maxPhotoPixels: 48_000_000,
+            photoPixelCounts: [12_000_000, 5712 * 4284, 48_000_000])
+        XCTAssertEqual(FormatChooser.underwaterPhotoFormat([photo, fortyEight, twentyFour], resolution: .mp24), twentyFour)
+        XCTAssertTrue(needsPhysical(.photo, resolution: .mp24, formats: [photo, fortyEight]))
+        XCTAssertFalse(needsPhysical(.photo, resolution: .mp24, formats: [photo, twentyFour]))
     }
 }

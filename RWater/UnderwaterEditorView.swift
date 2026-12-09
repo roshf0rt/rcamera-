@@ -15,13 +15,16 @@ struct UnderwaterEditorView: View {
     @State private var ready = false
     @State private var saving = false
     @State private var error: String?
+    @State private var previewError: String?
     @State private var base: CVPixelBuffer?
+    @State private var originalSource: PhotoPipeline.Source?
     @State private var image: UIImage?
     @State private var player = AVPlayer()
 
     private var record: CaptureRecord? { model.captures.first { $0.id == recordID } }
     private var isVideo: Bool { record?.kind == .video }
     private var choices: [Preset] { [UnderwaterProfile.originalPreset] + model.visiblePresets }
+    private let photoTexture = PhotoTexture(grain: .off, halation: .off)
     private var previewKey: String { "\(selectedID)|\(showOriginal)|\(ready)" }
     private var saveTitle: String {
         isVideo ? (bakeVideoLUT ? "Сохранить видео с LUT" : "Сохранить исходник") : "Сохранить копию"
@@ -40,7 +43,9 @@ struct UnderwaterEditorView: View {
             .font(.system(size: 16)).foregroundStyle(.white).padding(18)
             ZStack {
                 Color.black
-                if isVideo, ready {
+                if let previewError {
+                    Text(previewError).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(20)
+                } else if isVideo, ready {
                     VideoPlayer(player: player)
                 } else if let image {
                     Image(uiImage: image).resizable().scaledToFit()
@@ -95,36 +100,58 @@ struct UnderwaterEditorView: View {
     }
 
     private func load() async {
-        guard let record else { return }
+        guard let record else {
+            previewError = "Снимок недоступен."
+            return
+        }
         // Legacy SDR clips may already contain a camera LUT. Do not silently apply it a second time.
         selectedID = isVideo && !record.logVideo && !model.fileExists(.processedVideo, for: record)
             ? UnderwaterProfile.originalPreset.id : record.presetID
         if model.preset(id: selectedID) == nil { selectedID = UnderwaterProfile.originalPreset.id }
         if !isVideo {
-            guard let source = await model.redevelopSource(for: record) else { error = "Оригинал фото недоступен."; return }
+            guard let source = await model.redevelopSource(for: record) else {
+                previewError = record.deferredPhotoID == nil
+                    ? "Оригинал фото недоступен."
+                    : "Оригинал 24 МП недоступен. Разрешите RWater доступ к этому снимку в «Фото»."
+                return
+            }
+            originalSource = source
             base = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.aspect, mirror: record.mirrored, scale: 0.3)
             }.value
+            guard base != nil else {
+                previewError = "Не удалось открыть оригинал фото."
+                return
+            }
         }
         ready = true
     }
 
     private func renderPreview() async {
         guard let record else { return }
+        previewError = nil
         let id = showOriginal ? UnderwaterProfile.originalPreset.id : selectedID
         if isVideo {
-            guard let look = await model.videoDevelopLook(presetID: id, grain: .off, halation: .off, log2: record.logVersion2, sourceIsLog: record.logVideo) else { return }
+            let url = model.url(.video, for: record)
             do {
-                let item = try await LogGradePreview.playerItem(url: model.url(.video, for: record), look: look, sourceIsLog: record.logVideo)
+                let item: AVPlayerItem
+                if id == UnderwaterProfile.originalPreset.id, !record.logVideo {
+                    item = AVPlayerItem(url: url)
+                } else {
+                    guard let look = await model.videoDevelopLook(presetID: id, grain: .off, halation: .off, log2: record.logVersion2, sourceIsLog: record.logVideo) else { return }
+                    item = try await LogGradePreview.playerItem(url: url, look: look, sourceIsLog: record.logVideo)
+                }
                 guard !Task.isCancelled else { return }
                 let position = player.currentTime()
                 player.replaceCurrentItem(with: item)
                 if position.isValid { await player.seek(to: position) }
-                player.play()
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                if !Task.isCancelled, !saving { player.play() }
+            } catch {
+                if !Task.isCancelled { previewError = error.localizedDescription }
+            }
         } else {
             guard let base, let preset = model.preset(id: id) else { return }
-            let look = await model.cameraLook(for: preset, slot: .photo)
+            let look = await model.photoLook(for: preset, texture: photoTexture, crossover: nil)
             let rendered = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 let source = CIImage(cvPixelBuffer: base)
                 guard let graded = MetalGrader.shared?.grade(image: source, look: look, context: PhotoPipeline.context) else { return nil }
@@ -132,12 +159,15 @@ struct UnderwaterEditorView: View {
                 guard let cg = PhotoPipeline.context.createCGImage(oriented, from: oriented.extent) else { return nil }
                 return UIImage(cgImage: cg)
             }.value
-            if !Task.isCancelled { image = rendered }
+            if !Task.isCancelled {
+                image = rendered
+                if rendered == nil { previewError = "Не удалось создать предпросмотр фото." }
+            }
         }
     }
 
     private func save() async {
-        guard let record else { return }
+        guard !saving, let record else { return }
         saving = true
         player.pause()
         defer { saving = false }
@@ -152,8 +182,14 @@ struct UnderwaterEditorView: View {
         if isVideo {
             success = await model.redevelopVideo(record, presetID: selectedID, grain: .off, halation: .off)
         } else {
-            success = await model.redevelop(record, presetID: selectedID, pushPull: 0, texture: PhotoTexture(grain: .off, halation: .off), crossover: nil)
+            success = await model.redevelop(record, presetID: selectedID, pushPull: 0, texture: photoTexture,
+                crossover: nil, originalSource: originalSource)
         }
-        if success { dismiss() } else { error = model.alert ?? "Не удалось сохранить копию." }
+        if success {
+            dismiss()
+        } else {
+            error = model.alert ?? "Не удалось сохранить копию."
+            model.alert = nil
+        }
     }
 }

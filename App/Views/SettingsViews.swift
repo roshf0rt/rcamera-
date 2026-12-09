@@ -91,7 +91,7 @@ struct SettingsView: View {
                     Toggle("Level", isOn: model.binding(\.isLevelEnabled))
                     Toggle("Mirror front camera", isOn: model.binding(\.mirrorFrontCamera))
                     Picker("Photo resolution", selection: model.binding(\.photoResolution)) {
-                        ForEach(PhotoResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                        ForEach([PhotoResolution.mp12, .mp48], id: \.self) { Text($0.label).tag($0) }
                     }
                     Toggle("Capture RAW", isOn: model.binding(\.capturesRAW))
                     if model.settings.capturesRAW {

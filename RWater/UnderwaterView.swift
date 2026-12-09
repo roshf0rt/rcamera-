@@ -6,6 +6,7 @@ import UIKit
 struct UnderwaterView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showSettings = false
     @State private var showGallery = false
     @State private var showExposure = false
@@ -32,7 +33,7 @@ struct UnderwaterView: View {
         .alert("RWater", isPresented: alertBinding) { Button("OK", role: .cancel) {} } message: { Text(model.alert ?? engine.message ?? "") }
         .environment(\.iconRotation, model.orientation.current.iconRotation)
         .onChange(of: model.orientation.current) { _, held in engine.deviceOrientation = held }
-        .task { await activate(); await model.prepareLooks() }
+        .task { await activate() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, !showGallery { Task { await activate() } }
             else if phase == .background {
@@ -48,7 +49,12 @@ struct UnderwaterView: View {
         .onChange(of: engine.isCapturing) { _, capturing in
             if capturing { blink = true; withAnimation(.easeOut(duration: 0.18)) { blink = false } }
         }
-        .onChange(of: engine.mode) { _, _ in showExposure = false; showZoom = false }
+        .onChange(of: engine.mode) { _, _ in
+            withAnimation(.easeOut(duration: 0.16)) {
+                showExposure = false
+                showZoom = false
+            }
+        }
         .task(id: focusPoint.map { "\($0.x)|\($0.y)" }) {
             guard focusPoint != nil else { return }
             try? await Task.sleep(for: .seconds(1.6))
@@ -59,7 +65,8 @@ struct UnderwaterView: View {
     private func cameraSurface(engine: CameraEngine) -> some View {
         GeometryReader { geo in
             let footer: CGFloat = 164
-            let aspect: CGFloat = engine.mode == .photo ? 4.0 / 3.0 : 16.0 / 9.0
+            let format = engine.activeVideoFormat
+            let aspect: CGFloat = engine.mode == .photo ? 4.0 / 3.0 : CGFloat(format.width) / CGFloat(format.height)
             let height: CGFloat = min(geo.size.width * aspect, geo.size.height)
             let y: CGFloat = engine.mode == .photo ? min(54 + height / 2, (geo.size.height - footer) / 2 + 25) : geo.size.height / 2
             ZStack {
@@ -68,7 +75,7 @@ struct UnderwaterView: View {
                     .frame(width: geo.size.width, height: height)
                     .clipped()
                     .position(x: geo.size.width / 2, y: y)
-                    .animation(.smooth(duration: 0.26), value: engine.mode)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: aspect)
                 VStack(spacing: 0) {
                     topBar(engine: engine)
                     if showExposure { exposureControl(engine: engine).padding(.horizontal, 28).padding(.top, 8) }
@@ -82,8 +89,8 @@ struct UnderwaterView: View {
                 }
                 zoomControl(engine: engine)
                     .position(x: geo.size.width / 2, y: min(y + height / 2 - (showZoom ? 50 : 30), geo.size.height - footer - 30))
-                    .animation(.smooth(duration: 0.26), value: engine.mode)
-                if engine.isPreparing || engine.showsSwitchBlur {
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: aspect)
+                if engine.isPreparing {
                     ProgressView().tint(.white).allowsHitTesting(false).transition(.opacity)
                 }
                 if engine.access == .denied { accessDenied }
@@ -103,13 +110,19 @@ struct UnderwaterView: View {
         GeometryReader { geo in
             ZStack {
                 ViewfinderLayerView(layer: engine.displayLayer)
-                if engine.showsSwitchBlur { Color.black.opacity(0.15).background(.ultraThinMaterial).transition(.opacity) }
+                if engine.showsSwitchBlur {
+                    Rectangle().fill(.thinMaterial)
+                        .overlay(.black.opacity(0.12))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                }
                 if model.settings.isGridEnabled { GridOverlay().allowsHitTesting(false) }
                 if let focusPoint { FocusMarker().position(focusPoint).allowsHitTesting(false).transition(.opacity) }
                 Color.black.opacity(blink ? 0.7 : 0).allowsHitTesting(false)
             }
             .contentShape(Rectangle())
-            .animation(.easeInOut(duration: 0.18), value: engine.showsSwitchBlur)
+            .animation(.easeOut(duration: reduceMotion ? 0.08 : 0.20), value: engine.showsSwitchBlur)
             .gesture(SpatialTapGesture().onEnded { value in
                 guard !busy else { return }
                 focusPoint = value.location
@@ -139,7 +152,10 @@ struct UnderwaterView: View {
 
     private func topBar(engine: CameraEngine) -> some View {
         HStack(spacing: 14) {
-            Button { showSettings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
+            Button { showSettings = true } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                    .background(.black.opacity(0.60), in: Circle())
+            }
                 .disabled(engine.isRecording || engine.isCapturing || busy)
                 .accessibilityLabel("Настройки")
             if model.housing.isConnected { Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)) }
@@ -148,19 +164,40 @@ struct UnderwaterView: View {
             Spacer(minLength: 0)
             if engine.isRecording {
                 Text(Self.time(engine.recordingSeconds)).font(.system(size: 18, weight: .medium, design: .monospaced))
-                    .padding(.horizontal, 10).padding(.vertical, 5).background(.red, in: RoundedRectangle(cornerRadius: 6))
-            } else if engine.mode == .video {
-                Text(model.settings.videoResolution.label.uppercased()).font(.system(size: 14, weight: .semibold))
-                Text("\(model.settings.videoFPS)").font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .contentTransition(.numericText())
+                    .padding(.horizontal, 12).padding(.vertical, 6).background(.red, in: Capsule())
+            } else {
+                captureFormat(engine: engine)
             }
             Button { withAnimation(.easeInOut(duration: 0.15)) { showExposure.toggle() } } label: {
                 Image(systemName: "plusminus.circle").frame(width: 44, height: 44)
                     .foregroundStyle(showExposure || engine.evBias != 0 ? Theme.accent : .white)
+                    .background(.black.opacity(0.60), in: Circle())
             }.accessibilityLabel("Экспозиция")
         }
         .font(.system(size: 19, weight: .regular))
         .padding(.horizontal, 12).frame(height: 54)
-        .background(.black.opacity(engine.mode == .photo ? 1 : 0.35))
+        .background(alignment: .top) {
+            LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    private func captureFormat(engine: CameraEngine) -> some View {
+        let format = engine.activeVideoFormat
+        let label: String
+        if engine.mode == .video {
+            let resolution = format.openGate ? "OPEN GATE" : (format.width >= 3840 ? "4K" : "1080p")
+            label = "\(resolution)  /  \(format.fps)"
+        } else if model.settings.capturesRAW {
+            label = "RAW  /  12 МП"
+        } else {
+            label = "HEIF  /  \(engine.activePhotoResolution.label)"
+        }
+        return Text(label)
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(.black.opacity(0.68), in: Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.14)) }
     }
 
     private func exposureControl(engine: CameraEngine) -> some View {
@@ -179,8 +216,10 @@ struct UnderwaterView: View {
                     Slider(value: Binding(get: { log2(engine.absoluteZoom) }, set: { engine.setContinuousZoom(pow(2, $0)) }),
                            in: log2(engine.zoomRange.lowerBound) ... log2(max(engine.zoomRange.upperBound, engine.zoomRange.lowerBound + 0.01)))
                     .tint(Theme.accent)
+                    .accessibilityLabel("Зум")
                 }
                 .padding(.horizontal, 14).frame(width: 290, height: 44).background(.black.opacity(0.75), in: Capsule())
+                .transition(.opacity.combined(with: .offset(y: 6)))
             }
             HStack(spacing: 0) {
                 ForEach(engine.zoomStops) { stop in
@@ -190,24 +229,27 @@ struct UnderwaterView: View {
                             .font(.system(size: selected ? 15 : 13, weight: .semibold))
                             .foregroundStyle(selected ? Theme.accent : .white)
                             .frame(width: 44, height: 44)
-                            .background { if selected { Circle().fill(.black.opacity(0.75)).padding(2) } }
+                            .background { if selected { Circle().fill(Theme.accent.opacity(0.16)).padding(2) } }
                     }
                     .buttonStyle(.plain)
-                    .highPriorityGesture(zoomChipGesture(stop, engine: engine))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { showZoom.toggle() }
+                } label: {
+                    Image(systemName: "dial.medium")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(showZoom ? Theme.accent : .white)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showZoom ? "Скрыть шкалу зума" : "Показать шкалу зума")
             }
-            .padding(.horizontal, 4).background(.black.opacity(0.45), in: Capsule())
+            .padding(.horizontal, 4)
+            .background(.black.opacity(0.68), in: Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.16)).allowsHitTesting(false) }
         }
         .disabled(engine.isPreparing)
-    }
-
-    private func zoomChipGesture(_ stop: ZoomStop, engine: CameraEngine) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35).exclusively(before: TapGesture()).onEnded { value in
-            switch value {
-            case .first: withAnimation(.easeInOut(duration: 0.15)) { showZoom.toggle() }
-            case .second: Haptics.selection(); engine.selectZoom(stop)
-            }
-        }
     }
 
     private func footerView(engine: CameraEngine) -> some View {
@@ -216,7 +258,9 @@ struct UnderwaterView: View {
                 mode(.video, title: "ВИДЕО", engine: engine)
                 mode(.photo, title: "ФОТО", engine: engine)
             }
-            .frame(height: 32)
+            .padding(.horizontal, 18)
+            .background(.black.opacity(0.64), in: Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.12)).allowsHitTesting(false) }
             HStack {
                 Button { showGallery = true } label: {
                     Group {
@@ -229,13 +273,16 @@ struct UnderwaterView: View {
                 Spacer()
                 Button { engine.shutterTapped() } label: {
                     ZStack {
-                        Circle().strokeBorder(.white, lineWidth: 4).frame(width: 78, height: 78)
+                        Circle().strokeBorder(engine.mode == .video ? .red.opacity(0.70) : .white.opacity(0.9), lineWidth: 2)
+                            .frame(width: 78, height: 78)
                         RoundedRectangle(cornerRadius: engine.isRecording ? 6 : 32)
                             .fill(engine.mode == .video ? .red : .white)
                             .frame(width: engine.isRecording ? 30 : 64, height: engine.isRecording ? 30 : 64)
                     }
-                    .animation(.easeInOut(duration: 0.18), value: engine.isRecording)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: engine.isRecording)
+                    .animation(.easeInOut(duration: 0.18), value: engine.mode)
                 }
+                .buttonStyle(PressableStyle())
                 .disabled(engine.isCapturing || engine.phase == .startingRecording || engine.phase == .finishingRecording)
                 .accessibilityLabel(engine.isRecording ? "Остановить запись" : "Снять")
                 Spacer()
@@ -256,11 +303,13 @@ struct UnderwaterView: View {
                 .foregroundStyle(engine.mode == value ? Theme.accent : .white.opacity(0.8)).frame(height: 36)
                 .overlay(alignment: .bottom) {
                     if engine.mode == value {
-                        Capsule().fill(Theme.accent).frame(width: 14, height: 2)
+                        Capsule().fill(Theme.accent).frame(width: 18, height: 2)
                             .matchedGeometryEffect(id: "mode", in: modeSelection)
                     }
                 }
-        }.buttonStyle(.plain).animation(.smooth(duration: 0.22), value: engine.mode)
+        }.buttonStyle(.plain)
+            .accessibilityAddTraits(engine.mode == value ? .isSelected : [])
+            .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: engine.mode)
     }
 
     private var alertBinding: Binding<Bool> {

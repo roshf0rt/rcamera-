@@ -2,7 +2,8 @@ import Foundation
 
 /// RWater's small, fixed catalogue. No grain, overlays or adjustable film simulation.
 public enum UnderwaterProfile {
-    public static let revision = 3
+    public static let revision = 4
+    public static let frameRateChoices = [24, 25, 30, 50, 60, 120, 240]
     public static let originalPreset = Preset(id: "rwater-original", name: "Original", accentIndex: 0)
     public static let looks: [(id: String, name: String)] = [
         ("video-natural", "Natural"), ("preset-3", "Clear"), ("preset-1", "JaneSu"),
@@ -28,15 +29,18 @@ public enum UnderwaterProfile {
             settings.photoResolution = .mp12
             settings.photoCaptureQuality = .balanced
         }
+        if settings.underwaterRevision < 4 {
+            settings.capturesRAW = false
+            settings.photoCaptureQuality = .balanced
+        }
         settings.underwaterRevision = revision
         settings.instantGrade = false
-        settings.photoCaptureQuality = .quality
         settings.digitalZoomStop = .x2
         settings.autoMotion = false
         settings.motionHoldsShutter = false
         settings.logETTR = 0
         settings.appleLog2 = false
-        settings.capturesRAW = false
+        settings.rawFormat = .bayer
         settings.separateCameras = false
         settings.autoMacro = false
         settings.grainLevel = .off
@@ -67,10 +71,14 @@ public enum UnderwaterProfile {
     public static func needsPhysicalCamera(mode: CaptureMode, format: VideoFormat, appleLog: Bool,
                                            photoResolution: PhotoResolution, virtualFormats: [FormatDescriptor]) -> Bool {
         guard !virtualFormats.isEmpty else { return true }
-        let photo = FormatChooser.photoFormat(virtualFormats, maxPixels: mode == .photo ? photoResolution.pixelLimit : FormatChooser.preferredPhotoPixels)
+        let photo = FormatChooser.underwaterPhotoFormat(virtualFormats, resolution: photoResolution)
         if mode == .photo {
             guard let photo else { return true }
+            if photoResolution == .mp24 { return !photo.photoPixelCounts.contains(photoResolution.pixelLimit ?? 0) }
             return photoResolution == .mp48 && photo.maxPhotoPixels < 30_000_000
+        }
+        if format.openGate {
+            return FormatChooser.openGateFormat(virtualFormats, fps: format.fps, appleLog: appleLog) == nil
         }
         guard let choice = FormatChooser.videoFormat(virtualFormats, width: format.width, fps: format.fps, appleLog: appleLog, photo: photo) else { return true }
         return appleLog && !choice.appleLog
@@ -81,5 +89,9 @@ public enum UnderwaterProfile {
         let rates = available.filter { $0 > 0 }.sorted()
         if rates.contains(requested) { return requested }
         return rates.last(where: { $0 <= requested }) ?? rates.first ?? 30
+    }
+
+    public static func photoQuality(for settings: AppSettings) -> PhotoCaptureQuality {
+        settings.photoResolution == .mp12 ? settings.photoCaptureQuality : .quality
     }
 }
