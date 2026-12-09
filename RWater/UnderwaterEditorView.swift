@@ -80,7 +80,7 @@ struct UnderwaterEditorView: View {
                     }
                 }.padding(.horizontal, 18)
             }.padding(.top, 12).disabled(saving)
-            if hasRAWSource {
+            if ready, hasRAWSource {
                 Picker("Яркость RAW", selection: $nativeRAWExposure) {
                     Text("По HEIF").tag(false)
                     Text("Из RAW").tag(true)
