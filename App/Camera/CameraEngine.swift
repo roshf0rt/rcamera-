@@ -824,7 +824,7 @@ final class CameraEngine {
     /// "4K 120 fps".
     private static func describe(_ format: VideoFormat) -> String {
         if format.openGate { return "\(format.width)×\(format.height) \(format.fps) fps" }
-        "\(format.width >= 3840 ? "4K" : "\(format.height)p") \(format.fps) fps"
+        return "\(format.width >= 3840 ? "4K" : "\(format.height)p") \(format.fps) fps"
     }
 
     /// Back cameras turn a quarter turn to stand upright. Front cameras are measured with a rotation
@@ -947,6 +947,7 @@ final class CameraEngine {
         #if RWATER
         let quality: PhotoCaptureQuality? = UnderwaterProfile.photoQuality(for: settings)
         let nativeOrientation: DeviceOrientation? = heldAs
+        let expectsDeferredPhoto = !expectsRAW && settings.photoResolution == .mp24 && activePhotoResolution == .mp24
         let capture = Self.performance.beginInterval("Shutter to capture")
         #else
         let quality: PhotoCaptureQuality? = nil
@@ -970,6 +971,11 @@ final class CameraEngine {
                     self.message = outcome.error?.localizedDescription ?? "The photo could not be captured."
                     return
                 }
+                #if RWATER
+                if expectsDeferredPhoto, outcome.deferredProxy == nil {
+                    self.showNotice("Для этого кадра iPhone выбрал меньшее разрешение.")
+                }
+                #endif
                 self.onPhoto?(PhotoResult(
                     raw: outcome.raw,
                     processed: outcome.processed,
