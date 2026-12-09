@@ -22,50 +22,79 @@ struct UnderwaterView: View {
 
     var body: some View {
         let engine = model.engine
+        cameraLifecycle(engine: engine)
+            .onChange(of: engine.isCapturing) { _, capturing in
+                if capturing {
+                    blink = true
+                    withAnimation(.easeOut(duration: 0.18)) { blink = false }
+                }
+            }
+            .onChange(of: engine.mode) { _, _ in
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showExposure = false
+                    resetGestures()
+                }
+            }
+            .onChange(of: engine.lens == .front) { _, _ in resetGestures() }
+            .onChange(of: zoomGestureActive) { _, active in
+                if !active { zoomStart = nil; pinching = false }
+            }
+            .task(id: focusPoint) { await hideFocusMarker() }
+    }
+
+    private func cameraPresentation(engine: CameraEngine) -> some View {
         cameraSurface(engine: engine)
-        .background(.black)
-        .foregroundStyle(.white)
-        .statusBarHidden()
-        .background {
-            HousingKeyHost(active: active) { action, factor in engine.housingAction(action, factor: factor) }
-        }
-        .sheet(isPresented: $showSettings) { UnderwaterSettingsView() }
-        .fullScreenCover(isPresented: $showGallery) { GalleryView() }
-        .alert("RWater", isPresented: alertBinding) { Button("OK", role: .cancel) {} } message: { Text(model.alert ?? engine.message ?? "") }
-        .environment(\.iconRotation, model.orientation.current.iconRotation)
-        .onChange(of: model.orientation.current) { _, held in engine.deviceOrientation = held }
-        .task { await activate() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active, !showGallery { Task { await activate() } }
-            else if phase == .background {
-                engine.stop(); model.syncVolumeShutter(active: false); model.orientation.stop()
-                UIApplication.shared.isIdleTimerDisabled = false
+            .background(.black)
+            .foregroundStyle(.white)
+            .statusBarHidden()
+            .background {
+                HousingKeyHost(active: active) { action, factor in engine.housingAction(action, factor: factor) }
             }
-        }
-        .onChange(of: active) { _, value in model.syncVolumeShutter(active: value) }
-        .onChange(of: engine.isPreparing) { _, _ in model.syncVolumeShutter(active: active) }
-        .onChange(of: showGallery) { _, shown in
-            if shown { engine.stop() } else { Task { await activate() } }
-        }
-        .onChange(of: engine.isCapturing) { _, capturing in
-            if capturing { blink = true; withAnimation(.easeOut(duration: 0.18)) { blink = false } }
-        }
-        .onChange(of: engine.mode) { _, _ in
-            withAnimation(.easeOut(duration: 0.16)) {
-                showExposure = false
-                zoomStart = nil
-                focusPoint = nil
+            .sheet(isPresented: $showSettings) { UnderwaterSettingsView() }
+            .fullScreenCover(isPresented: $showGallery) { GalleryView() }
+            .alert("RWater", isPresented: alertBinding) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(model.alert ?? engine.message ?? "")
             }
-        }
-        .onChange(of: model.orientation.current) { _, _ in zoomStart = nil; focusPoint = nil }
-        .onChange(of: engine.lens == .front) { _, _ in zoomStart = nil; focusPoint = nil }
-        .onChange(of: zoomGestureActive) { _, active in
-            if !active { zoomStart = nil; pinching = false }
-        }
-        .task(id: focusPoint.map { "\($0.x)|\($0.y)" }) {
-            guard focusPoint != nil else { return }
-            try? await Task.sleep(for: .seconds(1.6))
-            if !Task.isCancelled { withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil } }
+    }
+
+    private func cameraLifecycle(engine: CameraEngine) -> some View {
+        cameraPresentation(engine: engine)
+            .environment(\.iconRotation, model.orientation.current.iconRotation)
+            .task { await activate() }
+            .onChange(of: model.orientation.current) { _, held in
+                engine.deviceOrientation = held
+                resetGestures()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, !showGallery {
+                    Task { await activate() }
+                } else if phase == .background {
+                    engine.stop()
+                    model.syncVolumeShutter(active: false)
+                    model.orientation.stop()
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
+            }
+            .onChange(of: active) { _, value in model.syncVolumeShutter(active: value) }
+            .onChange(of: engine.isPreparing) { _, _ in model.syncVolumeShutter(active: active) }
+            .onChange(of: showGallery) { _, shown in
+                if shown { engine.stop() } else { Task { await activate() } }
+            }
+    }
+
+    private func resetGestures() {
+        zoomStart = nil
+        pinching = false
+        focusPoint = nil
+    }
+
+    private func hideFocusMarker() async {
+        guard focusPoint != nil else { return }
+        try? await Task.sleep(for: .seconds(1.6))
+        if !Task.isCancelled {
+            withAnimation(.easeOut(duration: 0.25)) { focusPoint = nil }
         }
     }
 
