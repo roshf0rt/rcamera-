@@ -6,7 +6,7 @@ extension CaptureRecord {
     /// Everything Redevelop can change about a capture's picture. Views reload the picture when it changes, so a
     /// new grain, halation or shadows setting shows at once, not only a new preset or push/pull.
     var lookKey: String {
-        "\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)"
+        "\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)|\(prefersNativeRAWExposure == true)"
     }
 }
 

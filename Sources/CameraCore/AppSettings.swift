@@ -152,6 +152,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var videoBitrate: VideoBitrate = .automatic
     public var photoCaptureQuality: PhotoCaptureQuality = .balanced
     public var underwaterRevision = 0
+    public var underwaterClipping = false
     public var videoStabilization: VideoStabilization = .standard
     public var appleLogVideo = true
     /// Record Apple Log 2 instead of Apple Log where the iPhone has it (iPhone 17 Pro, iOS 26). Apple Log LUTs are
@@ -212,7 +213,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case videoResolution, videoOpenGate, videoFPS, videoStabilization, appleLogVideo, appleLog2, instantGrade, autoMotion, separateCameras, autoMacro, revision
         case zebra, focusPeaking, falseColor, histogram, waveform, lockExposureWhileRecording, lockWhiteBalanceWhileRecording
         case whiteBalanceKelvin, whiteBalanceTint
-        case housingKeys, logETTR, motionHoldsShutter, videoBitrate, photoCaptureQuality, underwaterRevision
+        case housingKeys, logETTR, motionHoldsShutter, videoBitrate, photoCaptureQuality, underwaterRevision, underwaterClipping
     }
 
     /// Keys older settings files used.
@@ -255,6 +256,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         videoBitrate = (try? c.decode(VideoBitrate.self, forKey: .videoBitrate)) ?? videoBitrate
         photoCaptureQuality = (try? c.decode(PhotoCaptureQuality.self, forKey: .photoCaptureQuality)) ?? photoCaptureQuality
         underwaterRevision = (try? c.decode(Int.self, forKey: .underwaterRevision)) ?? underwaterRevision
+        underwaterClipping = (try? c.decode(Bool.self, forKey: .underwaterClipping)) ?? underwaterClipping
         appleLogVideo = (try? c.decode(Bool.self, forKey: .appleLogVideo)) ?? appleLogVideo
         appleLog2 = (try? c.decode(Bool.self, forKey: .appleLog2)) ?? appleLog2
         instantGrade = (try? c.decode(Bool.self, forKey: .instantGrade)) ?? instantGrade

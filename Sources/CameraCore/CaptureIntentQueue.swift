@@ -24,13 +24,13 @@ public struct CaptureIntentQueue: Sendable {
         pendingShutter = false
     }
 
-    public mutating func next(mode: CaptureMode, phase: CameraPhase, capturing: Bool) -> Action? {
+    public mutating func next(mode: CaptureMode, phase: CameraPhase, capturing: Bool, shutterReady: Bool = true) -> Action? {
         guard !capturing else { return nil }
         if phase == .videoRecording, requestedMode == .photo { return .stopRecording }
         guard phase == .idle else { return nil }
         if let requestedMode, requestedMode != mode { return .switchMode(requestedMode) }
         requestedMode = nil
-        if pendingShutter {
+        if pendingShutter, shutterReady {
             pendingShutter = false
             return .shutter
         }

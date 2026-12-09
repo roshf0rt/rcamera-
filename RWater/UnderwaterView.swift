@@ -164,6 +164,7 @@ struct UnderwaterView: View {
                 settingsButton(engine: engine)
                 captureFormat(engine: engine)
                 exposureButton(engine: engine)
+                if engine.mode == .video { whiteBalanceButton(engine: engine) }
             }
             .frame(width: 56)
             Spacer(minLength: 0)
@@ -218,6 +219,11 @@ struct UnderwaterView: View {
                 if let focusPoint { FocusMarker().position(focusPoint).allowsHitTesting(false).transition(.opacity) }
                 Color.black.opacity(blink ? 0.7 : 0).allowsHitTesting(false)
             }
+            .overlay(alignment: .topLeading) {
+                if !engine.rgbClipping.isEmpty, !busy {
+                    rgbWarning(engine.rgbClipping).padding(10)
+                }
+            }
             .contentShape(Rectangle())
             .animation(.easeOut(duration: reduceMotion ? 0.08 : 0.20), value: engine.showsSwitchBlur)
             .gesture(SpatialTapGesture().onEnded { value in
@@ -269,9 +275,38 @@ struct UnderwaterView: View {
             Spacer()
             captureFormat(engine: engine)
             Spacer()
+            if engine.mode == .video { whiteBalanceButton(engine: engine) }
             exposureButton(engine: engine)
         }
         .padding(.horizontal, 12)
+    }
+
+    private func whiteBalanceButton(engine: CameraEngine) -> some View {
+        Button { engine.toggleWhiteBalanceHold() } label: {
+            VStack(spacing: 2) {
+                Text("WB").font(.system(size: 12, weight: .semibold, design: .monospaced))
+                Text(engine.whiteBalanceHeld ? "LOCK" : "AUTO")
+                    .font(.system(size: 8, weight: .medium, design: .monospaced))
+            }
+            .foregroundStyle(engine.whiteBalanceHeld ? Theme.accent : .white.opacity(0.82))
+            .frame(width: 44, height: 44)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(busy)
+        .accessibilityLabel("Баланс белого")
+        .accessibilityValue(engine.whiteBalanceHeld ? "Зафиксирован" : "Авто")
+    }
+
+    private func rgbWarning(_ channels: RGBClipping) -> some View {
+        let names = [(RGBClipping.red, "R"), (.green, "G"), (.blue, "B")]
+            .compactMap { channels.contains($0.0) ? $0.1 : nil }.joined(separator: " ")
+        return Text("Пересвет \(names)")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(.black.opacity(0.72), in: Capsule())
+            .followsDevice()
+            .allowsHitTesting(false)
     }
 
     private func settingsButton(engine: CameraEngine) -> some View {
@@ -298,7 +333,23 @@ struct UnderwaterView: View {
         .accessibilityLabel("Экспозиция")
     }
 
+    @ViewBuilder
     private func captureFormat(engine: CameraEngine) -> some View {
+        if engine.mode == .photo, !model.settings.capturesRAW, model.settings.photoResolution == .mp12 {
+            Menu {
+                UnderwaterPhotoQualityPicker(selection: model.binding(\.photoCaptureQuality))
+            } label: {
+                formatLabel(engine: engine)
+                    .frame(minHeight: 44)
+            }
+            .disabled(busy)
+            .accessibilityHint("Открывает приоритет обработки HEIF")
+        } else {
+            formatLabel(engine: engine)
+        }
+    }
+
+    private func formatLabel(engine: CameraEngine) -> some View {
         let format = engine.activeVideoFormat
         let title: String
         let detail: String
@@ -311,7 +362,8 @@ struct UnderwaterView: View {
             detail = "\(format.fps) FPS  ·  \(color)"
         } else {
             title = model.settings.capturesRAW ? "BAYER RAW" : "HEIF"
-            detail = model.settings.capturesRAW ? "12 МП" : engine.activePhotoResolution.label
+            detail = engine.isCapturing ? "СЪЁМКА" : (!engine.photoReady && !busy ? "ОЖИДАНИЕ" :
+                (model.settings.capturesRAW ? "12 МП" : engine.activePhotoResolution.label))
         }
         return VStack(spacing: 2) {
             Text(title)
@@ -407,11 +459,11 @@ struct UnderwaterView: View {
                     .fill(video ? Color(red: 1, green: 0.29, blue: 0.34) : .white)
                     .frame(width: engine.isRecording ? 27 : 56, height: engine.isRecording ? 27 : 56)
             }
-            .opacity(engine.recordingBlockReason == nil ? 1 : 0.34)
+            .opacity(engine.recordingBlockReason != nil || (!video && (!engine.photoReady || engine.isCapturing)) ? 0.45 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: engine.isRecording)
         }
         .buttonStyle(PressableStyle())
-        .disabled(engine.isCapturing || engine.phase == .startingRecording || engine.phase == .finishingRecording)
+        .disabled(engine.phase == .startingRecording || engine.phase == .finishingRecording)
         .accessibilityLabel(engine.isRecording ? "Остановить запись" : "Снять")
     }
 

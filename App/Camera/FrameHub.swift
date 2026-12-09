@@ -85,6 +85,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var deliveredFrames = 0
     #if RWATER
     private var lastOpenGateLogFrame = (count: 0, width: 0, height: 0)
+    private var clippingHandler: (@Sendable (RGBClipping) -> Void)?
+    private var lastClippingSample: CFTimeInterval = 0
     #endif
     /// Reuse the display format until pixel format, dimensions or color attachments change.
     private var displayFormat: CMVideoFormatDescription?
@@ -239,6 +241,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     #if RWATER
+    func setClippingHandler(_ handler: (@Sendable (RGBClipping) -> Void)?) {
+        lock.lock()
+        clippingHandler = handler
+        lock.unlock()
+    }
+
     var openGateLogFrameCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -348,6 +356,11 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             frameAssist = pass
         }
         let scopesHandler = onScopes
+        #if RWATER
+        let clipTime = CACurrentMediaTime()
+        let meter = !isRecordStream && clipTime - lastClippingSample >= 0.25 ? clippingHandler : nil
+        if meter != nil { lastClippingSample = clipTime }
+        #endif
         var highlightHandler: ((Double) -> Void)?
         if isLog, !isRecordStream, let onHighlights,
            !lastHighlightTime.isValid || CMTimeGetSeconds(CMTimeSubtract(time, lastHighlightTime)) >= 0.25 {
@@ -361,6 +374,9 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             brightnessHandler = onBrightness
         }
         lock.unlock()
+        #if RWATER
+        if let meter { meter(RGBClipMeter.sample(source, aspect: aspect)) }
+        #endif
         if let brightnessHandler, let luma = Self.meanLuma(source) {
             brightnessHandler(luma)
         }

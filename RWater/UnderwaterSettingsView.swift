@@ -87,11 +87,7 @@ struct UnderwaterSettingsView: View {
                             }
                         }
                         if model.settings.photoResolution == .mp12 {
-                            Picker("Приоритет съёмки", selection: model.binding(\.photoCaptureQuality)) {
-                                Text("Скорость").tag(PhotoCaptureQuality.speed)
-                                Text("Баланс").tag(PhotoCaptureQuality.balanced)
-                                Text("Качество").tag(PhotoCaptureQuality.quality)
-                            }
+                            UnderwaterPhotoQualityPicker(selection: model.binding(\.photoCaptureQuality))
                         }
                     }
                 } header: { Text("Фото") } footer: {
@@ -110,6 +106,7 @@ struct UnderwaterSettingsView: View {
                         }
                     }
                     Toggle("Сетка", isOn: model.binding(\.isGridEnabled))
+                    Toggle("Предупреждение RGB", isOn: model.binding(\.underwaterClipping))
                 }
                 Section {
                     Label(model.housing.isConnected ? "Бокс подключён" : "Бокс не подключён", systemImage: "dot.radiowaves.left.and.right")
@@ -121,5 +118,17 @@ struct UnderwaterSettingsView: View {
             .navigationTitle("Настройки").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
         }.preferredColorScheme(.dark).tint(Theme.accent)
+    }
+}
+
+struct UnderwaterPhotoQualityPicker: View {
+    @Binding var selection: PhotoCaptureQuality
+
+    var body: some View {
+        Picker("Приоритет съёмки", selection: $selection) {
+            Text("Скорость").tag(PhotoCaptureQuality.speed)
+            Text("Баланс").tag(PhotoCaptureQuality.balanced)
+            Text("Качество").tag(PhotoCaptureQuality.quality)
+        }
     }
 }

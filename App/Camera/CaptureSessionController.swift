@@ -65,6 +65,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var configuredLens: LensID?
         var usesNativePreview = false
         var photoResolution: PhotoResolution = .mp12
+        var whiteBalanceHeld = false
     }
 
     struct PhotoOutcome: @unchecked Sendable {
@@ -100,6 +101,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var wantsSeparateRecordStream = true
     #if RWATER
     private var currentLogOpenGate = false
+    private var heldWhiteBalance: (deviceID: String, gains: AVCaptureDevice.WhiteBalanceGains)?
+    @MainActor private var readinessCoordinator: AVCapturePhotoOutputReadinessCoordinator?
+    @MainActor private var readinessDelegate: PhotoReadinessDelegate?
     #endif
     private var currentPosition: AVCaptureDevice.Position?
     /// True while the input is the physical wide camera for 120/240 fps video.
@@ -550,6 +554,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         #endif
         configureDevice(config, device: device, rampZoom: !structural)
         applyMacroBehavior(autoMacro: config.autoMacro, on: device)
+        #if RWATER
+        if config.mode != .video || heldWhiteBalance?.deviceID != device.uniqueID { heldWhiteBalance = nil }
+        let whiteBalanceHeld = heldWhiteBalance != nil
+        #else
+        let whiteBalanceHeld = false
+        #endif
         applyWhiteBalance(on: device)
         configureConnections(config)
 
@@ -630,7 +640,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             openGateLenses: gateLenses,
             configuredLens: config.lens,
             usesNativePreview: usesNativePreview,
-            photoResolution: photoResolution
+            photoResolution: photoResolution,
+            whiteBalanceHeld: whiteBalanceHeld
         )
     }
 
@@ -1097,6 +1108,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             } else if !exposure, hadExposure, !self.userLocked, !loopRuns, device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
+            #if RWATER
+            if self.heldWhiteBalance != nil { return }
+            #endif
             if self.manualWhiteBalance == nil {
                 if whiteBalance, !hadWhiteBalance, device.isWhiteBalanceModeSupported(.locked) {
                     device.whiteBalanceMode = .locked
@@ -1106,6 +1120,40 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             }
         }
     }
+
+    #if RWATER
+    func toggleWhiteBalanceHold(completion: @escaping @Sendable (Bool?) -> Void) {
+        sessionQueue.async {
+            guard let device = self.videoInput?.device, self.session.isRunning,
+                  device.isWhiteBalanceModeSupported(.locked),
+                  device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance),
+                  (try? device.lockForConfiguration()) != nil else {
+                completion(nil)
+                return
+            }
+            defer { device.unlockForConfiguration() }
+            if self.heldWhiteBalance?.deviceID == device.uniqueID {
+                self.heldWhiteBalance = nil
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+                completion(false)
+            } else {
+                self.heldWhiteBalance = (device.uniqueID, device.deviceWhiteBalanceGains)
+                device.whiteBalanceMode = .locked
+                completion(true)
+            }
+        }
+    }
+
+    @MainActor
+    func observePhotoReadiness(_ handler: @escaping @Sendable (Bool) -> Void) {
+        guard readinessCoordinator == nil else { return }
+        let coordinator = AVCapturePhotoOutputReadinessCoordinator(photoOutput: photoOutput)
+        let delegate = PhotoReadinessDelegate(handler)
+        readinessCoordinator = coordinator
+        readinessDelegate = delegate
+        coordinator.delegate = delegate
+    }
+    #endif
 
     /// Holds white balance at `kelvin` with `tint`, or with nil gives it back to the camera.
     func setWhiteBalance(kelvin: Int?, tint: Int) {
@@ -1121,6 +1169,22 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private func applyWhiteBalance(on device: AVCaptureDevice) {
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
+        #if RWATER
+        if let held = heldWhiteBalance, held.deviceID == device.uniqueID,
+           device.isWhiteBalanceModeSupported(.locked) {
+            if device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                var gains = held.gains
+                let top = device.maxWhiteBalanceGain
+                gains.redGain = min(max(gains.redGain, 1), top)
+                gains.greenGain = min(max(gains.greenGain, 1), top)
+                gains.blueGain = min(max(gains.blueGain, 1), top)
+                device.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+            } else {
+                device.whiteBalanceMode = .locked
+            }
+            return
+        }
+        #endif
         if let manual = manualWhiteBalance, device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
             let values = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: Float(manual.kelvin), tint: Float(manual.tint))
             var gains = device.deviceWhiteBalanceGains(for: values)
@@ -1748,6 +1812,14 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     func capturePhoto(flash: FlashMode, wantsRAW: Bool, rawFormat: RAWFormat, quality: PhotoCaptureQuality? = nil, nativeOrientation: DeviceOrientation? = nil, mirror: Bool = false, completion: @escaping @Sendable (PhotoOutcome) -> Void) {
         sessionQueue.async {
+            #if RWATER
+            guard self.photoOutput.connection(with: .video)?.isActive == true else {
+                completion(PhotoOutcome(error: CocoaError(.featureUnsupported, userInfo: [
+                    NSLocalizedDescriptionKey: "Выход для фото недоступен. Переключите режим камеры."
+                ])))
+                return
+            }
+            #endif
             let codec: AVVideoCodecType = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
             let settings: AVCapturePhotoSettings
             let rawTypes = wantsRAW ? self.photoOutput.availableRawPhotoPixelFormatTypes : []
@@ -1832,6 +1904,19 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         hub.stopRecording(completion: completion)
     }
 }
+
+#if RWATER
+private final class PhotoReadinessDelegate: NSObject, AVCapturePhotoOutputReadinessCoordinatorDelegate {
+    let update: @Sendable (Bool) -> Void
+
+    init(_ update: @escaping @Sendable (Bool) -> Void) { self.update = update }
+
+    func readinessCoordinator(_ coordinator: AVCapturePhotoOutputReadinessCoordinator,
+                              captureReadinessDidChange captureReadiness: AVCapturePhotoOutput.CaptureReadiness) {
+        update(captureReadiness == .ready)
+    }
+}
+#endif
 
 private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private var raw: Data?

@@ -884,7 +884,8 @@ final class AppModel {
         texture: PhotoTexture,
         crossover: Double?,
         shadowLift: Double = 0,
-        originalSource: PhotoPipeline.Source? = nil
+        originalSource: PhotoPipeline.Source? = nil,
+        prefersNativeRAWExposure: Bool? = nil
     ) async -> Bool {
         guard let preset = preset(id: presetID) else { return false }
         let capturedSource: PhotoPipeline.Source?
@@ -923,6 +924,9 @@ final class AppModel {
             updated.texture = texture == PhotoTexture(grain: updated.grainLevel, halation: updated.halationLevel) ? nil : texture
             updated.crossover = crossover
             updated.shadowLift = shadowLift
+            if let prefersNativeRAWExposure, case .raw = source {
+                updated.prefersNativeRAWExposure = prefersNativeRAWExposure
+            }
             try captureStore.update(updated)
             captures = captureStore.records
             #if RWATER

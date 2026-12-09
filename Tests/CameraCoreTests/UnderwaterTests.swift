@@ -117,6 +117,15 @@ final class UnderwaterSettingsTests: XCTestCase {
 }
 
 final class CaptureIntentQueueTests: XCTestCase {
+    func testOneShutterPressSurvivesWaitingForHardware() {
+        var queue = CaptureIntentQueue()
+        queue.requestShutter()
+        queue.requestShutter()
+        XCTAssertNil(queue.next(mode: .photo, phase: .idle, capturing: false, shutterReady: false))
+        XCTAssertEqual(queue.next(mode: .photo, phase: .idle, capturing: false), .shutter)
+        XCTAssertNil(queue.next(mode: .photo, phase: .idle, capturing: false))
+    }
+
     func testModeThenShutterWaitsForReconfigurationAndFiresOnlyOnce() {
         var queue = CaptureIntentQueue()
         queue.requestMode(.video)
@@ -161,6 +170,31 @@ final class CaptureIntentQueueTests: XCTestCase {
         queue.requestShutter()
         queue.clear()
         XCTAssertNil(queue.next(mode: .photo, phase: .idle, capturing: false))
+    }
+}
+
+final class UnderwaterRGBClippingTests: XCTestCase {
+    func testRedCanReachTheSignalLimitBeforeGreenAndBlue() {
+        var samples = RGBClipping.Samples()
+        let rgb = RGBClipping.Matrix.bt709.rgb(luma: 0.65, cb: -0.1, cr: 0.25)
+        for _ in 0..<20 { samples.add(rgb) }
+        XCTAssertEqual(samples.clipped, .red)
+    }
+
+    func testAnIsolatedBrightSampleDoesNotRaiseAWarning() {
+        var samples = RGBClipping.Samples()
+        for _ in 0..<431 { samples.add(SIMD3(repeating: 0.8)) }
+        samples.add(SIMD3(repeating: 1))
+        XCTAssertTrue(samples.clipped.isEmpty)
+    }
+
+    func testRawExposureChoiceSurvivesIndexReload() throws {
+        var record = CaptureRecord(kind: .photo, presetID: UnderwaterProfile.originalPreset.id,
+            hasRAW: true, rawExposureOffset: 1.5)
+        record.prefersNativeRAWExposure = true
+        let decoded = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(decoded.prefersNativeRAWExposure, true)
+        XCTAssertEqual(decoded.rawExposureOffset, 1.5)
     }
 }
 

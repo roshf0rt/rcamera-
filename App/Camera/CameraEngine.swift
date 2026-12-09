@@ -127,6 +127,10 @@ final class CameraEngine {
     private(set) var activePhotoResolution: PhotoResolution = .mp12
     private(set) var usesNativePreview = true
     private(set) var logOpenGateReady = false
+    private(set) var photoReady = false
+    private(set) var whiteBalanceHeld = false
+    @ObservationIgnored private var whiteBalanceChangePending = false
+    private(set) var rgbClipping: RGBClipping = []
     private let logOpenGateRecoveryURL: URL?
     @ObservationIgnored private var logOpenGateAttempt: UUID?
     @ObservationIgnored private var openGateLenses: Set<LensID> = []
@@ -196,6 +200,13 @@ final class CameraEngine {
         access = .granted
         #if RWATER
         guard generation == lifecycleGeneration else { return }
+        controller.observePhotoReadiness { [weak self] ready in
+            Task { @MainActor in
+                guard let self else { return }
+                self.photoReady = ready
+                if ready { self.drainCaptureIntents() }
+            }
+        }
         #else
         if mode == .video { _ = await controller.requestMicrophoneAccess() }
         #endif
@@ -219,6 +230,8 @@ final class CameraEngine {
         #if RWATER
         lifecycleGeneration += 1
         startRequested = false
+        photoReady = false
+        rgbClipping = []
         isRunning = false
         captureIntents.clear()
         pendingZoomIntent = nil
@@ -249,6 +262,7 @@ final class CameraEngine {
         let old = settings
         settings = new
         #if RWATER
+        if new.underwaterClipping != old.underwaterClipping { syncClippingMeter() }
         if new.lastCaptureMode != old.lastCaptureMode {
             var previous = old
             previous.lastCaptureMode = new.lastCaptureMode
@@ -274,6 +288,42 @@ final class CameraEngine {
         updateHub()
         syncExposure()
     }
+
+    #if RWATER
+    private func syncClippingMeter() {
+        guard settings.underwaterClipping else {
+            controller.hub.setClippingHandler(nil)
+            rgbClipping = []
+            return
+        }
+        controller.hub.setClippingHandler { [weak self] channels in
+            Task { @MainActor in
+                guard let self, self.settings.underwaterClipping, self.isRunning,
+                      self.rgbClipping != channels else { return }
+                self.rgbClipping = channels
+            }
+        }
+    }
+
+    func toggleWhiteBalanceHold() {
+        guard mode == .video, isRunning, !isConfiguring, !isPreparing, !whiteBalanceChangePending else { return }
+        whiteBalanceChangePending = true
+        let generation = lifecycleGeneration
+        let currentLens = lens
+        controller.toggleWhiteBalanceHold { [weak self] held in
+            Task { @MainActor in
+                guard let self else { return }
+                self.whiteBalanceChangePending = false
+                guard self.mode == .video, self.lifecycleGeneration == generation, self.lens == currentLens else { return }
+                if let held {
+                    self.whiteBalanceHeld = held
+                } else {
+                    self.showNotice("Фиксация баланса белого недоступна на этой камере.")
+                }
+            }
+        }
+    }
+    #endif
 
     /// Video mode reads shutter and ISO out, and AutoMotion runs there when it is on. White balance and the
     /// viewfinder aids apply in both modes.
@@ -615,6 +665,12 @@ final class CameraEngine {
                 countdown = nil
                 return
             }
+            #if RWATER
+            if isCapturing || !photoReady {
+                captureIntents.requestShutter()
+                return
+            }
+            #endif
             guard phase == .idle, !isCapturing else { return }
             let seconds = settings.timer.seconds
             if seconds > 0 {
@@ -679,7 +735,8 @@ final class CameraEngine {
 
     private func drainCaptureIntents() {
         guard isRunning, !isPreparing, reconfigurationTask == nil,
-              let action = captureIntents.next(mode: mode, phase: phase, capturing: isCapturing) else { return }
+              let action = captureIntents.next(mode: mode, phase: phase, capturing: isCapturing,
+                                               shutterReady: mode != .photo || photoReady) else { return }
         switch action {
         case .switchMode(let requested): changeMode(requested)
         case .shutter: shutterTapped()
@@ -802,6 +859,7 @@ final class CameraEngine {
         activeVideoFormat = info.effectiveFormat ?? machine.configuration.format
         #if RWATER
         usesNativePreview = info.usesNativePreview
+        whiteBalanceHeld = info.whiteBalanceHeld
         if let configuredLens = info.configuredLens, configuredLens != lens, lens == config.lens {
             machine.confirmRearLens(configuredLens)
             digitalZoom = 1
@@ -869,6 +927,7 @@ final class CameraEngine {
         refreshStops()
         updateHub()
         #if RWATER
+        syncClippingMeter()
         if let attempt {
             await finishLogOpenGateAttempt(attempt, info: info)
         }
