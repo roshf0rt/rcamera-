@@ -10,11 +10,10 @@ struct UnderwaterView: View {
     @State private var showSettings = false
     @State private var showGallery = false
     @State private var showExposure = false
-    @State private var showZoom = false
     @State private var focusPoint: CGPoint?
-    @State private var pinchStart: Double?
+    @State private var zoomStart: Double?
     @State private var blink = false
-    @Namespace private var modeSelection
+    private let panel = Color(red: 0.045, green: 0.07, blue: 0.08)
 
     private var active: Bool { scenePhase == .active && !showSettings && !showGallery }
     private var busy: Bool { model.engine.isPreparing || model.engine.isConfiguring }
@@ -52,9 +51,12 @@ struct UnderwaterView: View {
         .onChange(of: engine.mode) { _, _ in
             withAnimation(.easeOut(duration: 0.16)) {
                 showExposure = false
-                showZoom = false
+                zoomStart = nil
+                focusPoint = nil
             }
         }
+        .onChange(of: model.orientation.current) { _, _ in zoomStart = nil; focusPoint = nil }
+        .onChange(of: engine.lens == .front) { _, _ in zoomStart = nil; focusPoint = nil }
         .task(id: focusPoint.map { "\($0.x)|\($0.y)" }) {
             guard focusPoint != nil else { return }
             try? await Task.sleep(for: .seconds(1.6))
@@ -64,37 +66,98 @@ struct UnderwaterView: View {
 
     private func cameraSurface(engine: CameraEngine) -> some View {
         GeometryReader { geo in
-            let footer: CGFloat = 164
+            let held = model.orientation.current
+            let landscape = held != .portrait
+            let top: CGFloat = landscape ? (held == .landscapeLeft ? 56 : 124) : 50
+            let bottom: CGFloat = landscape ? (held == .landscapeLeft ? 124 : 56) : 151
+            let availableHeight = max(1, geo.size.height - top - bottom)
             let format = engine.activeVideoFormat
-            let aspect: CGFloat = engine.mode == .photo ? 4.0 / 3.0 : CGFloat(format.width) / CGFloat(format.height)
-            let height: CGFloat = min(geo.size.width * aspect, geo.size.height)
-            let y: CGFloat = engine.mode == .photo ? min(54 + height / 2, (geo.size.height - footer) / 2 + 25) : geo.size.height / 2
+            let aspect = engine.mode == .photo ? 4.0 / 3.0 : CGFloat(format.width) / CGFloat(format.height)
+            let width = min(geo.size.width, availableHeight / aspect)
+            let height = width * aspect
+
             ZStack {
-                Color.black.ignoresSafeArea()
+                panel.ignoresSafeArea()
+                Color.black
+                    .frame(height: availableHeight)
+                    .position(x: geo.size.width / 2, y: top + availableHeight / 2)
                 viewfinder(engine: engine)
-                    .frame(width: geo.size.width, height: height)
+                    .frame(width: width, height: height)
                     .clipped()
-                    .position(x: geo.size.width / 2, y: y)
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: aspect)
-                VStack(spacing: 0) {
-                    topBar(engine: engine)
-                    if showExposure { exposureControl(engine: engine).padding(.horizontal, 28).padding(.top, 8) }
-                    Spacer(minLength: 0)
-                    if let notice = engine.notice {
-                        Text(notice).font(.system(size: 13, weight: .medium))
-                            .multilineTextAlignment(.center).padding(10)
-                            .background(.black.opacity(0.7), in: Capsule()).padding(.horizontal, 22)
+                    .position(x: geo.size.width / 2, y: top + availableHeight / 2)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.19), value: aspect)
+                if landscape {
+                    landscapeControls(engine: engine)
+                        .frame(width: geo.size.height, height: geo.size.width)
+                        .rotationEffect(.degrees(held.iconRotation))
+                        .frame(width: geo.size.width, height: geo.size.height)
+                } else {
+                    VStack(spacing: 0) {
+                        topBar(engine: engine).frame(height: top)
+                        Spacer(minLength: 0)
+                        portraitControls(engine: engine).frame(height: bottom)
                     }
-                    footerView(engine: engine).frame(height: footer)
                 }
-                zoomControl(engine: engine)
-                    .position(x: geo.size.width / 2, y: min(y + height / 2 - (showZoom ? 50 : 30), geo.size.height - footer - 30))
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: aspect)
+                if showExposure {
+                    exposureControl(engine: engine)
+                        .frame(width: min(280, landscape ? geo.size.height - 180 : geo.size.width - 24))
+                        .rotationEffect(.degrees(held.iconRotation))
+                        .position(x: geo.size.width / 2, y: landscape ? geo.size.height / 2 : top + 26)
+                        .transition(.opacity)
+                }
+                if let notice = engine.notice ?? engine.recordingBlockReason {
+                    Text(notice)
+                        .font(.footnote.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(panel.opacity(0.94), in: RoundedRectangle(cornerRadius: 9))
+                        .frame(maxWidth: 250)
+                        .rotationEffect(.degrees(held.iconRotation))
+                        .position(x: geo.size.width / 2, y: landscape ? geo.size.height / 2 : top + availableHeight - 38)
+                        .allowsHitTesting(false)
+                }
                 if engine.isPreparing {
-                    ProgressView().tint(.white).allowsHitTesting(false).transition(.opacity)
+                    ProgressView().tint(Theme.accent).allowsHitTesting(false)
                 }
                 if engine.access == .denied { accessDenied }
             }
+        }
+    }
+
+    private func landscapeControls(engine: CameraEngine) -> some View {
+        HStack(spacing: 4) {
+            VStack(spacing: 10) {
+                settingsButton(engine: engine)
+                captureFormat(engine: engine)
+                exposureButton(engine: engine)
+            }
+            .frame(width: 56)
+            Spacer(minLength: 0)
+            zoomStops(engine: engine, vertical: true).frame(width: 40)
+            VStack(spacing: 7) {
+                modeSelector(engine: engine, compact: true)
+                shutter(engine: engine)
+                HStack(spacing: 4) {
+                    galleryButton(engine: engine)
+                    flipButton(engine: engine)
+                }
+            }
+            .frame(width: 80)
+        }
+    }
+
+    private func portraitControls(engine: CameraEngine) -> some View {
+        VStack(spacing: 2) {
+            zoomStops(engine: engine, vertical: false)
+            modeSelector(engine: engine)
+            HStack {
+                galleryButton(engine: engine)
+                Spacer()
+                shutter(engine: engine)
+                Spacer()
+                flipButton(engine: engine)
+            }
+            .padding(.horizontal, 24)
         }
     }
 
@@ -109,7 +172,7 @@ struct UnderwaterView: View {
     private func viewfinder(engine: CameraEngine) -> some View {
         GeometryReader { geo in
             ZStack {
-                ViewfinderLayerView(layer: engine.displayLayer)
+                ViewfinderLayerView(layer: engine.viewfinderLayer)
                 if engine.showsSwitchBlur {
                     Rectangle().fill(.thinMaterial)
                         .overlay(.black.opacity(0.12))
@@ -135,181 +198,213 @@ struct UnderwaterView: View {
     }
 
     private func zoomAndModeGesture(engine: CameraEngine) -> some Gesture {
-        MagnifyGesture().exclusively(before: DragGesture(minimumDistance: 55))
-                .onChanged { value in
-                    if case .first(let magnify) = value {
-                        if pinchStart == nil { pinchStart = engine.absoluteZoom }
-                        engine.setContinuousZoom((pinchStart ?? engine.absoluteZoom) * Double(magnify.magnification))
-                    }
-                }.onEnded { value in
-                    pinchStart = nil
-                    if case .second(let drag) = value {
-                        guard abs(drag.translation.width) > abs(drag.translation.height), !engine.isRecording else { return }
-                        engine.selectMode(drag.translation.width < 0 ? .video : .photo)
-                    }
+        MagnifyGesture().exclusively(before: DragGesture(minimumDistance: 8, coordinateSpace: .global))
+            .onChanged { value in
+                switch value {
+                case .first(let magnify):
+                    if zoomStart == nil { zoomStart = engine.absoluteZoom }
+                    engine.setContinuousZoom((zoomStart ?? engine.absoluteZoom) * Double(magnify.magnification))
+                case .second(let drag):
+                    dragZoom(drag.translation, engine: engine)
                 }
+            }
+            .onEnded { _ in zoomStart = nil }
+    }
+
+    private func dragZoom(_ translation: CGSize, engine: CameraEngine) {
+        let held = model.orientation.current
+        let travel = held.rightwardTravel(dx: translation.width, dy: translation.height)
+        let cross = held.upwardTravel(dx: translation.width, dy: translation.height)
+        if zoomStart == nil {
+            guard abs(travel) > abs(cross) else { return }
+            zoomStart = engine.absoluteZoom
+        }
+        guard let zoomStart else { return }
+        engine.setContinuousZoom(UnderwaterProfile.draggedZoom(from: zoomStart, travel: travel))
     }
 
     private func topBar(engine: CameraEngine) -> some View {
-        HStack(spacing: 14) {
-            Button { showSettings = true } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                    .background(.black.opacity(0.60), in: Circle())
-            }
-                .disabled(engine.isRecording || engine.isCapturing || busy)
-                .accessibilityLabel("Настройки")
-            if model.housing.isConnected { Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)) }
-            if engine.isAELocked { Text("AE/AF LOCK").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent) }
-            else if engine.manualFocus != nil { Text("MF").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent) }
-            Spacer(minLength: 0)
-            if engine.isRecording {
-                Text(Self.time(engine.recordingSeconds)).font(.system(size: 18, weight: .medium, design: .monospaced))
-                    .contentTransition(.numericText())
-                    .padding(.horizontal, 12).padding(.vertical, 6).background(.red, in: Capsule())
-            } else {
-                captureFormat(engine: engine)
-            }
-            Button { withAnimation(.easeInOut(duration: 0.15)) { showExposure.toggle() } } label: {
-                Image(systemName: "plusminus.circle").frame(width: 44, height: 44)
-                    .foregroundStyle(showExposure || engine.evBias != 0 ? Theme.accent : .white)
-                    .background(.black.opacity(0.60), in: Circle())
-            }.accessibilityLabel("Экспозиция")
+        HStack {
+            settingsButton(engine: engine)
+            Spacer()
+            captureFormat(engine: engine)
+            Spacer()
+            exposureButton(engine: engine)
         }
-        .font(.system(size: 19, weight: .regular))
-        .padding(.horizontal, 12).frame(height: 54)
-        .background(alignment: .top) {
-            LinearGradient(colors: [.black.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom)
+        .padding(.horizontal, 12)
+    }
+
+    private func settingsButton(engine: CameraEngine) -> some View {
+        Button { showSettings = true } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 19, weight: .medium))
+                .frame(width: 44, height: 44)
         }
+        .buttonStyle(PressableStyle())
+        .disabled(engine.isRecording || engine.isCapturing || busy)
+        .accessibilityLabel("Настройки")
+    }
+
+    private func exposureButton(engine: CameraEngine) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.13)) { showExposure.toggle() }
+        } label: {
+            Image(systemName: "plusminus.circle")
+                .font(.system(size: 21))
+                .foregroundStyle(showExposure || engine.evBias != 0 ? Theme.accent : .white)
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityLabel("Экспозиция")
     }
 
     private func captureFormat(engine: CameraEngine) -> some View {
         let format = engine.activeVideoFormat
-        let label: String
-        if engine.mode == .video {
-            let resolution = format.openGate ? "OPEN GATE" : (format.width >= 3840 ? "4K" : "1080p")
-            label = "\(resolution)  /  \(format.fps)"
-        } else if model.settings.capturesRAW {
-            label = "RAW  /  12 МП"
+        let title: String
+        let detail: String
+        if engine.isRecording {
+            title = Self.time(engine.recordingSeconds)
+            detail = ""
+        } else if engine.mode == .video {
+            title = format.openGate ? "OPEN GATE" : (format.width >= 3840 ? "4K" : "1080p")
+            let color = engine.appleLog2Active ? "LOG 2" : (engine.appleLogActive ? "LOG" : "SDR")
+            detail = "\(format.fps) FPS  ·  \(color)"
         } else {
-            label = "HEIF  /  \(engine.activePhotoResolution.label)"
+            title = model.settings.capturesRAW ? "BAYER RAW" : "HEIF"
+            detail = model.settings.capturesRAW ? "12 МП" : engine.activePhotoResolution.label
         }
-        return Text(label)
-            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(.black.opacity(0.68), in: Capsule())
-            .overlay { Capsule().strokeBorder(.white.opacity(0.14)) }
+        return VStack(spacing: 2) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(engine.isRecording ? .red : .white)
+                .contentTransition(.numericText())
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(engine.appleLogActive ? Theme.accent : .white.opacity(0.58))
+            }
+        }
+        .multilineTextAlignment(.center)
+        .accessibilityElement(children: .combine)
     }
 
     private func exposureControl(engine: CameraEngine) -> some View {
         HStack(spacing: 12) {
-            Text(String(format: "%+.1f", engine.evBias)).font(.system(size: 13, weight: .medium, design: .monospaced)).frame(width: 40)
-            Slider(value: Binding(get: { engine.evBias }, set: { engine.setEV($0) }), in: -3 ... 3, step: 1.0 / 3).tint(Theme.accent)
+            Text(String(format: "%+.1f", engine.evBias))
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .frame(width: 38)
+            Slider(value: Binding(get: { engine.evBias }, set: { engine.setEV($0) }), in: -3 ... 3, step: 1.0 / 3)
+                .tint(Theme.accent)
+                .accessibilityLabel("Экспозиция")
             Button { engine.setEV(0) } label: { Image(systemName: "arrow.counterclockwise").frame(width: 32, height: 36) }
-        }.padding(.horizontal, 14).padding(.vertical, 5).background(.black.opacity(0.75), in: Capsule())
+        }
+        .padding(.horizontal, 14).padding(.vertical, 5)
+        .background(panel.opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func zoomControl(engine: CameraEngine) -> some View {
-        VStack(spacing: 8) {
-            if showZoom {
-                HStack {
-                    Text(String(format: "%.1f×", engine.absoluteZoom)).font(.system(size: 12, weight: .semibold, design: .monospaced)).frame(width: 46)
-                    Slider(value: Binding(get: { log2(engine.absoluteZoom) }, set: { engine.setContinuousZoom(pow(2, $0)) }),
-                           in: log2(engine.zoomRange.lowerBound) ... log2(max(engine.zoomRange.upperBound, engine.zoomRange.lowerBound + 0.01)))
-                    .tint(Theme.accent)
-                    .accessibilityLabel("Зум")
-                }
-                .padding(.horizontal, 14).frame(width: 290, height: 44).background(.black.opacity(0.75), in: Capsule())
-                .transition(.opacity.combined(with: .offset(y: 6)))
-            }
-            HStack(spacing: 0) {
-                ForEach(engine.zoomStops) { stop in
-                    let selected = engine.zoomReading.stop == stop
-                    Button { Haptics.selection(); engine.selectZoom(stop) } label: {
-                        Text(selected ? String(format: "%.1f×", engine.absoluteZoom) : stop.label)
-                            .font(.system(size: selected ? 15 : 13, weight: .semibold))
-                            .foregroundStyle(selected ? Theme.accent : .white)
-                            .frame(width: 44, height: 44)
-                            .background { if selected { Circle().fill(Theme.accent.opacity(0.16)).padding(2) } }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
+    private func zoomStops(engine: CameraEngine, vertical: Bool) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 6))
+        return layout {
+            ForEach(engine.zoomStops) { stop in
+                let selected = engine.zoomReading.stop == stop
                 Button {
-                    withAnimation(.easeOut(duration: 0.18)) { showZoom.toggle() }
+                    Haptics.selection()
+                    engine.selectZoom(stop)
                 } label: {
-                    Image(systemName: "dial.medium")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(showZoom ? Theme.accent : .white)
-                        .frame(width: 44, height: 44)
+                    Text(selected ? String(format: "%.1f×", engine.absoluteZoom) : "\(stop.label)×")
+                        .font(.system(size: 13, weight: selected ? .bold : .medium, design: .monospaced))
+                        .foregroundStyle(selected ? Theme.accent : .white.opacity(0.7))
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 39, minHeight: 34)
+                        .background { if selected { RoundedRectangle(cornerRadius: 8).fill(Theme.accent.opacity(0.12)) } }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(showZoom ? "Скрыть шкалу зума" : "Показать шкалу зума")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            .padding(.horizontal, 4)
-            .background(.black.opacity(0.68), in: Capsule())
-            .overlay { Capsule().strokeBorder(.white.opacity(0.16)).allowsHitTesting(false) }
         }
+        .frame(minHeight: 37)
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                .onChanged { dragZoom($0.translation, engine: engine) }
+                .onEnded { _ in zoomStart = nil }
+        )
         .disabled(engine.isPreparing)
     }
 
-    private func footerView(engine: CameraEngine) -> some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 30) {
-                mode(.video, title: "ВИДЕО", engine: engine)
-                mode(.photo, title: "ФОТО", engine: engine)
-            }
-            .padding(.horizontal, 18)
-            .background(.black.opacity(0.64), in: Capsule())
-            .overlay { Capsule().strokeBorder(.white.opacity(0.12)).allowsHitTesting(false) }
-            HStack {
-                Button { showGallery = true } label: {
-                    Group {
-                        if let record = model.captures.first { CaptureThumbnail(record: record) }
-                        else { Image(systemName: "photo").font(.system(size: 23)).frame(maxWidth: .infinity, maxHeight: .infinity).background(.white.opacity(0.12)) }
-                    }.frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 7))
-                }
-                .disabled(engine.isRecording || engine.isCapturing || busy)
-                .accessibilityLabel("Галерея и редактор")
-                Spacer()
-                Button { engine.shutterTapped() } label: {
-                    ZStack {
-                        Circle().strokeBorder(engine.mode == .video ? .red.opacity(0.70) : .white.opacity(0.9), lineWidth: 2)
-                            .frame(width: 78, height: 78)
-                        RoundedRectangle(cornerRadius: engine.isRecording ? 6 : 32)
-                            .fill(engine.mode == .video ? .red : .white)
-                            .frame(width: engine.isRecording ? 30 : 64, height: engine.isRecording ? 30 : 64)
-                    }
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: engine.isRecording)
-                    .animation(.easeInOut(duration: 0.18), value: engine.mode)
-                }
-                .buttonStyle(PressableStyle())
-                .disabled(engine.isCapturing || engine.phase == .startingRecording || engine.phase == .finishingRecording)
-                .accessibilityLabel(engine.isRecording ? "Остановить запись" : "Снять")
-                Spacer()
-                Button { engine.flipCamera() } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera").font(.system(size: 24)).frame(width: 48, height: 48)
-                        .background(.white.opacity(0.12), in: Circle())
-                }.disabled(engine.isRecording || engine.isCapturing || busy).accessibilityLabel("Переключить камеру")
-            }.padding(.horizontal, 30)
-
+    private func modeSelector(engine: CameraEngine, compact: Bool = false) -> some View {
+        let layout = compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 18))
+        return layout {
+            mode(.video, title: "Видео", engine: engine, compact: compact)
+            mode(.photo, title: "Фото", engine: engine, compact: compact)
         }
-        .frame(maxWidth: .infinity).padding(.bottom, 14)
-        .background { LinearGradient(colors: [.black.opacity(engine.mode == .photo ? 1 : 0), .black.opacity(0.8)], startPoint: .top, endPoint: .bottom).ignoresSafeArea(edges: .bottom) }
     }
 
-    private func mode(_ value: CaptureMode, title: String, engine: CameraEngine) -> some View {
-        Button { Haptics.selection(); engine.selectMode(value) } label: {
-            Text(title).font(.system(size: 13, weight: .semibold)).tracking(1)
-                .foregroundStyle(engine.mode == value ? Theme.accent : .white.opacity(0.8)).frame(height: 36)
+    private func mode(_ value: CaptureMode, title: String, engine: CameraEngine, compact: Bool) -> some View {
+        let selected = engine.mode == value
+        return Button {
+            Haptics.selection()
+            engine.selectMode(value)
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Theme.accent : .white.opacity(0.62))
+                .frame(minWidth: 47, minHeight: compact ? 26 : 34)
                 .overlay(alignment: .bottom) {
-                    if engine.mode == value {
-                        Capsule().fill(Theme.accent).frame(width: 18, height: 2)
-                            .matchedGeometryEffect(id: "mode", in: modeSelection)
-                    }
+                    if selected { Capsule().fill(Theme.accent).frame(width: 12, height: 2) }
                 }
-        }.buttonStyle(.plain)
-            .accessibilityAddTraits(engine.mode == value ? .isSelected : [])
-            .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: engine.mode)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func shutter(engine: CameraEngine) -> some View {
+        Button { engine.shutterTapped() } label: {
+            let video = engine.mode == .video
+            ZStack {
+                Circle().strokeBorder(.white.opacity(0.82), lineWidth: 1.5).frame(width: 68, height: 68)
+                RoundedRectangle(cornerRadius: engine.isRecording ? 7 : 30)
+                    .fill(video ? Color(red: 1, green: 0.29, blue: 0.34) : .white)
+                    .frame(width: engine.isRecording ? 27 : 56, height: engine.isRecording ? 27 : 56)
+            }
+            .opacity(engine.recordingBlockReason == nil ? 1 : 0.34)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: engine.isRecording)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(engine.isCapturing || engine.phase == .startingRecording || engine.phase == .finishingRecording)
+        .accessibilityLabel(engine.isRecording ? "Остановить запись" : "Снять")
+    }
+
+    private func galleryButton(engine: CameraEngine) -> some View {
+        Button { showGallery = true } label: {
+            Group {
+                if let record = model.captures.first {
+                    CaptureThumbnail(record: record)
+                } else {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 17))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.white.opacity(0.09))
+                }
+            }
+            .frame(width: 35, height: 35)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .frame(width: 44, height: 44)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(engine.isRecording || engine.isCapturing || busy)
+        .accessibilityLabel("Галерея")
+    }
+
+    private func flipButton(engine: CameraEngine) -> some View {
+        Button { engine.flipCamera() } label: {
+            Image(systemName: "camera.rotate")
+                .font(.system(size: 21, weight: .medium))
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(engine.isRecording || engine.isCapturing || busy)
+        .accessibilityLabel("Переключить камеру")
     }
 
     private var alertBinding: Binding<Bool> {

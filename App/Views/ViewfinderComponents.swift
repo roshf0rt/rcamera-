@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Hosts the sample-buffer display layer that shows the processed camera frames.
 struct ViewfinderLayerView: UIViewRepresentable {
-    let layer: AVSampleBufferDisplayLayer
+    let layer: CALayer
 
     func makeUIView(context: Context) -> LayerHostView {
         let view = LayerHostView()
@@ -12,12 +12,13 @@ struct ViewfinderLayerView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: LayerHostView, context: Context) {}
+    func updateUIView(_ uiView: LayerHostView, context: Context) { uiView.host(layer) }
 
     final class LayerHostView: UIView {
         private var hosted: CALayer?
 
         func host(_ layer: CALayer) {
+            guard hosted !== layer else { return }
             hosted?.removeFromSuperlayer()
             hosted = layer
             self.layer.addSublayer(layer)

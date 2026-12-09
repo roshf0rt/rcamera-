@@ -19,6 +19,8 @@ struct UnderwaterEditorView: View {
     @State private var base: CVPixelBuffer?
     @State private var originalSource: PhotoPipeline.Source?
     @State private var image: UIImage?
+    @State private var thumbnails: [String: UIImage] = [:]
+    @State private var zoomed = false
     @State private var player = AVPlayer()
 
     private var record: CaptureRecord? { model.captures.first { $0.id == recordID } }
@@ -48,7 +50,7 @@ struct UnderwaterEditorView: View {
                 } else if isVideo, ready {
                     VideoPlayer(player: player)
                 } else if let image {
-                    Image(uiImage: image).resizable().scaledToFit()
+                    ZoomableImage(image: image, isZoomed: $zoomed)
                 } else { ProgressView().tint(.white) }
                 if saving {
                     Color.black.opacity(0.55)
@@ -60,25 +62,13 @@ struct UnderwaterEditorView: View {
                     }.foregroundStyle(.white)
                 }
             }
-            Text(showOriginal ? "ОРИГИНАЛ" : (model.preset(id: selectedID)?.name.uppercased() ?? "ОРИГИНАЛ"))
-                .font(.system(size: 11, weight: .semibold)).tracking(1).foregroundStyle(Theme.accent).padding(.vertical, 12)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(choices) { preset in
-                        Button { Haptics.selection(); selectedID = preset.id; showOriginal = false } label: {
-                            VStack(spacing: 7) {
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(preset.id == UnderwaterProfile.originalPreset.id ? AnyShapeStyle(.white.opacity(0.12)) : AnyShapeStyle(Theme.gradient(preset.accentIndex)))
-                                    .frame(width: 66, height: 66)
-                                    .overlay { Image(systemName: preset.id == UnderwaterProfile.originalPreset.id ? "circle.slash" : "camera.filters").foregroundStyle(.white.opacity(0.8)) }
-                                    .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(selectedID == preset.id ? Theme.accent : .clear, lineWidth: 2) }
-                                Text(preset.id == UnderwaterProfile.originalPreset.id ? "Оригинал" : preset.name)
-                                    .font(.system(size: 11, weight: .medium)).foregroundStyle(selectedID == preset.id ? Theme.accent : .white)
-                            }
-                        }.buttonStyle(.plain)
+                        presetCard(preset)
                     }
                 }.padding(.horizontal, 18)
-            }.disabled(saving)
+            }.padding(.top, 12).disabled(saving)
             if isVideo {
                 Toggle("Записать LUT в видео", isOn: $bakeVideoLUT)
                     .font(.system(size: 15)).tint(Theme.accent).padding(.horizontal, 20).padding(.top, 18).disabled(saving)
@@ -93,10 +83,57 @@ struct UnderwaterEditorView: View {
         .background(.black).preferredColorScheme(.dark)
         .task { await load() }
         .task(id: previewKey) { if ready { await renderPreview() } }
+        .task(id: ready) { if ready, !isVideo { await renderThumbnails() } }
         .onDisappear { player.pause(); player.replaceCurrentItem(with: nil) }
         .alert("Редактор", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(error ?? "") }
+    }
+
+    private func presetCard(_ preset: Preset) -> some View {
+        let isOriginal = preset.id == UnderwaterProfile.originalPreset.id
+        let selected = showOriginal ? isOriginal : selectedID == preset.id
+        return Button {
+            Haptics.selection()
+            selectedID = preset.id
+            showOriginal = false
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    if let image = thumbnails[preset.id] {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Theme.chrome
+                        Image(systemName: isOriginal ? "circle.lefthalf.filled" : "camera.filters")
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                .frame(width: 62, height: 62)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? Theme.accent : .clear, lineWidth: 2) }
+                Text(isOriginal ? "Оригинал" : preset.name)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(selected ? Theme.accent : .white)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func renderThumbnails() async {
+        guard let source = originalSource, let record else { return }
+        let small = await Task.detached(priority: .utility) {
+            PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.aspect, mirror: record.mirrored, scale: 0.08)
+        }.value
+        guard let small else { return }
+        for preset in choices {
+            guard !Task.isCancelled else { return }
+            let look = await model.photoLook(for: preset, texture: photoTexture, crossover: nil)
+            let thumbnail = await Task.detached(priority: .utility) {
+                PhotoPipeline.gradePreview(small, look: look)
+            }.value
+            if !Task.isCancelled { thumbnails[preset.id] = thumbnail }
+        }
     }
 
     private func load() async {
@@ -152,12 +189,8 @@ struct UnderwaterEditorView: View {
         } else {
             guard let base, let preset = model.preset(id: id) else { return }
             let look = await model.photoLook(for: preset, texture: photoTexture, crossover: nil)
-            let rendered = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                let source = CIImage(cvPixelBuffer: base)
-                guard let graded = MetalGrader.shared?.grade(image: source, look: look, context: PhotoPipeline.context) else { return nil }
-                let oriented = PhotoPipeline.turned(graded, record.orientation)
-                guard let cg = PhotoPipeline.context.createCGImage(oriented, from: oriented.extent) else { return nil }
-                return UIImage(cgImage: cg)
+            let rendered = await Task.detached(priority: .userInitiated) {
+                PhotoPipeline.gradePreview(base, look: look)
             }.value
             if !Task.isCancelled {
                 image = rendered

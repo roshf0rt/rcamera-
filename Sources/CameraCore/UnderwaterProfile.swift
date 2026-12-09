@@ -91,6 +91,25 @@ public enum UnderwaterProfile {
         return rates.last(where: { $0 <= requested }) ?? rates.first ?? 30
     }
 
+    public static func openGateRates(_ formats: [FormatDescriptor], appleLog: Bool) -> [Int] {
+        let native = FormatChooser.openGateFormats(formats).filter {
+            !appleLog || $0.supportsAppleLog || $0.supportsAppleLog2
+        }
+        return frameRateChoices.filter { fps in native.contains { $0.supports(fps: fps) } }
+    }
+
+    public static func openGateChoice(_ formats: [FormatDescriptor], fps: Int, appleLog: Bool) -> VideoFormat? {
+        let rates = openGateRates(formats, appleLog: appleLog)
+        guard !rates.isEmpty else { return nil }
+        let rate = supportedFPS(fps, available: rates)
+        guard let format = FormatChooser.openGateFormat(formats, fps: rate, appleLog: appleLog) else { return nil }
+        return VideoFormat(width: format.width, height: format.height, fps: rate, openGate: true)
+    }
+
+    public static func draggedZoom(from start: Double, travel: Double) -> Double {
+        start * pow(2, travel / 145)
+    }
+
     public static func photoQuality(for settings: AppSettings) -> PhotoCaptureQuality {
         settings.photoResolution == .mp12 ? settings.photoCaptureQuality : .quality
     }

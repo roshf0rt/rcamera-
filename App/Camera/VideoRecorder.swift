@@ -1,5 +1,6 @@
 import AVFoundation
 import CameraCore
+import VideoToolbox
 
 enum RecorderError: LocalizedError {
     case cannotAddInput
@@ -41,11 +42,19 @@ final class VideoRecorder {
 
         // High frame rates get fewer bits per pixel, so the encoder keeps up.
         let bitRate = bitrate.bitsPerSecond(width: width, height: height, fps: fps)
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: bitRate,
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+        ]
+        #if RWATER
+        if keepsLog { compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel }
+        #endif
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitRate, AVVideoExpectedSourceFrameRateKey: fps, AVVideoMaxKeyFrameIntervalKey: fps * 2],
+            AVVideoCompressionPropertiesKey: compression,
         ]
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true

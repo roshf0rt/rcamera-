@@ -496,9 +496,9 @@ final class AppModel {
         #if RWATER
         guard let natural = presets.first(where: { $0.id == "video-natural" }) else { return }
         Task {
-            let video = await cameraLook(for: natural, slot: .video)
             let log = await cameraLook(for: natural, slot: .appleLog)
-            engine.setLooks(CameraEngine.Looks(photo: .identity, video: video, appleLog: log))
+            let log2 = CaptureSessionController.supportsAppleLog2 ? await appleLog2Look(for: natural) : nil
+            engine.setLooks(CameraEngine.Looks(photo: .identity, video: .identity, appleLog: log, appleLog2: log2))
         }
         return
         #endif
@@ -603,7 +603,12 @@ final class AppModel {
                 deferredID = nil
             }
             let developed = await Task.detached(priority: .userInitiated) {
-                PhotoPipeline.native(photo.processed ?? photo.deferredProxy ?? photo.raw)
+                if let raw = photo.raw {
+                    return PhotoPipeline.develop(raw: raw, processed: photo.processed, look: .identity,
+                        aspect: photo.aspect, mirror: photo.mirror, orientation: photo.orientation)
+                        ?? PhotoPipeline.native(photo.processed)
+                }
+                return PhotoPipeline.native(photo.processed ?? photo.deferredProxy)
             }.value
             #else
             let look = await cameraLook(for: preset, slot: .photo)
@@ -657,8 +662,12 @@ final class AppModel {
                     try developed.heic.write(to: processedURL, options: .atomic)
                     // The initial processed photo equals the original. A hard link saves a second write;
                     // future edits use atomic replacement, leaving the original inode untouched.
-                    do { try FileManager.default.linkItem(at: processedURL, to: originalURL) }
-                    catch { try developed.heic.write(to: originalURL, options: .atomic) }
+                    if let original = photo.processed, photo.raw != nil {
+                        try original.write(to: originalURL, options: .atomic)
+                    } else {
+                        do { try FileManager.default.linkItem(at: processedURL, to: originalURL) }
+                        catch { try developed.heic.write(to: originalURL, options: .atomic) }
+                    }
                     try developed.thumbnail.write(to: thumbnailURL, options: .atomic)
                     if let raw = photo.raw { try raw.write(to: rawURL, options: .atomic) }
                 }.value
@@ -829,7 +838,14 @@ final class AppModel {
 
     /// The RAW while it is kept, otherwise the camera's original image. Reads files; call off the main thread when possible.
     nonisolated static func redevelopSource(raw rawURL: URL, original originalURL: URL, hasRAW: Bool, exposureOffset: Double) -> PhotoPipeline.Source? {
-        if hasRAW, let raw = try? Data(contentsOf: rawURL) { return .raw(raw, exposureOffset: exposureOffset) }
+        if hasRAW, let raw = try? Data(contentsOf: rawURL) {
+            #if RWATER
+            if exposureOffset == 0, let reference = try? Data(contentsOf: originalURL) {
+                return .raw(raw, exposureOffset: PhotoPipeline.rawExposureOffset(raw: raw, processed: reference))
+            }
+            #endif
+            return .raw(raw, exposureOffset: exposureOffset)
+        }
         if let original = try? Data(contentsOf: originalURL) { return .original(original) }
         return nil
     }

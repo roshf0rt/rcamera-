@@ -11,19 +11,23 @@ public struct FormatDescriptor: Equatable, Sendable {
     public var maxFPS: Double
     public var frameRateRanges: [ClosedRange<Double>]
     public var supportsAppleLog: Bool
+    public var supportsAppleLog2: Bool
+    public var supportsVideoDataOutput: Bool
     /// 8-bit 4:2:0 full range ('420f'), the usual SDR stream.
     public var isFullRange8Bit: Bool
     /// Pixel count of the largest photo the format can take.
     public var maxPhotoPixels: Int
     public var photoPixelCounts: [Int]
 
-    public init(index: Int, width: Int, height: Int, maxFPS: Double, supportsAppleLog: Bool = false, isFullRange8Bit: Bool = true, maxPhotoPixels: Int = 0, frameRateRanges: [ClosedRange<Double>] = [], photoPixelCounts: [Int] = []) {
+    public init(index: Int, width: Int, height: Int, maxFPS: Double, supportsAppleLog: Bool = false, isFullRange8Bit: Bool = true, maxPhotoPixels: Int = 0, frameRateRanges: [ClosedRange<Double>] = [], photoPixelCounts: [Int] = [], supportsAppleLog2: Bool = false, supportsVideoDataOutput: Bool = true) {
         self.index = index
         self.width = width
         self.height = height
         self.maxFPS = maxFPS
         self.frameRateRanges = frameRateRanges
         self.supportsAppleLog = supportsAppleLog
+        self.supportsAppleLog2 = supportsAppleLog2
+        self.supportsVideoDataOutput = supportsVideoDataOutput
         self.isFullRange8Bit = isFullRange8Bit
         self.maxPhotoPixels = maxPhotoPixels
         self.photoPixelCounts = photoPixelCounts
@@ -74,12 +78,17 @@ public enum FormatChooser {
 
     /// Full-height 4:3 video from a native high-resolution stream, with no crop or upscaling.
     public static func openGateFormats(_ formats: [FormatDescriptor]) -> [FormatDescriptor] {
-        formats.filter { $0.isFourByThree && $0.width >= 3840 }
+        // Full-height sensor outputs include 4032×3024 and 4224×3024. Exclude 17:9,
+        // 16:9 and RAW-only formats the video data output cannot deliver.
+        formats.filter {
+            $0.supportsVideoDataOutput && $0.width >= 3840 && $0.height >= 2700
+                && $0.width * 3 >= $0.height * 4 - 8 && $0.width * 7 <= $0.height * 10
+        }
     }
 
     public static func openGateFormat(_ formats: [FormatDescriptor], fps: Int, appleLog: Bool) -> FormatDescriptor? {
         openGateFormats(formats)
-            .filter { $0.supports(fps: fps) && (!appleLog || $0.supportsAppleLog) }
+            .filter { $0.supports(fps: fps) && (!appleLog || $0.supportsAppleLog || $0.supportsAppleLog2) }
             .max { lhs, rhs in
                 let left = [lhs.width * lhs.height] + videoScore(lhs, appleLog: appleLog)
                 let right = [rhs.width * rhs.height] + videoScore(rhs, appleLog: appleLog)

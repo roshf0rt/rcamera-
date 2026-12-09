@@ -49,6 +49,12 @@ public struct CameraStateMachine: Sendable {
         self.configuration = configuration
     }
 
+    /// The session can select a different rear lens when the requested format only works there.
+    public mutating func confirmRearLens(_ lens: LensID) {
+        guard configuration.lens != .front, lens != .front else { return }
+        configuration.lens = lens
+    }
+
     public mutating func handle(_ event: CameraEvent) throws -> [CameraEffect] {
         switch event {
         case .switchMode(let mode):

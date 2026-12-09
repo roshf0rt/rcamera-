@@ -31,8 +31,13 @@ enum PhotoPipeline {
         filter.exposure = Float(exposure)
         if scale < 1 { filter.scaleFactor = scale }
         guard let output = filter.outputImage else { return nil }
-        // The app is portrait-only, so a landscape RAW still needs its rotation applied.
+        #if RWATER
+        // The capture connection has already recorded the intended orientation in the DNG.
+        return output
+        #else
+        // RCamera develops its RAW in portrait and then applies the capture record's rotation.
         return output.extent.width > output.extent.height ? output.oriented(.right) : output
+        #endif
     }
 
     /// Average linear brightness over the whole frame.

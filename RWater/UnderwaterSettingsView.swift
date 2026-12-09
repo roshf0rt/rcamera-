@@ -6,7 +6,8 @@ struct UnderwaterSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     private var frameRates: [Int] {
         let settings = model.settings
-        let available = settings.videoOpenGate ? model.engine.openGateFrameRates : model.engine.frameRates[settings.videoResolution.size.width] ?? []
+        let openGate = settings.appleLogVideo ? model.engine.openGateLogFrameRates : model.engine.openGateFrameRates
+        let available = settings.videoOpenGate ? openGate : model.engine.frameRates[settings.videoResolution.size.width] ?? []
         return Set(available + [settings.videoFPS]).sorted()
     }
     private var estimatedSize: Int {
@@ -21,15 +22,20 @@ struct UnderwaterSettingsView: View {
                 Section {
                     Toggle("Open Gate · 4:3", isOn: Binding(get: { model.settings.videoOpenGate }, set: { enabled in
                         let width = model.settings.videoResolution.size.width
-                        let rates = enabled ? engine.openGateFrameRates : engine.frameRates[width] ?? []
+                        let openGate = model.settings.appleLogVideo ? engine.openGateLogFrameRates : engine.openGateFrameRates
+                        let rates = enabled ? openGate : engine.frameRates[width] ?? []
                         model.updateSettings {
                             $0.videoOpenGate = enabled
-                            $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: rates)
+                            if !rates.isEmpty { $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: rates) }
                         }
                     }))
                     .disabled(engine.openGateFrameRates.isEmpty && !model.settings.videoOpenGate)
                     if model.settings.videoOpenGate {
-                        LabeledContent("Кадр", value: engine.openGateFrameRates.isEmpty ? "Недоступен на этом объективе" : "Полный кадр 4:3")
+                        LabeledContent("Кадр", value: "Полная высота сенсора")
+                        if model.settings.appleLogVideo, engine.openGateLogFrameRates.isEmpty {
+                            Text("На этой камере нет нативного Log Open Gate. Запись в этом режиме недоступна.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     } else {
                     Picker("Разрешение", selection: Binding(get: { model.settings.videoResolution }, set: { resolution in
                         model.updateSettings {
@@ -52,11 +58,19 @@ struct UnderwaterSettingsView: View {
                         Text("Стандартная").tag(VideoStabilization.standard)
                         Text("Cinematic").tag(VideoStabilization.cinematic)
                     }.disabled(model.settings.videoOpenGate)
-                    Toggle("Apple Log", isOn: model.binding(\.appleLogVideo))
+                    Toggle("Apple Log", isOn: Binding(get: { model.settings.appleLogVideo }, set: { enabled in
+                        let rates = enabled ? engine.openGateLogFrameRates : engine.openGateFrameRates
+                        model.updateSettings {
+                            $0.appleLogVideo = enabled
+                            if $0.videoOpenGate, !rates.isEmpty {
+                                $0.videoFPS = UnderwaterProfile.supportedFPS($0.videoFPS, available: rates)
+                            }
+                        }
+                    }))
                 } header: { Text("Видео") } footer: {
                     Text(model.settings.videoOpenGate
-                        ? "Open Gate использует нативный поток 4:3. Стабилизация выключена, чтобы сохранить весь кадр. Доступность зависит от объектива."
-                        : "LUT виден в видоискателе. В файл записывается оригинал в SDR или Apple Log.")
+                        ? "Стабилизация выключена, чтобы сохранить весь кадр. Доступность Apple Log и Log 2 зависит от камеры и частоты кадров."
+                        : "В SDR видоискатель показывает прямой поток камеры. В Apple Log виден Natural, а в файл пишется исходный Log.")
                 }
                 Section {
                     Picker("Формат", selection: model.binding(\.capturesRAW)) {

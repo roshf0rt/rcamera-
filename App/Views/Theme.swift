@@ -3,7 +3,7 @@ import SwiftUI
 
 enum Theme {
     #if RWATER
-    static let accent = Color(red: 1, green: 0.84, blue: 0.18)
+    static let accent = Color(red: 0.49, green: 0.90, blue: 0.83)
     #else
     static let accent = Color(red: 0.96, green: 0.94, blue: 0.36)
     #endif

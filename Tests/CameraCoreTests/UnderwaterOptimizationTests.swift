@@ -135,4 +135,24 @@ final class UnderwaterOptimizationTests: XCTestCase {
         XCTAssertTrue(needsPhysical(.photo, resolution: .mp24, formats: [photo, fortyEight]))
         XCTAssertFalse(needsPhysical(.photo, resolution: .mp24, formats: [photo, twentyFour]))
     }
+
+    func testOpenGateSelectsFullHeightLog2AndNegotiatesFrameRate() {
+        let sdr = FormatDescriptor(index: 0, width: 4032, height: 3024, maxFPS: 60)
+        let log2 = FormatDescriptor(index: 1, width: 4224, height: 3024, maxFPS: 30,
+            frameRateRanges: [24 ... 30], supportsAppleLog2: true)
+        let rawOnly = FormatDescriptor(index: 2, width: 4224, height: 3024, maxFPS: 120,
+            supportsAppleLog2: true, supportsVideoDataOutput: false)
+        let croppedLog = FormatDescriptor(index: 3, width: 4224, height: 2240, maxFPS: 120, supportsAppleLog: true)
+        XCTAssertEqual(UnderwaterProfile.openGateRates([sdr, log2, rawOnly, croppedLog], appleLog: true), [24, 25, 30])
+        XCTAssertEqual(UnderwaterProfile.openGateChoice([sdr, log2, rawOnly, croppedLog], fps: 60, appleLog: true),
+            VideoFormat(width: 4224, height: 3024, fps: 30, openGate: true))
+        XCTAssertNil(UnderwaterProfile.openGateChoice([sdr, rawOnly, croppedLog], fps: 30, appleLog: true))
+    }
+
+    func testZoomDragFollowsTheHorizontalAxisInLandscape() {
+        let travel = DeviceOrientation.landscapeLeft.rightwardTravel(dx: 4, dy: 145)
+        XCTAssertEqual(UnderwaterProfile.draggedZoom(from: 1, travel: travel), 2)
+        let opposite = DeviceOrientation.landscapeRight.rightwardTravel(dx: 4, dy: 145)
+        XCTAssertEqual(UnderwaterProfile.draggedZoom(from: 1, travel: opposite), 0.5)
+    }
 }

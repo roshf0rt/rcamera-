@@ -350,11 +350,16 @@ struct CaptureViewer: View {
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $current)
             .scrollIndicators(.hidden)
+            #if RWATER
+            .scrollDisabled(zoomed || grade != nil)
+            .ignoresSafeArea()
+            #else
             .scrollDisabled(zoomed || dragY > 0 || grade != nil || landscapeTurn != 0)
             .ignoresSafeArea()
             .offset(y: dragY)
             .scaleEffect(1 - 0.25 * progress)
             .simultaneousGesture(dismissDrag)
+            #endif
 
             if let record, landscapeTurn == 0 {
                 chrome(record)
@@ -364,7 +369,12 @@ struct CaptureViewer: View {
         }
         .onAppear { current = startID }
         .onChange(of: model.orientation.current) { landscapeDismissed = false }
-        .onChange(of: current) { grade = nil }
+        .onChange(of: current) {
+            grade = nil
+            #if RWATER
+            zoomed = false
+            #endif
+        }
         .onChange(of: model.captures.map(\.id)) { _, ids in
             if ids.isEmpty { close() }
         }
@@ -702,7 +712,8 @@ struct ZoomableImage: View {
                             height: lastOffset.height + value.translation.height
                         )
                     }
-                    .onEnded { _ in lastOffset = offset }
+                    .onEnded { _ in lastOffset = offset },
+                including: panGestureMask
             )
             .simultaneousGesture(
                 TapGesture(count: 2).onEnded {
@@ -717,6 +728,14 @@ struct ZoomableImage: View {
                     }
                 }
             )
+    }
+
+    private var panGestureMask: GestureMask {
+        #if RWATER
+        scale > 1.05 ? .all : .subviews
+        #else
+        .all
+        #endif
     }
 
     private func reset() {

@@ -1,5 +1,6 @@
 import AVFoundation
 import os
+import QuartzCore
 import CameraCore
 import Observation
 import UIKit
@@ -122,8 +123,22 @@ final class CameraEngine {
     #if RWATER
     private static let performance = OSSignposter(subsystem: "com.rcamera.rwater", category: "Camera")
     private(set) var openGateFrameRates: [Int] = []
+    private(set) var openGateLogFrameRates: [Int] = []
     private(set) var activePhotoResolution: PhotoResolution = .mp12
-    @ObservationIgnored private var lastOpenGateNotice = false
+    private(set) var usesNativePreview = true
+    @ObservationIgnored private var openGateLenses: Set<LensID> = []
+
+    var viewfinderLayer: CALayer { usesNativePreview ? controller.nativePreviewLayer : displayLayer }
+
+    var recordingBlockReason: String? {
+        guard mode == .video, settings.videoOpenGate, !isConfiguring, !isPreparing else { return nil }
+        if settings.appleLogVideo, !(activeVideoFormat.openGate && appleLogActive) {
+            return lens == .front ? "Log Open Gate доступен на задней камере при поддержке формата."
+                : "Этот объектив не даёт 10-битный Log Open Gate. Смените формат в настройках."
+        }
+        if !activeVideoFormat.openGate { return "На этой камере Open Gate недоступен." }
+        return nil
+    }
     @ObservationIgnored private var recordingWatchdog: Task<Void, Never>?
     @ObservationIgnored private var captureIntents = CaptureIntentQueue()
     @ObservationIgnored private var reconfigurationTask: Task<Void, Never>?
@@ -479,7 +494,11 @@ final class CameraEngine {
     /// The lens a zoom has reached: the longest one at or under it, with a little give so a pinch that hovers on a
     /// lens's own zoom does not swap back and forth. Nil when the current lens already fits.
     private func lensReached(by zoom: Double) -> LensID? {
+        #if RWATER
+        let lenses = Array(Set(zoomStops.map(\.lens))).filter { $0 != .front }
+        #else
         let lenses = focalLengths.keys.filter { $0 != .front }
+        #endif
         let factor: (LensID) -> Double = { self.zoomValue(ZoomStop(lens: $0, label: "")) }
         let current = factor(lens)
         #if RWATER
@@ -549,6 +568,12 @@ final class CameraEngine {
     func focus(atNormalized point: CGPoint) {
         #if RWATER
         guard manualFocus == nil else { return }
+        if usesNativePreview {
+            let layer = controller.nativePreviewLayer
+            let location = CGPoint(x: point.x * layer.bounds.width, y: point.y * layer.bounds.height)
+            controller.focus(at: layer.captureDevicePointConverted(fromLayerPoint: location), lockAfter: isAELocked)
+            return
+        }
         #endif
         guard let geometry = controller.hub.currentGeometry else { return }
         var x = point.x
@@ -592,6 +617,9 @@ final class CameraEngine {
             if phase == .videoRecording {
                 send(.stopRecordingTap)
             } else if phase == .idle {
+                #if RWATER
+                if let reason = recordingBlockReason { showNotice(reason); return }
+                #endif
                 send(.startRecordingTap)
             }
         }
@@ -718,7 +746,11 @@ final class CameraEngine {
     /// Apple Log depends only on the setting, mode and camera, never on the preset, so switching presets
     /// never rebuilds the session.
     private var wantsAppleLog: Bool {
+        #if RWATER
+        settings.appleLogVideo && mode == .video && (lens != .front || settings.videoOpenGate)
+        #else
         settings.appleLogVideo && mode == .video && lens != .front
+        #endif
     }
 
     private func reapplyIfAppleLogChanged() {
@@ -731,8 +763,10 @@ final class CameraEngine {
         appleLogRequested = wantsAppleLog
         #if RWATER
         let separateCameras = settings.separateCameras || manualFocus != nil
+        let preferLog2 = true
         #else
         let separateCameras = settings.separateCameras
+        let preferLog2 = settings.appleLog2
         #endif
         let config = CaptureSessionController.Config(
             lens: machine.configuration.lens,
@@ -740,7 +774,7 @@ final class CameraEngine {
             format: machine.configuration.format,
             stabilization: settings.videoStabilization,
             appleLog: appleLogRequested,
-            appleLog2: settings.appleLog2,
+            appleLog2: preferLog2,
             digitalZoom: digitalZoom,
             exposureBias: evBias,
             wantsRAW: settings.capturesRAW,
@@ -753,11 +787,10 @@ final class CameraEngine {
         let info = await controller.apply(config)
         activeVideoFormat = info.effectiveFormat ?? machine.configuration.format
         #if RWATER
-        if let effective = info.effectiveFormat, config.format.openGate, !effective.openGate {
-            if !lastOpenGateNotice { showNotice("Open Gate недоступен на этом объективе. Используется 16:9.") }
-            lastOpenGateNotice = true
-        } else if info.effectiveFormat != nil {
-            lastOpenGateNotice = false
+        usesNativePreview = info.usesNativePreview
+        if let configuredLens = info.configuredLens, configuredLens != lens, lens == config.lens {
+            machine.confirmRearLens(configuredLens)
+            digitalZoom = 1
         }
         if let effective = info.effectiveFormat, !config.format.openGate, effective != config.format, info.budgetFallback == nil {
             showNotice("Using \(Self.describe(effective)) on this camera.")
@@ -774,6 +807,8 @@ final class CameraEngine {
         #if RWATER
         availablePhotoResolutions = [.mp12] + (info.supports24MP ? [.mp24] : []) + (info.supports48MP ? [.mp48] : [])
         openGateFrameRates = info.openGateFrameRates
+        openGateLogFrameRates = info.openGateLogFrameRates
+        openGateLenses = info.openGateLenses
         if mode == .photo {
             activePhotoResolution = info.photoResolution
             if !settings.capturesRAW, activePhotoResolution != settings.photoResolution {
@@ -793,9 +828,9 @@ final class CameraEngine {
         syncExposure()
         // Apple Log asked for, but the selected camera/format cannot deliver it: say so once.
         #if RWATER
-        if appleLogRequested, !info.appleLogActive, info.budgetFallback == nil {
+        if appleLogRequested, !config.format.openGate, !info.appleLogActive, info.budgetFallback == nil {
             let note = "Apple Log недоступен на этой камере при \(Self.describe(activeVideoFormat)). Записывается SDR без LUT."
-            if lastLogNote != note { message = note }
+            if lastLogNote != note { showNotice(note) }
             lastLogNote = note
         } else { lastLogNote = nil }
         #else
@@ -809,10 +844,11 @@ final class CameraEngine {
         #endif
         if let fallback = info.budgetFallback {
             let load = info.budgetCost.map { " (load \(String(format: "%.2f", $0)), the limit is 1)" } ?? ""
-            message = "\(Self.describe(config.format)) is more than the camera can run here\(load), so \(Self.describe(fallback)) is used."
             #if RWATER
+            showNotice("Камера использует \(Self.describe(fallback)).")
             if !config.format.openGate { onFormatFallback?(fallback) }
             #else
+            message = "\(Self.describe(config.format)) is more than the camera can run here\(load), so \(Self.describe(fallback)) is used."
             onFormatFallback?(fallback)
             #endif
         }
@@ -868,12 +904,21 @@ final class CameraEngine {
 
     private func refreshStops() {
         if lens == .front {
+            #if RWATER
+            zoomStops = [ZoomStop(lens: .front, label: "1")]
+            zoomFactor = digitalZoom
+            updateZoomReading()
+            #else
             zoomStops = []
             zoomReading = ZoomStop.Reading(stop: nil, live: nil)
+            #endif
             return
         }
         #if RWATER
-        zoomStops = ZoomStop.photoStops(focalLengths: focalLengths, digital: .x2, normalize: false)
+        let stops = ZoomStop.photoStops(focalLengths: focalLengths, digital: .x2, normalize: false)
+        zoomStops = mode == .video && activeVideoFormat.openGate && isSingleCamera && !openGateLenses.isEmpty
+            ? stops.filter { openGateLenses.contains($0.lens) }
+            : stops
         #else
         zoomStops = mode == .photo
             ? ZoomStop.photoStops(focalLengths: focalLengths, digital: settings.digitalZoomStop)
@@ -901,19 +946,26 @@ final class CameraEngine {
         // Photo and Log can change source encoding. Never mix a look for the old encoding into new frames.
         let crossfade = false
         let aspect: AspectOption? = mode == .photo ? settings.aspect : (activeVideoFormat.openGate ? nil : .ratio16x9)
+        let nativePreview = usesNativePreview
         #else
         let crossfade = true
         let aspect: AspectOption? = mode == .photo ? settings.aspect : .ratio16x9
+        let nativePreview = false
         #endif
         controller.hub.configure(
             look: look,
             logLook: mode == .video ? logLook : nil,
             aspect: aspect,
             mirror: mirrorsOutput,
-            crossfade: crossfade
+            crossfade: crossfade,
+            nativePreview: nativePreview
         )
         // 4K at 120 fps cannot be graded twice per frame, so the viewfinder runs at 30 while recording is whole.
+        #if RWATER
+        controller.hub.setPreviewRate(mode == .video && appleLogActive && activeVideoFormat.openGate ? 24 : 0)
+        #else
         controller.hub.setPreviewRate(mode == .video && settings.videoFPS > FormatChooser.highFrameRate ? 30 : 0)
+        #endif
     }
 
     // MARK: Photo

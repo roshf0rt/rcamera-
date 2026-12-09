@@ -75,6 +75,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var lastPreviewTime = CMTime.invalid
     private var aspect: AspectOption? = .ratio4x3
     private var mirror = false
+    private var nativePreview = false
     private weak var recordOutput: AVCaptureOutput?
     private var geometry: Geometry?
     private var pending: PendingRecording?
@@ -96,7 +97,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     /// `logLook` grades 10-bit Apple Log frames; everything else uses `look`.
     /// A change of LUT crossfades over `fadeDuration`, so switching presets feels smooth rather than abrupt.
-    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption?, mirror: Bool, crossfade: Bool = true) {
+    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption?, mirror: Bool, crossfade: Bool = true, nativePreview: Bool = false) {
         lock.lock()
         let lutChanged = look.lutIdentity != self.look.lutIdentity
             || logLook?.lutIdentity != self.logLook?.lutIdentity
@@ -108,6 +109,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         self.logLook = logLook
         self.aspect = aspect
         self.mirror = mirror
+        self.nativePreview = nativePreview
         lock.unlock()
     }
 
@@ -290,7 +292,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                 previousMix = remaining * remaining
             }
         }
-        let aspect = aspect, mirror = mirror
+        let aspect = aspect, mirror = mirror, nativePreview = nativePreview
         let separateRecordStream = recordOutput != nil
         let isRecordStream = separateRecordStream && output === recordOutput
         let wantsRecording = recorder != nil || pending != nil
@@ -359,6 +361,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
 
         #if RWATER
+        if nativePreview {
+            lock.lock()
+            deliveredFrames += 1
+            lock.unlock()
+            return
+        }
         // Never queue stale preview frames or spend GPU time grading them. Independent recording above
         // still receives every camera frame, even when the display is temporarily busy.
         let renderer = displayLayer.sampleBufferRenderer
@@ -485,6 +493,13 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
         if recorder == nil, let pending {
             if CMTimeCompare(time, pending.requestTime) < 0 { return }
+            #if RWATER
+            // A buffer from the previous configuration can still be queued at a format switch.
+            if pending.keepsLog {
+                guard Self.isTenBit(buffer) else { return }
+                if #available(iOS 17.2, *), !CVBufferHasAttachment(buffer, kCVImageBufferLogTransferFunctionKey) { return }
+            }
+            #endif
             do {
                 recorder = try VideoRecorder(
                     url: pending.url,
