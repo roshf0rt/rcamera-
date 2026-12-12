@@ -26,6 +26,9 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     public var evPushPull: Double
     public var aspect: AspectOption
     public var hasRAW: Bool
+    /// External RAW keeps its original format and stays in the library until removed.
+    public var importedRAWExtension: String?
+    public var photoEditingAspect: AspectOption? { importedRAWExtension == nil ? aspect : nil }
     public var placeName: String?
     public var isFavorite: Bool
     /// EV offset that makes a developed RAW match the camera's own processed image in brightness.
@@ -98,7 +101,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
-        case texture, crossover
+        case texture, crossover, importedRAWExtension
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -110,6 +113,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(evPushPull, forKey: .evPushPull)
         try c.encode(aspect, forKey: .aspect)
         try c.encode(hasRAW, forKey: .hasRAW)
+        try c.encodeIfPresent(importedRAWExtension, forKey: .importedRAWExtension)
         try c.encodeIfPresent(placeName, forKey: .placeName)
         try c.encode(isFavorite, forKey: .isFavorite)
         try c.encode(rawExposureOffset, forKey: .rawExposureOffset)
@@ -134,6 +138,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         evPushPull = (try? c.decode(Double.self, forKey: .evPushPull)) ?? 0
         aspect = (try? c.decode(AspectOption.self, forKey: .aspect)) ?? .ratio4x3
         hasRAW = (try? c.decode(Bool.self, forKey: .hasRAW)) ?? false
+        importedRAWExtension = try? c.decode(String.self, forKey: .importedRAWExtension)
         placeName = try? c.decode(String?.self, forKey: .placeName)
         isFavorite = (try? c.decode(Bool.self, forKey: .isFavorite)) ?? false
         rawExposureOffset = (try? c.decode(Double.self, forKey: .rawExposureOffset)) ?? 0
@@ -276,7 +281,17 @@ public final class CaptureStore {
     }
 
     public func url(_ file: CaptureFile, for id: UUID) -> URL {
-        folder(for: id).appendingPathComponent(file.rawValue)
+        if file == .rawDNG, let record = record(id: id) { return url(file, for: record) }
+        return folder(for: id).appendingPathComponent(file.rawValue)
+    }
+
+    public func url(_ file: CaptureFile, for record: CaptureRecord) -> URL {
+        var name = file.rawValue
+        if file == .rawDNG, let ext = record.importedRAWExtension, !ext.isEmpty,
+           ext.utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) }) {
+            name = "original.\(ext)"
+        }
+        return folder(for: record.id).appendingPathComponent(name)
     }
 
     public func fileExists(_ file: CaptureFile, for id: UUID) -> Bool {
@@ -294,9 +309,14 @@ public final class CaptureStore {
     }
 
     public func add(_ record: CaptureRecord) throws {
+        let previous = records
         records.insert(record, at: 0)
         records.sort { $0.date > $1.date }
-        try saveIndex()
+        do { try saveIndex() }
+        catch {
+            records = previous
+            throw error
+        }
     }
 
     public func update(_ record: CaptureRecord) throws {
@@ -317,7 +337,7 @@ public final class CaptureStore {
     @discardableResult
     public func purgeExpiredRAW(now: Date = Date()) throws -> [UUID] {
         var purged: [UUID] = []
-        for index in records.indices where records[index].hasRAW {
+        for index in records.indices where records[index].hasRAW && records[index].importedRAWExtension == nil {
             if daysUntilRAWExpires(records[index], now: now) <= 0 {
                 let url = self.url(.rawDNG, for: records[index].id)
                 if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }

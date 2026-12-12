@@ -217,6 +217,26 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertTrue(store.rawFiles().isEmpty)
     }
 
+    func testImportedRAWRetainsItsExtensionAndSurvivesExpiry() throws {
+        let (store, directory) = try makeStore()
+        var record = CaptureRecord(date: Date(timeIntervalSinceNow: -40 * 86_400), kind: .photo, presetID: "original", hasRAW: true)
+        record.importedRAWExtension = "nef"
+        try store.write(Data([2]), as: .original, for: record.id)
+        let rawURL = store.url(.rawDNG, for: record)
+        try Data([1, 2, 3]).write(to: rawURL)
+        try store.add(record)
+
+        let reopened = try CaptureStore(directory: directory)
+        XCTAssertEqual(reopened.url(.rawDNG, for: record.id), rawURL)
+        XCTAssertEqual(rawURL.lastPathComponent, "original.nef")
+        XCTAssertNil(reopened.record(id: record.id)?.photoEditingAspect)
+        XCTAssertTrue(try reopened.purgeExpiredRAW().isEmpty)
+        XCTAssertEqual(reopened.rawFiles().first?.bytes, 3)
+        XCTAssertEqual(try reopened.removeRAW(ids: [record.id]), 3)
+        XCTAssertFalse(reopened.fileExists(.rawDNG, for: record.id))
+        XCTAssertTrue(reopened.fileExists(.original, for: record.id))
+    }
+
     func testLogVideoFlagSurvivesAReloadAndOldRecordsAreNotLog() throws {
         let record = CaptureRecord(kind: .video, presetID: "preset-1", logVideo: true)
         let decoded = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))

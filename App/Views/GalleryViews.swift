@@ -1,6 +1,8 @@
 import AVKit
 import CameraCore
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension CaptureRecord {
     /// Everything Redevelop can change about a capture's picture. Views reload the picture when it changes, so a
@@ -69,6 +71,11 @@ struct GalleryView: View {
     @State private var isSelecting = false
     @State private var picked: Set<UUID> = []
     @State private var confirmDeletePicked = false
+    @State private var pickingRAWFile = false
+    @State private var pickingRAWPhoto = false
+    @State private var rawPhoto: PhotosPickerItem?
+    @State private var importingRAW = false
+    @State private var rawImportError: String?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 3), count: 3)
 
@@ -88,6 +95,47 @@ struct GalleryView: View {
         }
         .presentationBackground(.clear)
         .preferredColorScheme(.dark)
+        .fileImporter(isPresented: $pickingRAWFile, allowedContentTypes: [.rawImage]) { result in
+            Task {
+                await importRAW {
+                    let url = try result.get()
+                    return try await Task.detached(priority: .userInitiated) {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        return try Data(contentsOf: url)
+                    }.value
+                }
+            }
+        }
+        .photosPicker(isPresented: $pickingRAWPhoto, selection: $rawPhoto, matching: .images, preferredItemEncoding: .current)
+        .onChange(of: rawPhoto) { _, item in
+            guard let item else { return }
+            rawPhoto = nil
+            Task {
+                await importRAW {
+                    guard let photo = try await item.loadTransferable(type: RAWPhotoTransfer.self) else {
+                        throw RAWPhotoImportError.unavailableInPhotos
+                    }
+                    return photo.data
+                }
+            }
+        }
+        .alert("Import RAW", isPresented: Binding(get: { rawImportError != nil }, set: { if !$0 { rawImportError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(rawImportError ?? "") }
+    }
+
+    private func importRAW(_ load: () async throws -> Data) async {
+        guard !importingRAW else { return }
+        importingRAW = true
+        defer { importingRAW = false }
+        do {
+            let data = try await load()
+            let id = try await model.importRAWPhoto(data)
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) { selection = id }
+        } catch {
+            rawImportError = error.localizedDescription
+        }
     }
 
     /// Dragging down from the top of the grid (or anywhere when it is empty) slides the library away.
@@ -221,6 +269,9 @@ struct GalleryView: View {
                         Button("Select") { isSelecting = true }
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if !isSelecting { rawImportMenu }
+                }
                 ToolbarItemGroup(placement: .bottomBar) {
                     if isSelecting {
                         ShareLink(items: pickedRecords.map { model.shareURL(for: $0) }) {
@@ -239,6 +290,18 @@ struct GalleryView: View {
                 }
             }
         }
+    }
+
+    private var rawImportMenu: some View {
+        Menu {
+            Button { pickingRAWFile = true } label: { Label("From Files", systemImage: "folder") }
+            Button { pickingRAWPhoto = true } label: { Label("From Photos", systemImage: "photo.on.rectangle") }
+        } label: {
+            if importingRAW { ProgressView() }
+            else { Image(systemName: "plus") }
+        }
+        .accessibilityLabel("Import RAW")
+        .disabled(importingRAW)
     }
 
     private var pickedRecords: [CaptureRecord] { model.captures.filter { picked.contains($0.id) } }

@@ -253,8 +253,10 @@ final class AppModel {
         pushLooks()
     }
 
+    static let importedOriginalPreset = Preset(id: "rcamera-import-original", name: "Original", accentIndex: 0)
+
     func preset(id: String) -> Preset? {
-        presets.first { $0.id == id }
+        id == Self.importedOriginalPreset.id ? Self.importedOriginalPreset : presets.first { $0.id == id }
     }
 
     func hasLUT(_ presetID: String, slot: LUTSlot) -> Bool {
@@ -315,6 +317,7 @@ final class AppModel {
     /// Apple Log → Rec.709 conversion followed by the video LUT, so the camera can stay in Apple Log for
     /// every preset (as Lampa does with its `neutral_appleLog`).
     func baseLook(for preset: Preset, slot: LUTSlot = .photo) async -> FilmLook {
+        if preset.id == Self.importedOriginalPreset.id { return .identity }
         // ARRI mixes two bundled LUTs, so its look depends on the Crossover slider as well.
         let usesArriPair = preset.id == ArriLook.presetID && !presetLibrary.hasAnyLUT(for: preset.id)
         let crossover = preset.adjustments.crossover
@@ -472,6 +475,37 @@ final class AppModel {
     func delete(_ record: CaptureRecord) {
         try? captureStore.remove(id: record.id)
         captures = captureStore.records
+    }
+
+    func importRAWPhoto(_ data: Data) async throws -> UUID {
+        let result = await Task.detached(priority: .userInitiated) { PhotoPipeline.importRAW(data) }.value
+        guard let result else {
+            throw RAWPhotoImportError.unsupported
+        }
+        var record = CaptureRecord(kind: .photo, presetID: Self.importedOriginalPreset.id, hasRAW: true,
+                                   grainLevel: .off, halationLevel: .off)
+        record.importedRAWExtension = result.fileExtension
+        let folder = captureStore.folder(for: record.id)
+        let rawURL = captureStore.url(.rawDNG, for: record)
+        let originalURL = captureStore.url(.original, for: record)
+        let processedURL = captureStore.url(.processed, for: record)
+        let thumbnailURL = captureStore.url(.thumbnail, for: record)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try data.write(to: rawURL, options: .atomic)
+                try result.preview.heic.write(to: originalURL, options: .atomic)
+                do { try FileManager.default.linkItem(at: originalURL, to: processedURL) }
+                catch { try result.preview.heic.write(to: processedURL, options: .atomic) }
+                try result.preview.thumbnail.write(to: thumbnailURL, options: .atomic)
+            }.value
+            try captureStore.add(record)
+            captures = captureStore.records
+            return record.id
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
     }
 
     private func ingest(photo: CameraEngine.PhotoResult) {
@@ -659,8 +693,10 @@ final class AppModel {
     }
 
     /// The RAW while it is kept, otherwise the camera's original image. Reads files; call off the main thread when possible.
-    nonisolated static func redevelopSource(raw rawURL: URL, original originalURL: URL, hasRAW: Bool, exposureOffset: Double) -> PhotoPipeline.Source? {
-        if hasRAW, let raw = try? Data(contentsOf: rawURL) { return .raw(raw, exposureOffset: exposureOffset) }
+    nonisolated static func redevelopSource(raw rawURL: URL, original originalURL: URL, hasRAW: Bool, exposureOffset: Double, imported: Bool) -> PhotoPipeline.Source? {
+        if hasRAW, let raw = try? Data(contentsOf: rawURL) {
+            return imported ? .importedRAW(raw) : .raw(raw, exposureOffset: exposureOffset)
+        }
         if let original = try? Data(contentsOf: originalURL) { return .original(original) }
         return nil
     }
@@ -670,8 +706,9 @@ final class AppModel {
         let originalURL = captureStore.url(.original, for: record.id)
         let hasRAW = record.hasRAW
         let offset = record.rawExposureOffset
+        let imported = record.importedRAWExtension != nil
         return await Task.detached(priority: .userInitiated) {
-            Self.redevelopSource(raw: rawURL, original: originalURL, hasRAW: hasRAW, exposureOffset: offset)
+            Self.redevelopSource(raw: rawURL, original: originalURL, hasRAW: hasRAW, exposureOffset: offset, imported: imported)
         }.value
     }
 
@@ -689,7 +726,7 @@ final class AppModel {
         else { return false }
         let crossover = presetID == ArriLook.presetID ? crossover : nil
         let look = await photoLook(for: preset, texture: texture, crossover: crossover, shadowLift: shadowLift)
-        let aspect = record.aspect
+        let aspect = record.photoEditingAspect
         let mirror = record.mirrored
         let orientation = record.orientation
 

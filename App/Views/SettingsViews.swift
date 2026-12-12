@@ -139,7 +139,7 @@ struct SettingsView: View {
 
                 Section {} footer: {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("RAW files are kept for \(CaptureStore.rawRetentionDays) days so you can redevelop photos, then deleted. The processed photo stays.")
+                        Text("Camera RAW files are kept for \(CaptureStore.rawRetentionDays) days. Imported RAW files stay until you remove them.")
                         Text("RCamera \(Self.version)").font(.system(size: 12, design: .monospaced))
                     }
                 }
@@ -184,7 +184,7 @@ struct RAWStorageView: View {
                 Button("Delete all RAW", role: .destructive) { confirmClear = true }
                     .disabled(files.isEmpty)
             } footer: {
-                Text("RAW is kept for \(CaptureStore.rawRetentionDays) days. Deleting it keeps the photos; they can still be redeveloped from the camera image.")
+                Text("Camera RAW expires after \(CaptureStore.rawRetentionDays) days. Imported RAW stays until removed. Deleting RAW keeps the rendered photo.")
             }
             if !files.isEmpty {
                 Section("Files") {
@@ -198,7 +198,7 @@ struct RAWStorageView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(CaptureViewer.dateText(file.date))
                                 if let record = model.captures.first(where: { $0.id == file.id }) {
-                                    Text("\(max(model.daysUntilRAWExpires(record), 0)) days left")
+                                    Text(record.importedRAWExtension == nil ? "\(max(model.daysUntilRAWExpires(record), 0)) days left" : "Imported original")
                                         .font(.system(size: 12))
                                         .foregroundStyle(Theme.secondaryText)
                                 }

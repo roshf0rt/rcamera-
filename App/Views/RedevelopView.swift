@@ -41,6 +41,9 @@ struct RedevelopView: View {
     @State private var baseScale: Float = 0.35
 
     private var record: CaptureRecord? { model.captures.first { $0.id == recordID } }
+    private var editingPresets: [Preset] {
+        record?.importedRAWExtension == nil ? model.visiblePresets : [AppModel.importedOriginalPreset] + model.visiblePresets
+    }
 
     private var hasChanges: Bool {
         guard let record else { return false }
@@ -292,7 +295,7 @@ struct RedevelopView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    ForEach(model.visiblePresets) { preset in
+                    ForEach(editingPresets) { preset in
                         PresetCard(preset: preset, isSelected: preset.id == presetID, thumbnail: thumbnails[preset.id]) {
                             presetID = preset.id
                         }
@@ -350,7 +353,7 @@ struct RedevelopView: View {
         if base == nil || baseEV != pushPull || baseScale != scale {
             if base != nil { try? await Task.sleep(for: .milliseconds(120)) }
             if Task.isCancelled { return }
-            let value = pushPull, aspect = record.aspect, mirror = record.mirrored
+            let value = pushPull, aspect = record.photoEditingAspect, mirror = record.mirrored
             let decoded = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.previewBase(source: source, pushPull: value, aspect: aspect, mirror: mirror, scale: scale)
             }.value
@@ -410,12 +413,12 @@ struct RedevelopView: View {
     /// This photo, small, in every preset: the most honest way to compare looks.
     private func renderThumbnails() async {
         guard let source, let record, thumbnails.isEmpty else { return }
-        let aspect = record.aspect, mirror = record.mirrored
+        let aspect = record.photoEditingAspect, mirror = record.mirrored
         let small = await Task.detached(priority: .utility) {
             PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: aspect, mirror: mirror, scale: 0.08)
         }.value
         guard let small else { return }
-        for preset in model.visiblePresets {
+        for preset in editingPresets {
             if Task.isCancelled { return }
             let look = await model.baseLook(for: preset).with(grain: false, halation: true)
             if let image = await Task.detached(priority: .utility, operation: { PhotoPipeline.gradePreview(small, look: look) }).value {

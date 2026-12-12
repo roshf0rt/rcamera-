@@ -2,6 +2,7 @@ import AVFoundation
 import CameraCore
 import CoreImage
 import ImageIO
+import UniformTypeIdentifiers
 import UIKit
 
 /// Turns captured photo data into the final image: choose a source, crop, apply the preset look, encode.
@@ -26,13 +27,13 @@ enum PhotoPipeline {
     }
 
     /// `scale` below 1 develops RAW at reduced size, which keeps interactive previews fast.
-    private static func rawImage(_ data: Data, exposure: Double, scale: Float = 1) -> CIImage? {
+    private static func rawImage(_ data: Data, exposure: Double, scale: Float = 1, imported: Bool = false) -> CIImage? {
         guard let filter = CIRAWFilter(imageData: data, identifierHint: nil) else { return nil }
         filter.exposure = Float(exposure)
         if scale < 1 { filter.scaleFactor = scale }
         guard let output = filter.outputImage else { return nil }
         // The app is portrait-only, so a landscape RAW still needs its rotation applied.
-        return output.extent.width > output.extent.height ? output.oriented(.right) : output
+        return !imported && output.extent.width > output.extent.height ? output.oriented(.right) : output
     }
 
     /// Average linear brightness over the whole frame.
@@ -62,9 +63,10 @@ enum PhotoPipeline {
         return min(max(log2(processedLuma / rawLuma), -3), 2)
     }
 
-    static func finish(_ image: CIImage, look: FilmLook, aspect: AspectOption, mirror: Bool) -> CIImage {
+    static func finish(_ image: CIImage, look: FilmLook, aspect: AspectOption?, mirror: Bool) -> CIImage {
         let extent = image.extent.integral
-        let crop = aspect.cropRect(sourceWidth: Int(extent.width), sourceHeight: Int(extent.height))
+        let crop = aspect?.cropRect(sourceWidth: Int(extent.width), sourceHeight: Int(extent.height))
+            ?? CropRect(x: 0, y: 0, width: Int(extent.width), height: Int(extent.height))
         let rect = CGRect(
             x: extent.minX + CGFloat(crop.x),
             y: extent.minY + CGFloat(crop.y),
@@ -143,7 +145,27 @@ enum PhotoPipeline {
     /// What a redevelop starts from: the RAW when it is still kept, otherwise the camera's own image.
     enum Source: @unchecked Sendable {
         case raw(Data, exposureOffset: Double)
+        case importedRAW(Data)
         case original(Data)
+    }
+
+    static func importRAW(_ data: Data) -> (fileExtension: String, preview: Developed)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let identifier = CGImageSourceGetType(source), let type = UTType(identifier as String),
+              type.conforms(to: .rawImage), let image = rawImage(data, exposure: 0, imported: true),
+              !image.extent.isEmpty, !image.extent.isInfinite,
+              let preview = encode(image.settingProperties(normalizedProperties(image)), rawExposureOffset: 0) else { return nil }
+        return (type.preferredFilenameExtension?.lowercased() ?? "raw", preview)
+    }
+
+    private static func normalizedProperties(_ image: CIImage) -> [String: Any] {
+        var properties = image.properties
+        properties[kCGImagePropertyOrientation as String] = 1
+        if var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+            tiff[kCGImagePropertyTIFFOrientation as String] = 1
+            properties[kCGImagePropertyTIFFDictionary as String] = tiff
+        }
+        return properties
     }
 
     /// `scale` below 1 renders smaller, for interactive previews.
@@ -151,6 +173,8 @@ enum PhotoPipeline {
         switch source {
         case let .raw(data, offset):
             return rawImage(data, exposure: offset + pushPull, scale: scale)
+        case let .importedRAW(data):
+            return rawImage(data, exposure: pushPull, scale: scale, imported: true)
         case let .original(data):
             guard var image = processedImage(data) else { return nil }
             if scale < 1 {
@@ -168,7 +192,7 @@ enum PhotoPipeline {
         source: Source,
         look: FilmLook,
         pushPull: Double,
-        aspect: AspectOption,
+        aspect: AspectOption?,
         mirror: Bool,
         frame: FrameStyle = .off,
         label: String = "",
@@ -179,7 +203,9 @@ enum PhotoPipeline {
         let offset: Double
         if case let .raw(_, value) = source { offset = value } else { offset = 0 }
         let finished = turned(finish(base, look: look, aspect: aspect, mirror: mirror), orientation)
-        return encode(framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex), rawExposureOffset: offset)
+        var framed = framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex)
+        if aspect == nil { framed = framed.settingProperties(normalizedProperties(base)) }
+        return encode(framed, rawExposureOffset: offset)
     }
 
     /// Draws a pattern in translucent white over the whole frame. The photo is drawn on top and hides the middle.
@@ -287,7 +313,7 @@ enum PhotoPipeline {
 
     /// The source developed, cropped and mirrored at reduced size, as an sRGB buffer. Decoding is the slow
     /// part, so the Redevelop screen keeps this and only re-grades it when the preset or effects change.
-    static func previewBase(source: Source, pushPull: Double, aspect: AspectOption, mirror: Bool, scale: Float) -> CVPixelBuffer? {
+    static func previewBase(source: Source, pushPull: Double, aspect: AspectOption?, mirror: Bool, scale: Float) -> CVPixelBuffer? {
         guard let base = baseImage(source, pushPull: pushPull, scale: scale) else { return nil }
         // Only whole pixels: a scaled image ends on a fraction, and a row the picture covers in part would show as a line.
         let whole = base.extent
@@ -295,7 +321,8 @@ enum PhotoPipeline {
             x: ceil(whole.minX), y: ceil(whole.minY),
             width: floor(whole.maxX) - ceil(whole.minX), height: floor(whole.maxY) - ceil(whole.minY)
         )
-        let crop = aspect.cropRect(sourceWidth: Int(extent.width), sourceHeight: Int(extent.height))
+        let crop = aspect?.cropRect(sourceWidth: Int(extent.width), sourceHeight: Int(extent.height))
+            ?? CropRect(x: 0, y: 0, width: Int(extent.width) & ~1, height: Int(extent.height) & ~1)
         let rect = CGRect(x: extent.minX + CGFloat(crop.x), y: extent.minY + CGFloat(crop.y), width: CGFloat(crop.width), height: CGFloat(crop.height))
         var image = base.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
         if mirror {
