@@ -292,6 +292,7 @@ public final class PresetLibrary {
         look.filmStrength = wanted.filmStrength
         look.curve = wanted.curve
         look.highlightCurve = wanted.highlightCurve
+        look.editor = wanted.editor
         look.dynamicRange = wanted.dynamicRange
         look.crossover = wanted.crossover
         result.adjustments = look
@@ -318,6 +319,7 @@ public final class PresetLibrary {
     public func addCustom(copying source: Preset?, name: String = "New Preset", accentIndex: Int? = nil) throws -> Preset {
         let id = PresetCatalog.customPrefix + UUID().uuidString.lowercased()
         var preset = source ?? Preset(id: id, name: name, accentIndex: accentIndex ?? 0)
+        if source?.id == ArriLook.presetID { preset.adjustments.arriPair = true }
         preset.id = id
         preset.name = name
         if let accentIndex { preset.accentIndex = accentIndex }

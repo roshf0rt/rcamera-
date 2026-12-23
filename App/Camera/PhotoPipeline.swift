@@ -187,11 +187,29 @@ enum PhotoPipeline {
         }
     }
 
+    /// Same rotation and top-left normalized framing in the preview and full-size export.
+    private static func editedGeometry(_ image: CIImage, crop: PhotoCrop) -> CIImage {
+        guard crop != PhotoCrop() else { return image }
+        let rotated: CIImage
+        switch crop.clockwise & 3 {
+        case 1: rotated = image.oriented(.right)
+        case 2: rotated = image.oriented(.down)
+        case 3: rotated = image.oriented(.left)
+        default: rotated = image
+        }
+        let extent = rotated.extent
+        let box = crop.rect(width: Int(extent.width), height: Int(extent.height))
+        let rect = CGRect(x: extent.minX + CGFloat(box.x), y: extent.maxY - CGFloat(box.y + box.height),
+                          width: CGFloat(box.width), height: CGFloat(box.height))
+        return rotated.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
+
     /// Re-renders a stored capture with another preset and push/pull.
     static func redevelop(
         source: Source,
         look: FilmLook,
         pushPull: Double,
+        crop: PhotoCrop = PhotoCrop(),
         aspect: AspectOption?,
         mirror: Bool,
         frame: FrameStyle = .off,
@@ -202,7 +220,7 @@ enum PhotoPipeline {
         guard let base = baseImage(source, pushPull: pushPull, scale: 1) else { return nil }
         let offset: Double
         if case let .raw(_, value) = source { offset = value } else { offset = 0 }
-        let finished = turned(finish(base, look: look, aspect: aspect, mirror: mirror), orientation)
+        let finished = editedGeometry(turned(finish(base, look: look, aspect: aspect, mirror: mirror), orientation), crop: crop)
         var framed = framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex)
         if aspect == nil { framed = framed.settingProperties(normalizedProperties(base)) }
         return encode(framed, rawExposureOffset: offset)
@@ -365,13 +383,15 @@ enum PhotoPipeline {
     }
 
     /// Grades a preview base with a look. A few milliseconds on the GPU.
-    static func gradePreview(_ base: CVPixelBuffer, look: FilmLook) -> UIImage? {
+    static func gradePreview(_ base: CVPixelBuffer, look: FilmLook, orientation: DeviceOrientation = .portrait,
+                             crop: PhotoCrop = PhotoCrop()) -> UIImage? {
         let width = CVPixelBufferGetWidth(base), height = CVPixelBufferGetHeight(base)
         guard let grader = MetalGrader.shared,
               let output = MetalGrader.makePixelBuffer(width: width, height: height),
               grader.grade(source: base, crop: CropRect(x: 0, y: 0, width: width, height: height), mirror: false, look: look, into: output, cachedMasks: false)
         else { return nil }
-        let image = CIImage(cvPixelBuffer: output, options: [.colorSpace: sRGB])
+        let graded = CIImage(cvPixelBuffer: output, options: [.colorSpace: sRGB])
+        let image = editedGeometry(turned(graded, orientation), crop: crop)
         guard let cgImage = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: sRGB) else { return nil }
         return UIImage(cgImage: cgImage)
     }

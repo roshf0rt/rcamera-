@@ -130,10 +130,11 @@ struct PresetEditorView: View {
         ScrollView {
             VStack(spacing: 10) {
                 highlightControls
+                gradeControls
                 grid {
                     continuousTile("LUT strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength) { String(format: "%.0f%%", $0 * 100) }
                     continuousTile("Saturation", value: $adjustments.saturation, range: 0 ... 2, reset: LookAdjustments.neutral.saturation) { String(format: "%.2f×", $0) }
-                    if presetID == ArriLook.presetID { crossoverTile }
+
                 }
                 cardSection
                     .padding(.top, 6)
@@ -163,6 +164,7 @@ struct PresetEditorView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 highlightControls
+                gradeControls
                 emulation
             }
             .padding(.horizontal, 16)
@@ -268,7 +270,7 @@ struct PresetEditorView: View {
 
     /// ARRI mixes two LUTs by the Crossover slider, so the preview needs the LUT for the slider's current value.
     private func reloadCrossover() async {
-        guard presetID == ArriLook.presetID, loaded, var preset = model.preset(id: presetID) else { return }
+        guard current.hasCrossover, loaded, var preset = model.preset(id: presetID) else { return }
         try? await Task.sleep(for: .milliseconds(60))
         guard !Task.isCancelled else { return }
         preset.adjustments.crossover = adjustments.crossover
@@ -345,7 +347,9 @@ struct PresetEditorView: View {
             Button("Reset") {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                     if isCustom {
+                        let pair = adjustments.arriPair
                         adjustments = .neutral
+                        adjustments.arriPair = pair
                     } else {
                         model.resetPreset(id: presetID)
                         if let fresh = model.preset(id: presetID) {
@@ -365,6 +369,24 @@ struct PresetEditorView: View {
             .buttonStyle(PressableStyle())
         }
         .padding(.horizontal, 16)
+    }
+
+    private var gradeControls: some View {
+        section("Light & Color") {
+            grid {
+                continuousTile("S-Curve", value: $adjustments.editor.contrast, range: -1...1, reset: 0) { String(format: "%+.2f", $0) }
+                continuousTile("Pivot", value: $adjustments.editor.pivot, range: 0.05...0.95, reset: 0.5) { String(format: "%.2f", $0) }
+                continuousTile("Shadows", value: $adjustments.editor.shadows, range: -1...1, reset: 0) { String(format: "%+.2f", $0) }
+                continuousTile("Highlights", value: $adjustments.editor.highlights, range: -1...1, reset: 0) { String(format: "%+.2f", $0) }
+                continuousTile("Black Point", value: $adjustments.editor.blackPoint, range: -1...1, reset: 0) { String(format: "%+.2f", $0) }
+                continuousTile("Color Variance", value: $adjustments.editor.variance, range: -1...1, reset: 0) { String(format: "%+.0f", $0 * 100) }
+                continuousTile("Output chroma", value: $adjustments.editor.saturation, range: 0...2, reset: 1) { String(format: "%.0f%%", $0 * 100) }
+                if current.hasCrossover && !model.hasAnyLUT(presetID) { crossoverTile }
+            }
+            Toggle("B&W", isOn: $adjustments.editor.monochrome)
+                .tint(Theme.accent)
+                .onChange(of: adjustments.editor.monochrome) { _, _ in save() }
+        }
     }
 
     private var highlightControls: some View {

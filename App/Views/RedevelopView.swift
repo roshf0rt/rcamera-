@@ -2,382 +2,442 @@ import CameraCore
 import CoreVideo
 import SwiftUI
 
-/// Redevelop a photo: another preset, push/pull, grain and halation at any level.
-///
-/// Kept fast by doing the slow part once: the RAW (or the camera's original) is decoded into a reduced
-/// "base" only when push/pull changes. Switching presets or effects just re-grades that base on the GPU,
-/// and every preset's LUT is loaded in the background when the screen opens.
+/// The saved file is only replaced on Done. Each drag records one undo step.
 struct RedevelopView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let recordID: UUID
 
-    @State private var presetID = ""
-    @State private var pushPull = 0.0
-    /// Grain and halation of this photo, set finely (after yCam's Texture panel).
-    @State private var texture = PhotoTexture()
-    /// The panel shown under the photo, and in Texture, whether Grain or Halation.
-    @State private var tab = Tab.look
-    @State private var textureTab = TextureTab.grain
-    /// ARRI only: the mix of its two LUTs for this photo.
-    @State private var crossover = 0.0
-    /// Shadows moved afterwards, -1 (down) ... 1 (up).
-    @State private var shadowLift = 0.0
-    /// The histogram of the preview, shown while Light is open.
+    @State private var edit = PhotoEdit()
+    @State private var initial = PhotoEdit()
+    @State private var history = EditHistory<PhotoEdit>()
+    @State private var gestureStart: PhotoEdit?
+    @State private var tab = Tab.light
+    @State private var light = Light.contrast
+    @State private var color = ColorTool.variance
+    @State private var texture = Texture.grain
+    @State private var cropTool = CropTool.format
     @State private var histogram: Histogram?
-    @Namespace private var tabSpace
     @State private var source: PhotoPipeline.Source?
     @State private var base: CVPixelBuffer?
     @State private var baseEV: Double?
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var preview: UIImage?
+    @State private var original: UIImage?
+    @State private var reference: UIImage?
     @State private var isSaving = false
     @State private var loaded = false
-    @State private var original: UIImage?
-    /// The saved photo's real long side; `original` is decoded smaller for a 48 MP photo.
     @State private var originalLongSide: Int?
-    /// The picture is pinched in: the preview is then made larger, so details can be checked before Render.
     @State private var zoomed = false
     @State private var baseScale: Float = 0.35
+    @State private var naming = false
+    @State private var newName = ""
+    @State private var failure: String?
+    @State private var savedName: String?
+    @GestureState private var comparing = false
 
     private var record: CaptureRecord? { model.captures.first { $0.id == recordID } }
+    private var preset: Preset? { model.preset(id: edit.presetID) }
+    private var hasPair: Bool { preset?.hasCrossover == true && !model.hasAnyLUT(edit.presetID) }
     private var editingPresets: [Preset] {
         record?.importedRAWExtension == nil ? model.visiblePresets : [AppModel.importedOriginalPreset] + model.visiblePresets
     }
 
-    private var hasChanges: Bool {
-        guard let record else { return false }
-        return presetID != record.presetID
-            || abs(pushPull - record.evPushPull) > 0.01
-            || texture != record.resolvedTexture
-            || (presetID == ArriLook.presetID && abs(crossover - recordCrossover(record)) > 0.005)
-            || abs(shadowLift - record.shadowLift) > 0.01
+    private struct ReferenceKey: Equatable {
+        var crop: PhotoCrop
+        var ready: Bool
     }
 
-    private var renderKey: String {
-        "\(presetID)|\(pushPull)|\(texture)|\(presetID == ArriLook.presetID ? crossover : 0)|\(shadowLift)|\(source != nil)|\(zoomed)"
+    private struct RenderKey: Equatable {
+        var edit: PhotoEdit
+        var ready: Bool
+        var zoom: Bool
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar.padding(.horizontal, 16)
-            previewArea.padding(.horizontal, 16)
-            // One panel at a time, always the same height, so the photo does not jump when the tab changes.
+            topBar
+            previewArea
             panel
-                .frame(height: 150, alignment: .top)
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .frame(height: 154, alignment: .top)
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
             tabBar
         }
-        .background(Color.black.ignoresSafeArea())
+        .background(Color(white: 0.065).ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .onAppear(perform: load)
-        .task(id: renderKey) { await renderPreview() }
+        .disabled(isSaving)
+        .interactiveDismissDisabled(edit != initial || isSaving)
+        .task { await load() }
+        .task(id: RenderKey(edit: edit, ready: source != nil, zoom: zoomed)) { await renderPreview() }
         .task(id: source != nil) { await renderThumbnails() }
+        .task(id: ReferenceKey(crop: edit.crop, ready: source != nil)) {
+            reference = nil
+            try? await Task.sleep(for: .milliseconds(120))
+            if !Task.isCancelled { await loadReference() }
+        }
+        .task(id: savedName) {
+            guard savedName != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { savedName = nil }
+        }
+        .alert("Save as preset", isPresented: $naming) {
+            TextField("Preset name", text: $newName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { saveLook() }
+        } message: {
+            Text("Includes the look, light, colour and texture. Exposure and crop stay with this photo.")
+        }
+        .alert("Photo editor", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK") { failure = nil }
+        } message: { Text(failure ?? "") }
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            Button("Cancel") { dismiss() }
-                .font(.system(size: 18))
-                .foregroundStyle(.white)
-            Spacer()
-            if let record, model.fileExists(.rawDNG, for: record) {
-                ShareLink(item: model.url(.rawDNG, for: record)) {
-                    HStack(spacing: 6) {
-                        Text("RAW").font(.system(size: 18, weight: .medium))
-                        Image(systemName: "arrow.down.to.line")
+        HStack(spacing: 6) {
+            Button { dismiss() } label: { icon("xmark") }.accessibilityLabel("Cancel")
+            Button { edit = history.undo(edit) } label: { icon("arrow.uturn.backward") }
+                .disabled(!history.canUndo).accessibilityLabel("Undo")
+            Button { edit = history.redo(edit) } label: { icon("arrow.uturn.forward") }
+                .disabled(!history.canRedo).accessibilityLabel("Redo")
+            Spacer(minLength: 0)
+            Menu {
+                Button {
+                    newName = (preset?.name ?? "Photo") + " Edit"
+                    naming = true
+                } label: { Label("Save as preset", systemImage: "plus.square") }
+                Button { change { $0 = initial } } label: {
+                    Label("Reset edits", systemImage: "arrow.counterclockwise")
+                }.disabled(edit == initial)
+                if let record, model.fileExists(.rawDNG, for: record) {
+                    ShareLink(item: model.url(.rawDNG, for: record)) {
+                        Label("Share RAW", systemImage: "square.and.arrow.up")
                     }
-                    .foregroundStyle(Theme.accent)
-                    .padding(.horizontal, 18)
-                    .frame(height: 46)
-                    .background(Capsule().fill(Theme.chrome))
                 }
-            }
+            } label: { icon("ellipsis") }.accessibilityLabel("Photo options")
             Button { Task { await save() } } label: {
-                Text("Done")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(hasChanges ? .white : Theme.secondaryText)
-                    .padding(.horizontal, 22)
-                    .frame(height: 46)
-                    .background(Capsule().fill(Theme.chrome))
+                Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.black).frame(width: 42, height: 42).background(Circle().fill(Theme.accent))
             }
-            .disabled(!hasChanges || isSaving)
+            .disabled(source == nil)
+            .accessibilityLabel("Done")
         }
-        .frame(height: 56)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .frame(height: 54)
+    }
+
+    private func icon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 16, weight: .medium))
+            .frame(width: 42, height: 42).background(Circle().fill(Color.white.opacity(0.06)))
     }
 
     private var previewArea: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.08))
-            if let shown = hasChanges ? (preview ?? original) : (original ?? preview) {
-                // Pinch to zoom, drag to pan, double tap for 2.5×: the grade stays on while looking closer.
+            Color.black
+            if let shown = comparing ? (reference ?? original) : (edit == initial ? original ?? preview : preview ?? original) {
                 ZoomableImage(image: shown, isZoomed: $zoomed)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-            } else {
-                ProgressView()
-            }
-            if tab == .light, let histogram {
-                // Where the exposure sits, while it is being moved.
-                HistogramView(histogram: histogram)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 6)
-                    .frame(width: 124, height: 58)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.6)))
-                    .padding(10)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.25).sequenced(before: DragGesture(minimumDistance: 0))
+                            .updating($comparing) { state, held, _ in
+                                if case .second(true, _) = state { held = true }
+                            }
+                    )
+            } else { ProgressView() }
             if isSaving { ProgressView().controlSize(.large) }
         }
-        .frame(maxHeight: .infinity)
-        .padding(.top, 6)
-        .animation(.easeOut(duration: 0.2), value: tab)
+        .clipped()
+        .overlay(alignment: .topLeading) {
+            if tab == .light, !comparing, let histogram {
+                ZStack {
+                    HistogramView(histogram: histogram).opacity(0.65)
+                    if light == .contrast { curveGraph }
+                }
+                .padding(7).frame(width: 112, height: 68)
+                .background(.black.opacity(0.60), in: RoundedRectangle(cornerRadius: 9))
+                .padding(10).allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Text(comparing ? "Original" : savedName ?? preset?.name ?? "")
+                .font(.caption.weight(.medium)).padding(.horizontal, 11).padding(.vertical, 6)
+                .background(.black.opacity(0.6), in: Capsule()).padding(10).allowsHitTesting(false)
+        }
     }
 
-    /// The three panels, after yCam's bottom bar: one shows at a time instead of every control at once.
-    enum Tab: String, CaseIterable {
-        case look = "Look"
-        case light = "Light"
-        case texture = "Texture"
+    private var curveGraph: some View {
+        Canvas { context, size in
+            var curve = Path()
+            for step in 0...64 {
+                let x = Double(step) / 64
+                let y = edit.grade.lightness(x)
+                let point = CGPoint(x: x * size.width, y: (1 - y) * size.height)
+                if step == 0 { curve.move(to: point) } else { curve.addLine(to: point) }
+            }
+            context.stroke(curve, with: .color(Theme.accent), lineWidth: 1.5)
+            let pivot = edit.grade.pivot
+            let dot = CGRect(x: pivot * size.width - 3, y: (1 - edit.grade.lightness(pivot)) * size.height - 3, width: 6, height: 6)
+            context.fill(Path(ellipseIn: dot), with: .color(.white))
+        }
+    }
 
+    enum Tab: String, CaseIterable {
+        case light = "Light", color = "Color", texture = "Texture", crop = "Crop", looks = "Looks"
         var symbol: String {
             switch self {
-            case .look: "camera.filters"
-            case .light: "sun.max"
-            case .texture: "aqi.medium"
+            case .light: "chart.xyaxis.line"
+            case .color: "paintpalette"
+            case .texture: "circle.hexagongrid"
+            case .crop: "crop"
+            case .looks: "camera.filters"
             }
         }
     }
-
-    enum TextureTab: String, CaseIterable {
-        case grain = "Grain"
-        case halation = "Halation"
-    }
-
-    @ViewBuilder private var panel: some View {
-        switch tab {
-        case .look:
-            VStack(spacing: 12) {
-                presetRow
-                if presetID == ArriLook.presetID { crossoverControl }
-            }
-        case .light:
-            VStack(spacing: 14) {
-                evControl
-                LabeledSlider(title: "Shadows", value: $shadowLift, range: -1 ... 1, reset: 0, format: {
-                    abs($0) < 0.005 ? "0" : String(format: "%+.0f", $0 * 100)
-                })
-            }
-        case .texture:
-            textureControls
-        }
-    }
+    enum Light: String, CaseIterable { case exposure = "Exposure", contrast = "Contrast", zones = "Shadows / Highlights" }
+    enum ColorTool: String, CaseIterable { case saturation = "Saturation", variance = "Variance", crossover = "Crossover" }
+    enum Texture: String, CaseIterable { case grain = "Grain", halation = "Halation", bloom = "Bloom" }
+    enum CropTool: String, CaseIterable { case format = "Format", position = "Position" }
 
     private var tabBar: some View {
         HStack(spacing: 0) {
             ForEach(Tab.allCases, id: \.self) { item in
                 Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) { tab = item }
+                    if item == .color && color == .crossover && !hasPair { color = .variance }
+                    tab = item
                 } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: item.symbol).font(.system(size: 20))
+                    VStack(spacing: 5) {
+                        Image(systemName: item.symbol).font(.system(size: 20)).frame(height: 23)
                         Text(item.rawValue).font(.system(size: 12, weight: .medium))
                     }
-                    .foregroundStyle(tab == item ? Theme.accent : .white.opacity(0.75))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 54)
-                    .background {
-                        // One soft plate that slides under the open tab.
-                        if tab == item {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color.white.opacity(0.08))
-                                .matchedGeometryEffect(id: "tab", in: tabSpace)
-                        }
-                    }
-                    .contentShape(Rectangle())
+                    .foregroundStyle(tab == item ? Theme.accent : .white.opacity(0.72))
+                    .frame(maxWidth: .infinity).frame(height: 54).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
-        .haptic(.selection, trigger: tab)
+        .padding(.horizontal, 8).haptic(.selection, trigger: tab)
     }
 
-    /// Grain or Halation, picked by the chips; the chosen one's controls sit under them.
-    private var textureControls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                ForEach(TextureTab.allCases, id: \.self) { item in
-                    Button {
-                        withAnimation(.smooth(duration: 0.2)) { textureTab = item }
-                    } label: {
-                        Text(item.rawValue)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(textureTab == item ? Color.black : .white)
-                            .padding(.horizontal, 16)
-                            .frame(height: 34)
-                            .background(Capsule().fill(textureTab == item ? Color.white : Theme.chrome))
-                            .overlay(alignment: .topTrailing) {
-                                // A dot when the effect is off, so the other chip still says so.
-                                if isOff(item) { Circle().fill(Theme.secondaryText).frame(width: 6, height: 6).offset(x: -6, y: 6) }
-                            }
-                    }
-                    .buttonStyle(.plain)
+    private func chips<T: Hashable & RawRepresentable>(_ items: [T], _ selection: Binding<T>) -> some View where T.RawValue == String {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(items, id: \.self) { item in
+                    let active = item == selection.wrappedValue
+                    Button { selection.wrappedValue = item } label: {
+                        Text(item.rawValue).font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(active ? Color.black : Color.white)
+                            .padding(.horizontal, 12).frame(height: 31)
+                            .background(active ? Color.white : Theme.chrome, in: Capsule())
+                    }.buttonStyle(.plain)
                 }
+            }
+        }.frame(height: 32)
+    }
+
+    @ViewBuilder private var panel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch tab {
+            case .light: lightControls
+            case .color: colorControls
+            case .texture: textureControls
+            case .crop: cropControls
+            case .looks: lookControls
+            }
+        }.tint(Theme.accent)
+    }
+
+    private func change(_ update: (inout PhotoEdit) -> Void) {
+        var next = edit
+        update(&next)
+        history.record(from: edit, to: next)
+        edit = next
+    }
+
+    private func slider(_ label: String, _ value: Binding<Double>, range: ClosedRange<Double> = -1...1,
+                        reset: Double = 0, percent: Bool = false) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(label)
                 Spacer()
-            }
-            switch textureTab {
-            case .grain: grainControls
-            case .halation: halationControls
-            }
-        }
-    }
-
-    private func isOff(_ tab: TextureTab) -> Bool {
-        switch tab {
-        case .grain: texture.grainAmount < 0.005
-        case .halation: !texture.halationOn || texture.halationAmount < 0.005
-        }
-    }
-
-    /// The preset's own grain size, where the size slider starts and returns on a double tap.
-    private var presetGrainSize: Double { model.preset(id: presetID)?.adjustments.grainSize ?? 1 }
-
-    private var grainControls: some View {
-        VStack(spacing: 10) {
-            LabeledSlider(title: "Amount", value: $texture.grainAmount, range: PhotoTexture.amountRange, reset: 1)
-            LabeledSlider(
-                title: "Size",
-                value: Binding(
-                    get: { texture.grainSize ?? presetGrainSize },
-                    // The preset's own size is stored as nil, so it follows the preset.
-                    set: { texture.grainSize = abs($0 - presetGrainSize) < 0.01 ? nil : $0 }
-                ),
-                range: PhotoTexture.sizeRange,
-                reset: presetGrainSize
-            )
-        }
-    }
-
-    private var halationControls: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 12) {
-                Toggle("Halation", isOn: $texture.halationOn)
-                    .labelsHidden()
-                    .tint(Theme.accent)
-                Picker("Kind", selection: $texture.halation) {
-                    ForEach(PhotoTexture.Halation.allCases, id: \.self) { Text($0.label).tag($0) }
+                Text(percent ? String(format: "%.0f%%", value.wrappedValue * 100) : String(format: "%.2f", value.wrappedValue))
+                    .monospacedDigit().foregroundStyle(Theme.accent)
+            }.font(.system(size: 14, weight: .medium))
+            ResettableSlider(value: Binding(get: { value.wrappedValue }, set: { next in
+                if gestureStart == nil { gestureStart = edit }
+                value.wrappedValue = next
+            }), range: range, reset: reset) { active in
+                if !active, let start = gestureStart {
+                    history.record(from: start, to: edit)
+                    gestureStart = nil
                 }
-                .pickerStyle(.segmented)
-                .disabled(!texture.halationOn)
             }
-            LabeledSlider(title: "Amount", value: $texture.halationAmount, range: PhotoTexture.amountRange, reset: 1)
-                .disabled(!texture.halationOn)
-                .opacity(texture.halationOn ? 1 : 0.4)
         }
     }
 
-    /// The Crossover mix a record stands for: its own, or the ARRI preset's when it has none.
-    private func recordCrossover(_ record: CaptureRecord) -> Double {
-        record.crossover ?? model.preset(id: ArriLook.presetID)?.adjustments.crossover ?? 0
+    @ViewBuilder private var lightControls: some View {
+        chips(Light.allCases, $light)
+        switch light {
+        case .exposure:
+            slider("Exposure · EV", $edit.exposure, range: EVScale.range)
+            slider("Black Point", $edit.grade.blackPoint)
+        case .contrast:
+            slider("S-Curve Contrast", $edit.grade.contrast)
+            slider("Pivot", $edit.grade.pivot, range: 0.05...0.95, reset: 0.5)
+        case .zones:
+            slider("Highlights", $edit.grade.highlights)
+            slider("Shadows", $edit.grade.shadows)
+        }
     }
 
-    /// ARRI's two LUTs mixed for this photo: warm highlights and cool shadows to the right, the reverse to the left.
-    private var crossoverControl: some View {
-        LabeledSlider(title: "Crossover", value: $crossover, range: ArriLook.crossoverRange, reset: 0, format: { String(format: "%+.2f", $0) })
+    @ViewBuilder private var colorControls: some View {
+        chips(ColorTool.allCases.filter { $0 != .crossover || hasPair }, $color)
+        switch color {
+        case .variance:
+            slider("Color Variance", $edit.grade.variance, percent: true)
+            HStack { Text("Unify hues"); Spacer(); Text("Separate hues") }
+                .font(.caption).foregroundStyle(Theme.secondaryText)
+        case .saturation:
+            slider("Saturation", $edit.grade.saturation, range: 0...2, reset: 1, percent: true)
+                .disabled(edit.grade.monochrome)
+            Toggle("B&W", isOn: Binding(get: { edit.grade.monochrome }, set: { on in change { $0.grade.monochrome = on } }))
+        case .crossover:
+            slider("Crossover", $edit.crossover)
+        }
     }
 
-    private var presetRow: some View {
+    @ViewBuilder private var textureControls: some View {
+        chips(Texture.allCases, $texture)
+        switch texture {
+        case .grain:
+            let size = preset?.adjustments.grainSize ?? 1
+            let amount = preset?.grain ?? 0
+            slider("Grain Amount", Binding(get: {
+                edit.texture.grainOverride ?? min(1, amount * edit.texture.grainAmount)
+            }, set: { edit.texture.grainOverride = $0 }), range: 0...1, reset: amount, percent: true)
+            slider("Grain Size", Binding(get: { edit.texture.grainSize ?? size },
+                                         set: { edit.texture.grainSize = $0 }), range: PhotoTexture.sizeRange, reset: size)
+        case .halation:
+            HStack(spacing: 10) {
+                Toggle("Halation", isOn: Binding(get: { edit.texture.halationOn },
+                                                 set: { on in change { $0.texture.halationOn = on } })).labelsHidden()
+                Picker("Kind", selection: Binding(get: { edit.texture.halation },
+                                                  set: { kind in change { $0.texture.halation = kind } })) {
+                    ForEach(PhotoTexture.Halation.allCases, id: \.self) { Text($0.label).tag($0) }
+                }.pickerStyle(.segmented).disabled(!edit.texture.halationOn)
+            }
+            let amount = preset?.halation ?? 0
+            slider("Halation Amount", Binding(get: {
+                edit.texture.halationOverride ?? min(1, amount * edit.texture.halationAmount)
+            }, set: { edit.texture.halationOverride = $0 }), range: 0...1, reset: amount, percent: true)
+                .disabled(!edit.texture.halationOn)
+        case .bloom:
+            slider("Bloom", $edit.bloom, range: 0...1, percent: true)
+        }
+    }
+
+    @ViewBuilder private var cropControls: some View {
+        HStack {
+            chips(CropTool.allCases, $cropTool)
+            Button { change { $0.crop.clockwise = ($0.crop.clockwise + 1) % 4 } } label: {
+                Image(systemName: "rotate.right").frame(width: 38, height: 32)
+            }.accessibilityLabel("Rotate clockwise")
+            Button("Reset") { change { $0.crop = PhotoCrop() } }.font(.subheadline)
+        }
+        switch cropTool {
+        case .format:
+            Picker("Aspect", selection: Binding(get: { edit.crop.aspect },
+                                               set: { aspect in change { $0.crop.aspect = aspect } })) {
+                Text("Original").tag(AspectOption?.none)
+                ForEach(AspectOption.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
+            }.pickerStyle(.segmented)
+            slider("Zoom", $edit.crop.scale, range: 1...4, reset: 1)
+        case .position:
+            slider("Horizontal", $edit.crop.x)
+            slider("Vertical", $edit.crop.y)
+        }
+    }
+
+    @ViewBuilder private var lookControls: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 10) {
-                    ForEach(editingPresets) { preset in
-                        PresetCard(preset: preset, isSelected: preset.id == presetID, thumbnail: thumbnails[preset.id]) {
-                            presetID = preset.id
-                        }
-                        .id(preset.id)
+                    ForEach(editingPresets) { item in
+                        PresetCard(preset: item, isSelected: item.id == edit.presetID, thumbnail: thumbnails[item.id]) {
+                            guard let preset, item.id != preset.id else { return }
+                            change { $0.select(item, replacing: preset) }
+                        }.id(item.id)
                     }
                 }
-                .padding(.vertical, 4)
             }
-            .onAppear { proxy.scrollTo(presetID, anchor: .center) }
-            .onChange(of: loaded) { _, _ in proxy.scrollTo(presetID, anchor: .center) }
-        }
-        .frame(height: 96)
+            .onAppear { proxy.scrollTo(edit.presetID, anchor: .center) }
+            .onChange(of: edit.presetID) { _, id in proxy.scrollTo(id, anchor: .center) }
+        }.frame(height: 88)
+        slider("LUT Strength", $edit.strength, range: 0...1, reset: 1, percent: true)
+            .disabled(preset?.hasCrossover != true && !model.hasAnyLUT(edit.presetID))
     }
 
-    private var evControl: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text("Exposure").font(.system(size: 16)).foregroundStyle(.white)
-                Spacer()
-                Text(EVScale.format(pushPull))
-                    .font(.system(size: 15, weight: .medium, design: .monospaced))
-                    .foregroundStyle(abs(pushPull) > 0.01 ? Theme.accent : Theme.secondaryText)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            EVWheel(value: $pushPull, isActive: .constant(true), pinnedOpen: true)
-        }
-    }
-
-    private func load() {
+    private func load() async {
         guard !loaded, let record else { return }
-        presetID = record.presetID
-        pushPull = record.evPushPull
-        texture = record.resolvedTexture
-        crossover = recordCrossover(record)
-        shadowLift = record.shadowLift
+        let current = model.preset(id: record.presetID) ?? editingPresets.first ?? AppModel.importedOriginalPreset
+        initial = PhotoEdit(record: record, preset: current)
+        edit = initial
+        edit.presetID = current.id
         loaded = true
         let url = model.url(.processed, for: record)
-        Task {
-            let decoded = await Task.detached(priority: .userInitiated) {
-                (ImageDecoding.image(at: url, maxPixels: ImageDecoding.viewerPixels), ImageDecoding.pixelLongSide(at: url))
-            }.value
-            original = decoded.0
-            originalLongSide = decoded.1
-            source = await model.redevelopSource(for: record)
-        }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            (ImageDecoding.image(at: url, maxPixels: ImageDecoding.viewerPixels), ImageDecoding.pixelLongSide(at: url))
+        }.value
+        original = decoded.0
+        originalLongSide = decoded.1
+        source = await model.redevelopSource(for: record)
+        if source == nil { failure = "The original image could not be opened." }
     }
 
     private func renderPreview() async {
-        guard loaded, let source, let record, let preset = model.preset(id: presetID) else { return }
-
-        // Decoding is only needed when push/pull changed; wait a moment so a drag on the wheel decodes once.
-        // Zoomed in, the base is as large as the photo comes out (up to about 4000 px), so detail is real.
-        let scale = zoomed ? detailScale : 0.35
-        if base == nil || baseEV != pushPull || baseScale != scale {
-            if base != nil { try? await Task.sleep(for: .milliseconds(120)) }
-            if Task.isCancelled { return }
-            let value = pushPull, aspect = record.photoEditingAspect, mirror = record.mirrored
+        guard loaded, let source, let record, let preset else { return }
+        let snapshot = edit
+        let orientation = record.orientation
+        let scale: Float = zoomed ? detailScale : 0.35
+        if base == nil || baseEV != snapshot.exposure || baseScale != scale {
+            if base != nil { try? await Task.sleep(for: .milliseconds(90)) }
+            guard !Task.isCancelled else { return }
             let decoded = await Task.detached(priority: .userInitiated) {
-                PhotoPipeline.previewBase(source: source, pushPull: value, aspect: aspect, mirror: mirror, scale: scale)
+                PhotoPipeline.previewBase(source: source, pushPull: snapshot.exposure, aspect: record.photoEditingAspect,
+                                          mirror: record.mirrored, scale: scale)
             }.value
-            if Task.isCancelled { return }
+            guard !Task.isCancelled else { return }
+            guard let decoded else { failure = "Could not decode the photo."; return }
             base = decoded
-            baseEV = value
+            baseEV = snapshot.exposure
             baseScale = scale
         }
-        guard let base else { return }
-
-        let look = await model.photoLook(
-            for: preset,
-            texture: texture,
-            crossover: presetID == ArriLook.presetID ? crossover : nil,
-            shadowLift: shadowLift
-        )
-        if Task.isCancelled { return }
+        guard let base, !Task.isCancelled else { return }
+        let look = await model.photoLook(for: preset, edit: snapshot)
+        guard !Task.isCancelled else { return }
         let rendered = await Task.detached(priority: .userInitiated) { () -> (UIImage, Histogram?)? in
-            guard let image = PhotoPipeline.gradePreview(base, look: look) else { return nil }
+            guard let image = PhotoPipeline.gradePreview(base, look: look, orientation: orientation, crop: snapshot.crop) else { return nil }
             return (image, RedevelopView.measure(image))
         }.value
-        if !Task.isCancelled, let rendered {
+        guard !Task.isCancelled else { return }
+        if let rendered {
             preview = rendered.0
             if let measured = rendered.1 { histogram = measured }
+        } else {
+            failure = "Could not preview this grade."
         }
+    }
+
+    /// Compare to the ungraded source at zero EV with the same framing as the current edit.
+    private func loadReference() async {
+        guard let source, let record else { return }
+        let crop = edit.crop
+        let result = await Task.detached(priority: .utility) { () -> UIImage? in
+            guard let base = PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
+                                                       mirror: record.mirrored, scale: 0.35) else { return nil }
+            return PhotoPipeline.gradePreview(base, look: .identity, orientation: record.orientation, crop: crop)
+        }.value
+        if !Task.isCancelled { reference = result }
     }
 
     /// The histogram of a rendered preview, from its pixels.
@@ -420,24 +480,29 @@ struct RedevelopView: View {
         for preset in editingPresets {
             if Task.isCancelled { return }
             let look = await model.baseLook(for: preset).with(grain: false, halation: true)
-            if let image = await Task.detached(priority: .utility, operation: { PhotoPipeline.gradePreview(small, look: look) }).value {
+            if let image = await Task.detached(priority: .utility, operation: { PhotoPipeline.gradePreview(small, look: look, orientation: record.orientation) }).value {
                 thumbnails[preset.id] = image
             }
         }
     }
 
+    private func saveLook() {
+        guard let preset else { return }
+        let copy = edit.applying(to: preset)
+        if let id = model.createPreset(name: newName, base: copy, accentIndex: copy.accentIndex, cover: nil, select: false) {
+            savedName = "Saved · " + (model.preset(id: id)?.name ?? newName)
+        } else {
+            failure = model.alert ?? "Could not save this preset."
+        }
+    }
+
     private func save() async {
-        guard let record else { return }
+        guard edit != initial else { dismiss(); return }
+        guard let record, !isSaving else { return }
         isSaving = true
-        let ok = await model.redevelop(
-            record,
-            presetID: presetID,
-            pushPull: pushPull,
-            texture: texture,
-            crossover: crossover,
-            shadowLift: shadowLift
-        )
+        let ok = await model.redevelop(record, edit: edit)
         isSaving = false
         if ok { dismiss() }
+        else { failure = model.alert ?? "Could not render the full-size image." }
     }
 }

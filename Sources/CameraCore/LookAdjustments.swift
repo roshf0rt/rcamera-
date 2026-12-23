@@ -35,6 +35,9 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
     public var crossover: Double = 0
     /// The contrast curve last applied, if any. Only used to show its name.
     public var curve: ContrastCurve?
+    public var editor = EditorGrade()
+    /// A saved copy of the bundled ARRI pair keeps both tables and the crossover.
+    public var arriPair = false
     public var highlightCurve: HighlightCurve = .neutral
 
     public init() {}
@@ -46,6 +49,7 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
 
     /// Pulls every value into its range. Used after editing and after decoding.
     public mutating func clamp() {
+        editor.clamp()
         postExposure = Self.clamp(postExposure, -1, 1)
         contrast = Self.clamp(contrast, 0.5, 1.5)
         saturation = Self.clamp(saturation, 0, 2)
@@ -69,7 +73,7 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case postExposure, contrast, saturation, hue, shadows, midpoint, highlights
+        case editor, arriPair, postExposure, contrast, saturation, hue, shadows, midpoint, highlights
         case fade, mute, filmStrength, dynamicRange, grainSize, sharpness, chromaticAberration, bloom, crossover, curve, highlightCurve
     }
 
@@ -97,6 +101,8 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
         bloom = value(.bloom, bloom)
         crossover = value(.crossover, crossover)
         curve = try? c.decodeIfPresent(ContrastCurve.self, forKey: .curve)
+        editor = (try? c.decode(EditorGrade.self, forKey: .editor)) ?? EditorGrade()
+        arriPair = (try? c.decode(Bool.self, forKey: .arriPair)) ?? false
         highlightCurve = (try? c.decode(HighlightCurve.self, forKey: .highlightCurve)) ?? .neutral
         clamp()
     }

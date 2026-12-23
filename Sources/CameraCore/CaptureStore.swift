@@ -24,6 +24,10 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     public var presetID: String
     /// Push/pull applied when the RAW was last developed.
     public var evPushPull: Double
+    public var editorGrade: EditorGrade?
+    public var crop = PhotoCrop()
+    public var lutStrength: Double?
+    public var glow: Double?
     public var aspect: AspectOption
     public var hasRAW: Bool
     /// External RAW keeps its original format and stays in the library until removed.
@@ -103,6 +107,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case editorGrade, crop, lutStrength, glow
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
         case texture, crossover, importedRAWExtension, logVersion2
@@ -114,6 +119,10 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(date, forKey: .date)
         try c.encode(kind, forKey: .kind)
         try c.encode(presetID, forKey: .presetID)
+        try c.encodeIfPresent(editorGrade, forKey: .editorGrade)
+        try c.encodeIfPresent(lutStrength, forKey: .lutStrength)
+        try c.encodeIfPresent(glow, forKey: .glow)
+        if crop != PhotoCrop() { try c.encode(crop, forKey: .crop) }
         try c.encode(evPushPull, forKey: .evPushPull)
         try c.encode(aspect, forKey: .aspect)
         try c.encode(hasRAW, forKey: .hasRAW)
@@ -140,6 +149,11 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         date = try c.decode(Date.self, forKey: .date)
         kind = try c.decode(CaptureKind.self, forKey: .kind)
         presetID = try c.decode(String.self, forKey: .presetID)
+        editorGrade = try? c.decode(EditorGrade.self, forKey: .editorGrade)
+        editorGrade?.clamp()
+        crop = (try? c.decode(PhotoCrop.self, forKey: .crop)) ?? PhotoCrop()
+        lutStrength = try? c.decode(Double.self, forKey: .lutStrength)
+        glow = try? c.decode(Double.self, forKey: .glow)
         evPushPull = (try? c.decode(Double.self, forKey: .evPushPull)) ?? 0
         aspect = (try? c.decode(AspectOption.self, forKey: .aspect)) ?? .ratio4x3
         hasRAW = (try? c.decode(Bool.self, forKey: .hasRAW)) ?? false
@@ -187,6 +201,9 @@ public struct PhotoTexture: Codable, Equatable, Hashable, Sendable {
     public static let sizeRange: ClosedRange<Double> = 1 ... 4
 
     /// Times the preset's grain.
+    /// Absolute overrides also work for untextured LUTs and imported originals.
+    public var grainOverride: Double?
+    public var halationOverride: Double?
     public var grainAmount: Double
     /// Grain size; nil keeps the preset's.
     public var grainSize: Double?
@@ -219,9 +236,9 @@ public struct PhotoTexture: Codable, Equatable, Hashable, Sendable {
         if let grainSize {
             adjustments.grainSize = min(max(grainSize, Self.sizeRange.lowerBound), Self.sizeRange.upperBound)
         }
-        let resolvedGrain = min(1, grain * amount)
+        let resolvedGrain = min(1, max(0, grainOverride ?? (grain * amount)))
         guard halationOn else { return (resolvedGrain, 0) }
-        let strength = halation * min(max(halationAmount, Self.amountRange.lowerBound), Self.amountRange.upperBound)
+        let strength = halationOverride ?? (halation * min(max(halationAmount, Self.amountRange.lowerBound), Self.amountRange.upperBound))
         switch self.halation {
         case .photochemical:
             return (resolvedGrain, strength)

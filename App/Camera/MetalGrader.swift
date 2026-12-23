@@ -44,6 +44,7 @@ private struct GradeParams {
     var bloom: Float = 0
     var sharpness: Float = 0
     var fringe: Float = 0
+    var monochrome: Int32 = 0
     var assist: Int32 = 0
     var stripePhase: Int32 = 0
     var zebraLevel: Float = 0.95
@@ -90,6 +91,9 @@ final class MetalGrader: @unchecked Sendable {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let gradeState: MTLComputePipelineState
+    private let editorState: MTLComputePipelineState
+    // Keep the source alive with the cached texture to prevent identity reuse.
+    private var baked: (look: FilmLook, texture: MTLTexture)?
     private let maskState: MTLComputePipelineState
     private let textureCache: CVMetalTextureCache
     private let grainTextures: [MTLTexture]
@@ -116,6 +120,8 @@ final class MetalGrader: @unchecked Sendable {
               let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
               let gradeFunction = library.makeFunction(name: "grade"),
+              let editorFunction = library.makeFunction(name: "buildEditorLUT"),
+              let editorState = try? device.makeComputePipelineState(function: editorFunction),
               let maskFunction = library.makeFunction(name: "halationMask"),
               let gradeState = try? device.makeComputePipelineState(function: gradeFunction),
               let maskState = try? device.makeComputePipelineState(function: maskFunction)
@@ -140,6 +146,7 @@ final class MetalGrader: @unchecked Sendable {
         self.device = device
         self.queue = queue
         self.gradeState = gradeState
+        self.editorState = editorState
         self.maskState = maskState
         self.textureCache = cache
         self.grainTextures = grains
@@ -203,7 +210,7 @@ final class MetalGrader: @unchecked Sendable {
         params.height = Int32(crop.height)
         params.mirror = mirror ? 1 : 0
 
-        let lut = look.texture(on: device)
+        var lut = look.texture(on: device)
         if let lut {
             let size = Float(lut.width)
             params.hasLUT = 1
@@ -214,7 +221,7 @@ final class MetalGrader: @unchecked Sendable {
         var previousLUT: MTLTexture?
         if let previous, previousMix > 0 {
             params.previousMix = min(previousMix, 1)
-            previousLUT = previous.texture(on: device)
+            previousLUT = cachedEditorLUT(previous) ?? previous.texture(on: device)
             if let previousLUT {
                 let size = Float(previousLUT.width)
                 params.hasPreviousLUT = 1
@@ -256,6 +263,26 @@ final class MetalGrader: @unchecked Sendable {
         let needsGlow = params.halation > 0 || params.bloom > 0
 
         guard let commandBuffer = queue.makeCommandBuffer() else { return false }
+
+        var built: MTLTexture?
+        let edit = look.adjustments.editor
+        params.monochrome = edit.monochrome || edit.saturation == 0 ? 1 : 0
+        if !edit.isNeutral {
+            if let cached = cachedEditorLUT(look) {
+                lut = cached
+            } else {
+                guard let result = bake(look, lut: lut, params: &params, commandBuffer: commandBuffer) else { return false }
+                built = result
+                lut = result
+            }
+            // The new table already contains the LUT blend and highlight curve.
+            let size = Float(lut?.width ?? 65)
+            params.hasLUT = 1
+            params.lutScale = (size - 1) / size
+            params.lutOffset = 0.5 / size
+            params.filmStrength = 1
+            params.highlightStrength = 0
+        }
 
         var glow = emptyMask
         if needsGlow,
@@ -328,6 +355,11 @@ final class MetalGrader: @unchecked Sendable {
         commandBuffer.waitUntilCompleted()
         withExtendedLifetime(holders) {}
         let completed = commandBuffer.status == .completed
+        if completed, let built {
+            lock.lock()
+            baked = (look, built)
+            lock.unlock()
+        }
         if completed, waveSamples > 0 || countsHistogram {
             let waveCount = Self.waveColumns * Self.waveLevels
             let histogramCount = Self.histogramBins * Histogram.Channel.allCases.count
@@ -342,6 +374,45 @@ final class MetalGrader: @unchecked Sendable {
             lock.unlock()
         }
         return completed
+    }
+
+    private func cachedEditorLUT(_ look: FilmLook) -> MTLTexture? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let baked, baked.look.lutIdentity == look.lutIdentity else { return nil }
+        let a = baked.look.adjustments, b = look.adjustments
+        guard a.editor == b.editor, a.highlightCurve == b.highlightCurve, a.filmStrength == b.filmStrength else { return nil }
+        return baked.texture
+    }
+
+    /// Build on the same command buffer as the frame. Never publish an unfinished texture.
+    private func bake(_ look: FilmLook, lut: MTLTexture?, params: inout GradeParams,
+                      commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        let d = MTLTextureDescriptor()
+        d.textureType = .type3D
+        d.pixelFormat = .rgba16Float
+        d.width = 65
+        d.height = 65
+        d.depth = 65
+        d.storageMode = .private
+        d.usage = [.shaderWrite, .shaderRead]
+        guard let result = device.makeTexture(descriptor: d),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        let edit = look.adjustments.editor
+        let values: [Float] = [Float(exp2(1.7 * edit.contrast)), Float(edit.pivot),
+                               Float(edit.shadows), Float(edit.highlights), Float(edit.blackPoint),
+                               Float(edit.variance), edit.monochrome ? 0 : Float(edit.saturation)]
+        encoder.setComputePipelineState(editorState)
+        encoder.setTexture(lut ?? emptyLUT, index: 0)
+        encoder.setTexture(result, index: 1)
+        encoder.setBytes(&params, length: MemoryLayout<GradeParams>.stride, index: 0)
+        values.withUnsafeBytes { bytes in
+            encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 1)
+        }
+        encoder.dispatchThreadgroups(MTLSize(width: 17, height: 17, depth: 17),
+                                     threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
+        encoder.endEncoding()
+        return result
     }
 
     /// The scopes counted by the last viewfinder frame that asked for them, once.

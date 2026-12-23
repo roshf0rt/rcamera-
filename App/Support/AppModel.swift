@@ -100,14 +100,14 @@ final class AppModel {
     /// Creates a custom preset, from scratch (`base` nil) or from another preset's look and LUTs, with
     /// its own card colours and optional cover photo. Selects it and returns its id.
     @discardableResult
-    func createPreset(name: String, base: Preset?, accentIndex: Int, cover: Data?) -> String? {
+    func createPreset(name: String, base: Preset?, accentIndex: Int, cover: Data?, select: Bool = true) -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let added = try presetLibrary.addCustom(copying: base, name: trimmed.isEmpty ? "New Preset" : trimmed, accentIndex: accentIndex)
             if let cover { setCover(cover, for: added.id) }
             presets = presetLibrary.presets
             syncCameraControls()
-            selectPreset(added.id)
+            if select { selectPreset(added.id) }
             return added.id
         } catch {
             alert = error.localizedDescription
@@ -344,7 +344,7 @@ final class AppModel {
     func baseLook(for preset: Preset, slot: LUTSlot = .photo) async -> FilmLook {
         if preset.id == Self.importedOriginalPreset.id { return .identity }
         // ARRI mixes two bundled LUTs, so its look depends on the Crossover slider as well.
-        let usesArriPair = preset.id == ArriLook.presetID && !presetLibrary.hasAnyLUT(for: preset.id)
+        let usesArriPair = preset.hasCrossover && !presetLibrary.hasAnyLUT(for: preset.id)
         let crossover = preset.adjustments.crossover
         let key = usesArriPair ? "\(preset.id)|\(slot.rawValue)|\(crossover)" : "\(preset.id)|\(slot.rawValue)"
         if let cached = lookCache[key] { return cached }
@@ -414,7 +414,7 @@ final class AppModel {
         if let cached = lookCache[key] { return cached }
         let look = FilmLook(lut: converted, grain: base.grain, halation: base.halation, adjustments: base.adjustments)
         // ARRI makes a new mix on every Crossover step; keep only the newest.
-        if preset.id == ArriLook.presetID { lookCache = lookCache.filter { !$0.key.hasPrefix("\(preset.id)|appleLog2|") } }
+        if preset.hasCrossover { lookCache = lookCache.filter { !$0.key.hasPrefix("\(preset.id)|appleLog2|") } }
         if !Task.isCancelled { cache(look, key: key) }
         return look
     }
@@ -431,17 +431,15 @@ final class AppModel {
         return look.with { $0.dynamicRange = ShadowLift.dynamicRange(for: shadowLift) }
     }
 
-    /// A photo's look in Redevelop: the preset (with the photo's own Crossover mix for ARRI), its fine grain and
-    /// halation, and the shadows moved.
-    func photoLook(for preset: Preset, texture: PhotoTexture, crossover: Double?, shadowLift: Double = 0) async -> FilmLook {
-        var preset = preset
-        if let crossover { preset.adjustments.crossover = crossover }
-        let base = await baseLook(for: preset)
-        var adjustments = base.adjustments
-        let strength = texture.resolve(grain: base.grain, halation: base.halation, adjustments: &adjustments)
-        let look = base.with(grain: strength.grain, halation: strength.halation, adjustments: adjustments)
-        guard shadowLift != 0 else { return look }
-        return look.with { $0.dynamicRange = ShadowLift.dynamicRange(for: shadowLift) }
+    /// Reuse the preset's uploaded LUT for colour, intensity and texture adjustments.
+    func photoLook(for preset: Preset, edit: PhotoEdit) async -> FilmLook {
+        var source = preset
+        if source.hasCrossover { source.adjustments.crossover = edit.crossover }
+        let base = await baseLook(for: source)
+        let edited = edit.applying(to: source)
+        var a = edited.adjustments
+        a.dynamicRange = ShadowLift.dynamicRange(for: edit.legacyShadows)
+        return base.with(grain: edited.grain, halation: edited.halation, adjustments: a)
     }
 
     /// The preset's look with the camera-screen grain and halation toggles applied.
@@ -780,19 +778,11 @@ final class AppModel {
     }
 
     /// Re-renders a stored photo with a different preset and push/pull, replacing the processed image.
-    func redevelop(
-        _ record: CaptureRecord,
-        presetID: String,
-        pushPull: Double,
-        texture: PhotoTexture,
-        crossover: Double?,
-        shadowLift: Double = 0
-    ) async -> Bool {
-        guard let preset = preset(id: presetID),
+    func redevelop(_ record: CaptureRecord, edit: PhotoEdit) async -> Bool {
+        guard let preset = preset(id: edit.presetID),
               let source = await redevelopSource(for: record)
         else { return false }
-        let crossover = presetID == ArriLook.presetID ? crossover : nil
-        let look = await photoLook(for: preset, texture: texture, crossover: crossover, shadowLift: shadowLift)
+        let look = await photoLook(for: preset, edit: edit)
         let aspect = record.photoEditingAspect
         let mirror = record.mirrored
         let orientation = record.orientation
@@ -801,7 +791,8 @@ final class AppModel {
             PhotoPipeline.redevelop(
                 source: source,
                 look: look,
-                pushPull: pushPull,
+                pushPull: edit.exposure,
+                crop: edit.crop,
                 aspect: aspect,
                 mirror: mirror,
                 frame: record.frame,
@@ -816,13 +807,7 @@ final class AppModel {
             try captureStore.write(developed.heic, as: .processed, for: record.id)
             try captureStore.write(developed.thumbnail, as: .thumbnail, for: record.id)
             var updated = record
-            updated.presetID = presetID
-            updated.evPushPull = pushPull
-            updated.grainLevel = texture.nearestGrainLevel
-            updated.halationLevel = texture.nearestHalationLevel
-            updated.texture = texture == PhotoTexture(grain: updated.grainLevel, halation: updated.halationLevel) ? nil : texture
-            updated.crossover = crossover
-            updated.shadowLift = shadowLift
+            edit.write(to: &updated, using: preset)
             try captureStore.update(updated)
             captures = captureStore.records
             try? await PhotoLibrarySaver.savePhoto(heicURL: captureStore.url(.processed, for: record.id), rawURL: nil)

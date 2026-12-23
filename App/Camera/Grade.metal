@@ -49,6 +49,7 @@ struct GradeParams {
     float sharpness;      // negative softens
     float fringe;         // chromatic aberration, 0...4
     // Viewfinder aids, never set for recordings or photos. Mirrored in CameraCore/ExposureAssist.swift.
+    int monochrome;
     int assist;           // 1 zebra, 2 false colour, 4 focus peaking, 8 waveform counts (luma), 16 histogram counts
     int stripePhase;      // moves the zebra stripes from frame to frame
     float zebraLevel;
@@ -180,6 +181,79 @@ static float3 applyHighlights(float3 rgb, float strength) {
     return rgb + clamp(delta, -min(rgb.r, min(rgb.g, rgb.b)), 1.0 - max(rgb.r, max(rgb.g, rgb.b)));
 }
 
+// Build one display LUT for the chosen look. See EditorGrade.swift for the CPU reference.
+struct EditorParams {
+    float slope;
+    float pivot;
+    float shadows;
+    float highlights;
+    float blackPoint;
+    float variance;
+    float saturation;
+};
+
+static float3 editorLab(float3 c) {
+    float3 rgb = select(c / 12.92f, pow((c + 0.055f) / 1.055f, float3(2.4f)), c > 0.04045f);
+    float3 lms = float3(dot(rgb, float3(0.41222147, 0.53633254, 0.05144599)),
+                        dot(rgb, float3(0.21190350, 0.68069955, 0.10739696)),
+                        dot(rgb, float3(0.08830246, 0.28171884, 0.62997870)));
+    lms = pow(max(lms, float3(0.0)), float3(1.0f / 3.0f));
+    return float3(dot(lms, float3(0.21045426, 0.79361779, -0.00407205)),
+                  dot(lms, float3(1.97799850, -2.42859221, 0.45059371)),
+                  dot(lms, float3(0.02590404, 0.78277177, -0.80867577)));
+}
+
+static float3 editorLinear(float l, float2 ab) {
+    float3 lms = l + float3(dot(ab, float2(0.39633778, 0.21580376)),
+                            dot(ab, float2(-0.10556135, -0.06385417)),
+                            dot(ab, float2(-0.08948418, -1.29148555)));
+    lms = lms * lms * lms;
+    return float3(dot(lms, float3(4.07674166, -3.30771159, 0.23096993)),
+                  dot(lms, float3(-1.26843800, 2.60975740, -0.34131940)),
+                  dot(lms, float3(-0.00419609, -0.70341861, 1.70761470)));
+}
+
+static float3 editorRGB(float3 rgb, constant EditorParams &e) {
+    float3 lab = editorLab(saturate(rgb));
+    float d = lab.x - e.pivot;
+    float span = d < 0.0 ? e.pivot : 1.0 - e.pivot;
+    float x = e.pivot + d * e.slope / (1.0 + (e.slope - 1.0) * abs(d) / span);
+    float y = x + 0.9 * x * (1.0 - x) * mix(e.shadows, e.highlights, x);
+    float l = saturate(y - 0.12 * e.blackPoint * (1.0 - y) * (1.0 - y));
+    float2 ab = lab.yz * e.saturation;
+    float c = length(lab.yz);
+    if (e.variance != 0.0 && c > 0.015 && e.saturation > 0.0) {
+        float h = atan2(lab.z, lab.y);
+        float weight = smoothstep(0.015f, 0.055f, c) * (1.0 - 0.9 * smoothstep(0.70f, 0.96f, cos(h - 0.70f)));
+        h += e.variance * weight * 0.15 * sin(6.0 * (h - 0.436332313));
+        ab = c * e.saturation * float2(cos(h), sin(h));
+    }
+    float3 outRGB = editorLinear(l, ab);
+    if (any(outRGB < -0.000001f) || any(outRGB > 1.000001f)) {
+        float low = 0.0, high = 1.0;
+        for (int i = 0; i < 8; ++i) {
+            float t = (low + high) * 0.5;
+            float3 candidate = editorLinear(l, ab * t);
+            if (all(candidate >= 0.0f) && all(candidate <= 1.0f)) low = t;
+            else high = t;
+        }
+        outRGB = editorLinear(l, ab * low);
+    }
+    outRGB = saturate(outRGB);
+    return select(outRGB * 12.92f, 1.055f * pow(outRGB, float3(1.0f / 2.4f)) - 0.055f, outRGB > 0.0031308f);
+}
+
+kernel void buildEditorLUT(texture3d<float> lut [[texture(0)]],
+                           texture3d<float, access::write> result [[texture(1)]],
+                           constant GradeParams &p [[buffer(0)]],
+                           constant EditorParams &e [[buffer(1)]],
+                           uint3 gid [[thread_position_in_grid]]) {
+    if (any(gid >= uint3(result.get_width()))) return;
+    float3 inputRGB = float3(gid) / float(result.get_width() - 1);
+    float3 mapped = mix(inputRGB, applyLUT(inputRGB, lut, p), p.filmStrength);
+    result.write(float4(editorRGB(applyHighlights(mapped, p.highlightStrength), e), 1.0), gid);
+}
+
 /// Regulators, then the LUT, blended by film strength.
 static float3 gradeColor(float3 source, texture3d<float> lut, constant GradeParams &p) {
     float3 regulated = regulate(source, p);
@@ -301,6 +375,8 @@ kernel void grade(texture2d<float, access::read> luma [[texture(0)]],
         color = saturate(color + p.grain * weight * noise);
     }
 
+    // A red photochemical halo must not tint a monochrome print.
+    if (p.monochrome != 0) color = float3(dot(color, kLuma));
     if (p.assist != 0) {
         float y = dot(color, kLuma);
         if ((p.assist & 2) != 0) {
