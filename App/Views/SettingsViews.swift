@@ -126,14 +126,33 @@ struct SettingsView: View {
                     Picker("Stabilization", selection: model.binding(\.videoStabilization)) {
                         ForEach(VideoStabilization.allCases, id: \.self) { Text($0.label.capitalized).tag($0) }
                     }
-                    Toggle("Apple Log", isOn: model.binding(\.appleLogVideo))
+                    Picker("HEVC bitrate", selection: model.binding(\.videoBitrate)) {
+                        ForEach(VideoBitrate.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
+                    Picker("Capture profile", selection: model.binding(\.videoProfile)) {
+                        Text("SDR").tag(AppSettings.VideoProfile.standard)
+                        Text("Apple Log").tag(AppSettings.VideoProfile.log)
+                        if CaptureSessionController.supportsAppleLog2 {
+                            Text("Apple Log 2").tag(AppSettings.VideoProfile.log2)
+                        }
+                    }
+                    Toggle("AutoMotion", isOn: model.binding(\.autoMotion))
                     if model.settings.appleLogVideo {
-                        Toggle("Instant Grade", isOn: model.binding(\.instantGrade))
+                        Picker("Save video", selection: model.binding(\.instantGrade)) {
+                            Text("Flat Log").tag(false)
+                            Text("With filter").tag(true)
+                        }
+                        Picker("Log exposure (ETTR)", selection: model.binding(\.logETTR)) {
+                            ForEach(AppSettings.logETTRChoices, id: \.self) { value in
+                                Text(value == 0 ? "Off" : String(format: "+%.1f EV", value)).tag(value)
+                            }
+                        }
+                        .disabled(!model.settings.autoMotion)
                     }
                 } header: {
                     Text("Video")
                 } footer: {
-                    Text("Apple Log is used by default when the iPhone supports it and the preset has an Apple Log LUT; otherwise normal video is recorded. Instant Grade on records the preset into the video; off records flat Log, saves the Log file to Photos, and the preset is applied later from the gallery's Redevelop. Cinematic stabilization delays the viewfinder.")
+                    Text("Flat Log keeps the original signal with the filter visible only in preview. With filter saves graded SDR. The active profile depends on the lens, resolution and frame rate. AutoMotion targets 180° and adjusts ISO first. ETTR protects highlights by reducing the extra exposure. Physical lens switches during Log recording are cuts.")
                 }
                 .disabled(model.engine.isRecording)
 

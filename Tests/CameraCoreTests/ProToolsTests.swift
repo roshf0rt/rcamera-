@@ -103,6 +103,176 @@ final class MotionExposureTests: XCTestCase {
     }
 }
 
+final class HoldShutterTests: XCTestCase {
+    private let limits = CineExposure.Limits(minISO: 50, maxISO: 6400, minDuration: 1.0 / 20000, maxDuration: 1.0 / 3)
+
+    private func step(
+        _ mode: MotionExposure.Mode = .motion, iso: Double, duration: Double, offset: Double = 0, fps: Int = 24, mainsHz: Int? = 50, bias: Double = 0
+    ) -> MotionExposure.Decision {
+        MotionExposure.step(mode: mode, current: .init(iso: iso, duration: duration), offset: offset, fps: fps, limits: limits, mainsHz: mainsHz, policy: .holdShutter, bias: bias)
+    }
+
+    func testDimLightRaisesTheISONotTheShutter() throws {
+        for iso in [800.0, 1600, 5000] {
+            let decision = step(iso: iso, duration: 1.0 / 48, mainsHz: nil)
+            let setting = try XCTUnwrap(decision.setting)
+            XCTAssertEqual(setting.duration, 1.0 / 48, accuracy: 1e-12)
+            XCTAssertEqual(setting.iso, iso, accuracy: 1e-6)
+            XCTAssertEqual(decision.status, .cinematic)
+        }
+    }
+
+    func testTheShutterSlowsOnlyPastTheHighestISOAndNeverPastAFrame() throws {
+        let decision = step(iso: 12800, duration: 1.0 / 48, mainsHz: nil)
+        let setting = try XCTUnwrap(decision.setting)
+        XCTAssertEqual(setting.iso, 6400, accuracy: 1e-6)
+        XCTAssertEqual(setting.duration, 1.0 / 24, accuracy: 1e-12)
+        guard case .bent(let stops) = decision.status else { return XCTFail("expected bent, got \(decision.status)") }
+        XCTAssertLessThan(stops, 0)
+        let thirty = step(iso: 25600, duration: 1.0 / 60, fps: 30, mainsHz: nil)
+        XCTAssertEqual(try XCTUnwrap(thirty.setting).duration, 1.0 / 30, accuracy: 1e-12)
+        let night = step(iso: 6400, duration: 1.0 / 24, offset: -3)
+        XCTAssertEqual(night.status, .handedOver(tooBright: false), "out of reach, said so")
+        XCTAssertEqual(try XCTUnwrap(night.setting).duration, 1.0 / 24, accuracy: 1e-12)
+    }
+
+    func testThereIsNoJumpWhereTheISORunsOut() throws {
+        let below = try XCTUnwrap(step(iso: 6399, duration: 1.0 / 48, mainsHz: nil).setting)
+        let above = try XCTUnwrap(step(iso: 6401, duration: 1.0 / 48, mainsHz: nil).setting)
+        XCTAssertEqual(below.duration, above.duration, accuracy: 1e-4)
+        XCTAssertEqual(below.iso, above.iso, accuracy: 1)
+    }
+
+    func testBrightLightGlidesTheShutterInsteadOfHandingOver() throws {
+        let out = step(iso: 50, duration: 1.0 / 50, offset: 2)
+        XCTAssertEqual(out.mode, .motion)
+        let setting = try XCTUnwrap(out.setting)
+        XCTAssertEqual(setting.iso, 50, accuracy: 1e-9)
+        XCTAssertLessThan(setting.duration, 1.0 / 50, "the shutter shortens past the lowest ISO")
+        XCTAssertGreaterThan(setting.duration, 1.0 / 52, "softly: the dial starts from rest")
+        let first = step(.native, iso: 130, duration: 1.0 / 40)
+        XCTAssertEqual(first.mode, .motion, "the camera's exposure is taken over on the first step")
+        XCTAssertEqual(try XCTUnwrap(first.setting).duration, 1.0 / 50, accuracy: 1e-12)
+    }
+
+    /// Runs the loop against a meter that follows the exposure with a few frames of delay, as a camera's does.
+    private func glide(from iso: Double, light: (Int) -> Double, frames: Int, bias: Double = 0) -> [Double] {
+        var setting = CineExposure.Setting(iso: iso, duration: 1.0 / 50)
+        var velocity = 0.0
+        var history: [Double] = []
+        let start = log2(iso)
+        for frame in 0 ..< frames {
+            // The meter sees the exposure of three frames ago against the light of now.
+            let seen = history.count >= 3 ? history[history.count - 3] : start
+            let offset = seen - light(frame)
+            let decision = MotionExposure.step(
+                mode: .motion, current: setting, offset: offset, fps: 25, limits: limits, mainsHz: 50,
+                policy: .holdShutter, bias: bias, velocity: velocity, interval: 1.0 / 30
+            )
+            setting = try! XCTUnwrap(decision.setting)
+            velocity = decision.velocity
+            history.append(log2(setting.iso))
+        }
+        return history
+    }
+
+    func testPanningIntoTheDarkGlidesWithoutStepsOrOvershoot() {
+        // From a bright window to a dark corner: three stops darker at once.
+        let path = glide(from: 800, light: { _ in log2(800) - 3 }, frames: 150)
+        let steps = zip(path.dropFirst(), path).map { $0 - $1 }
+        XCTAssertLessThanOrEqual(steps.map(abs).max()!, MotionExposure.glideSpeed / 30 + 1e-9, "no frame moves more than the top speed")
+        let jerks = zip(steps.dropFirst(), steps).map { abs($0 - $1) }
+        XCTAssertLessThanOrEqual(jerks.max()!, MotionExposure.glideAccel / 900 + 1e-9, "the speed itself changes smoothly")
+        XCTAssertTrue(steps.allSatisfy { $0 <= 1e-9 }, "always the same way: no hunting")
+        XCTAssertEqual(path.last!, log2(800) - 3, accuracy: MotionExposure.glideQuiet + 0.02, "and it gets there")
+    }
+
+    func testETTRBiasExposesToTheRight() throws {
+        let path = glide(from: 400, light: { _ in log2(400) }, frames: 120, bias: 0.7)
+        XCTAssertEqual(path.last!, log2(400) + 0.7, accuracy: MotionExposure.glideQuiet + 0.02)
+        let held = step(iso: 400, duration: 1.0 / 50, offset: 0.7, bias: 0.7)
+        XCTAssertEqual(held.setting, .init(iso: 400, duration: 1.0 / 50))
+        XCTAssertEqual(held.status, .cinematic)
+    }
+
+    func testTheClassicLoopIsUnchanged() throws {
+        // RCamera's loop still slows the shutter past the comfortable ISO.
+        let classic = MotionExposure.step(mode: .motion, current: .init(iso: 1600, duration: 1.0 / 48), offset: 0, fps: 24, limits: limits)
+        XCTAssertGreaterThan(try XCTUnwrap(classic.setting).duration, 1.0 / 48)
+    }
+}
+
+final class MeterWatchTests: XCTestCase {
+    func testADarkSceneIsLeftAlone() {
+        var watch = MeterWatch()
+        // Deep water: the loop is at its brightest, the meter says far too dark and the picture is dark.
+        for _ in 0 ..< 200 {
+            XCTAssertFalse(watch.check(offset: -4, pictureLuma: 0.05))
+        }
+    }
+
+    func testChangingLightIsLeftAlone() {
+        var watch = MeterWatch()
+        for step in 0 ..< 200 {
+            let offset = -3.5 * sin(Double(step) / 20)
+            // Brighter picture when the meter says too bright, darker when too dark: they agree.
+            XCTAssertFalse(watch.check(offset: offset, pictureLuma: 0.45 + offset / 10))
+        }
+    }
+
+    func testBlackPictureWithAMeterSayingTooBrightTestsAgain() {
+        var watch = MeterWatch()
+        for _ in 1 ..< MeterWatch.stuckSteps {
+            XCTAssertFalse(watch.check(offset: 4, pictureLuma: 0.02))
+        }
+        XCTAssertTrue(watch.check(offset: 4, pictureLuma: 0.02))
+    }
+
+    func testWhitePictureWithAMeterSayingTooDarkTestsAgain() {
+        var watch = MeterWatch()
+        var fired = false
+        for _ in 0 ..< MeterWatch.stuckSteps { fired = watch.check(offset: -4, pictureLuma: 0.95) || fired }
+        XCTAssertTrue(fired)
+    }
+
+    func testNoPictureReadingJudgesNothing() {
+        var watch = MeterWatch()
+        for _ in 0 ..< 100 { XCTAssertFalse(watch.check(offset: 4, pictureLuma: nil)) }
+    }
+}
+
+final class HighlightGuardTests: XCTestCase {
+    func testClippingTakesTheBiasBackAndClearSkiesReturnIt() {
+        var guardrail = HighlightGuard(bias: 0.7)
+        XCTAssertEqual(guardrail.update(target: 0.7, clippedShare: 0), 0.7)
+        XCTAssertEqual(guardrail.update(target: 0.7, clippedShare: 0.05), 0.55, accuracy: 1e-9)
+        for _ in 0 ..< 20 { guardrail.update(target: 0.7, clippedShare: 0.05) }
+        XCTAssertEqual(guardrail.bias, HighlightGuard.floor, "never under the floor")
+        // In between the limits it holds.
+        XCTAssertEqual(guardrail.update(target: 0.7, clippedShare: 0.005), HighlightGuard.floor)
+        guardrail.update(target: 0.7, clippedShare: 0)
+        XCTAssertEqual(guardrail.bias, HighlightGuard.floor + HighlightGuard.risePerUpdate, accuracy: 1e-9)
+        for _ in 0 ..< 200 { guardrail.update(target: 0.7, clippedShare: 0) }
+        XCTAssertEqual(guardrail.bias, 0.7, accuracy: 1e-9, "back to the target, not past it")
+        XCTAssertEqual(HighlightGuard.floor, 0, "never darker than the camera's own metering")
+        XCTAssertEqual(guardrail.update(target: 0.3, clippedShare: 0), 0.3, "a lower target applies at once")
+        XCTAssertEqual(guardrail.update(target: 1, clippedShare: nil), 1, "nothing measured: the target")
+    }
+
+    func testOnlyAPileUpNearTheTopCountsAsClipping() {
+        let spread = (0 ..< 100).map { 0.1 + Double($0) * 0.008 } // 0.1 ... 0.892, no pile-up
+        XCTAssertEqual(HighlightMeter.clippedShare(levels: spread), 0.01, accuracy: 1e-9, "only the brightest sample")
+        let clipped = Array(repeating: 0.4, count: 90) + Array(repeating: 0.9, count: 10)
+        XCTAssertEqual(HighlightMeter.clippedShare(levels: clipped), 0.1, accuracy: 1e-9)
+        let dim = Array(repeating: 0.3, count: 90) + Array(repeating: 0.6, count: 10)
+        XCTAssertEqual(HighlightMeter.clippedShare(levels: dim), 0, "a low peak is no clip point")
+        XCTAssertEqual(HighlightMeter.clippedShare(levels: []), 0)
+        XCTAssertEqual(HighlightMeter.level(videoRangeCode: 64), 0)
+        XCTAssertEqual(HighlightMeter.level(videoRangeCode: 940), 1)
+        XCTAssertEqual(HighlightMeter.level(videoRangeCode: 1023), 1)
+    }
+}
+
 final class CameraChoiceSettingsTests: XCTestCase {
     func testSeparateCamerasAndAutoMacroStartOffAndSurviveARoundTrip() throws {
         var settings = AppSettings()
@@ -191,11 +361,6 @@ final class ExposureAssistTests: XCTestCase {
         XCTAssertTrue(ExposureAssist.zebraStripe(x: 4, y: 4, phase: 8))
     }
 
-    func testWhiteBalanceLabels() throws {
-        XCTAssertEqual(WhiteBalanceSteps.label(kelvin: nil), "AUTO")
-        XCTAssertEqual(WhiteBalanceSteps.label(kelvin: 5600), "5600K")
-        XCTAssertTrue(WhiteBalanceSteps.tints.contains(0))
-    }
 }
 
 final class WaveformTests: XCTestCase {
@@ -364,7 +529,6 @@ final class ProSettingsTests: XCTestCase {
         let settings = try JSONDecoder().decode(AppSettings.self, from: old)
         XCTAssertTrue(settings.autoMotion)
         XCTAssertFalse(settings.zebra || settings.focusPeaking || settings.falseColor || settings.histogram || settings.waveform)
-        XCTAssertNil(settings.whiteBalanceKelvin)
         XCTAssertEqual(settings.videoFPS, 24)
     }
 
@@ -373,9 +537,6 @@ final class ProSettingsTests: XCTestCase {
         settings.zebra = true
         settings.histogram = true
         settings.waveform = true
-        settings.lockWhiteBalanceWhileRecording = true
-        settings.whiteBalanceKelvin = 5600
-        settings.whiteBalanceTint = -15
         settings.autoMotion = false
         let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         XCTAssertEqual(decoded, settings)

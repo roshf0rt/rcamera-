@@ -31,8 +31,7 @@ struct GradeParams {
     float previousMix;
     // Manual regulators, applied before the LUT. Neutral values change nothing.
     float exposure;
-    float temp;
-    float tint;
+    float highlightStrength;
     float contrast;
     float shadows;
     float midpoint;
@@ -146,9 +145,6 @@ static float dynamicRange(float x, constant GradeParams &p) {
 /// The manual regulators, in the order `ToneMath.regulate` runs them.
 static float3 regulate(float3 c, constant GradeParams &p) {
     c *= p.exposure;
-    c.r += 0.06 * p.temp + 0.02 * p.tint;
-    c.g -= 0.04 * p.tint;
-    c.b += -0.06 * p.temp + 0.02 * p.tint;
     c = float3(toneRegion(c.r, p), toneRegion(c.g, p), toneRegion(c.b, p));
     c = (c - 0.5) * p.contrast + 0.5;
     c = c * (1.0 - 0.25 * p.fade) + 0.12 * p.fade;
@@ -176,11 +172,19 @@ static float3 applyLUT(float3 color, texture3d<float> lut, constant GradeParams 
     return lut.sample(linearClamp, coordinate).rgb;
 }
 
+// HighlightCurve.apply in CameraCore. Limit the shift before any channel clips.
+static float3 applyHighlights(float3 rgb, float strength) {
+    if (strength == 0.0) return rgb;
+    float t = saturate((dot(rgb, kLuma) - 0.35) / 0.65);
+    float delta = strength * 0.65 * t * t * (1.0 - t);
+    return rgb + clamp(delta, -min(rgb.r, min(rgb.g, rgb.b)), 1.0 - max(rgb.r, max(rgb.g, rgb.b)));
+}
+
 /// Regulators, then the LUT, blended by film strength.
 static float3 gradeColor(float3 source, texture3d<float> lut, constant GradeParams &p) {
     float3 regulated = regulate(source, p);
     float3 graded = applyLUT(regulated, lut, p);
-    return mix(regulated, graded, p.filmStrength);
+    return applyHighlights(mix(regulated, graded, p.filmStrength), p.highlightStrength);
 }
 
 /// Highlight mask at reduced size. Each thread samples the graded color at the middle of its block.

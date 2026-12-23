@@ -26,6 +26,8 @@ final class AppModel {
     @ObservationIgnored private let presetLibrary: PresetLibrary
     @ObservationIgnored private let captureStore: CaptureStore
     @ObservationIgnored private let settingsStore: SettingsStore
+    @ObservationIgnored private var lookTask: Task<Void, Never>?
+    @ObservationIgnored private var cacheOrder: [String] = []
     @ObservationIgnored private var lookCache: [String: FilmLook] = [:]
     @ObservationIgnored private var arriPairTasks: [LUTSlot: Task<ArriLook.Pair?, Never>] = [:]
 
@@ -43,7 +45,10 @@ final class AppModel {
         }
         settingsStore = SettingsStore(url: base.appendingPathComponent("settings.json"))
 
-        let loaded = settingsStore.load()
+        var loaded = settingsStore.load()
+        if !presetLibrary.presets.contains(where: { $0.id == loaded.selectedPresetID && !$0.isHidden }) {
+            loaded.selectedPresetID = presetLibrary.presets.first(where: { !$0.isHidden })?.id ?? "preset-1"
+        }
         settings = loaded
         presets = presetLibrary.presets
         captures = captureStore.records
@@ -52,8 +57,9 @@ final class AppModel {
         _ = try? captureStore.purgeExpiredRAW()
         captures = captureStore.records
 
+        engine.onSourceChanged = { [weak self] in self?.pushLooks() }
         engine.onPhoto = { [weak self] result in self?.ingest(photo: result) }
-        engine.onVideo = { [weak self] url, keepsLog in self?.ingest(videoAt: url, keepsLog: keepsLog) }
+        engine.onVideo = { [weak self] url, keepsLog, log2 in self?.ingest(videoAt: url, keepsLog: keepsLog, log2: log2) }
         engine.onModeChanged = { [weak self] mode in self?.updateSettings { $0.lastCaptureMode = mode } }
         engine.onFormatFallback = { [weak self] format in
             self?.updateSettings {
@@ -208,9 +214,22 @@ final class AppModel {
     func updateSettings(_ change: (inout AppSettings) -> Void) {
         var updated = settings
         change(&updated)
+        if engine.isRecording {
+            updated.videoFPS = settings.videoFPS
+            updated.videoResolution = settings.videoResolution
+            updated.videoProfile = settings.videoProfile
+            updated.autoMotion = settings.autoMotion
+            updated.separateCameras = settings.separateCameras
+        } else if updated.videoResolution != settings.videoResolution,
+                  let rates = engine.frameRates[updated.videoResolution.size.width], !rates.isEmpty,
+                  !rates.contains(updated.videoFPS) {
+            let requested = updated.videoFPS
+            updated.videoFPS = rates.last { $0 <= requested } ?? rates[0]
+        }
         guard updated != settings else { return }
         let togglesChanged = updated.grainLevel != settings.grainLevel
             || updated.halationLevel != settings.halationLevel
+
         settings = updated
         try? settingsStore.save(updated)
         engine.update(settings: updated)
@@ -249,6 +268,7 @@ final class AppModel {
     }
 
     func selectPreset(_ id: String) {
+        guard id != settings.selectedPresetID else { return }
         updateSettings { $0.selectedPresetID = id }
         pushLooks()
     }
@@ -326,6 +346,7 @@ final class AppModel {
         let photoURL = presetLibrary.lutURL(for: preset.id, slot: .photo)
         let videoURL = presetLibrary.lutURL(for: preset.id, slot: .video)
         let logURL = presetLibrary.lutURL(for: preset.id, slot: .appleLog)
+        let log2URL = presetLibrary.appleLog2URL(for: preset.id)
         let pair = usesArriPair ? await arriPair(for: slot) : nil
         let lut: LUT3D? = await Task.detached(priority: .userInitiated) {
             if let pair { return pair.mixed(crossover: crossover) }
@@ -336,6 +357,8 @@ final class AppModel {
                 return Self.parseLUT(videoURL ?? photoURL)
             case .appleLog:
                 if let log = Self.parseLUT(logURL) { return log }
+                // A look made for Apple Log 2 only: Apple Log frames are turned into Apple Log 2 first.
+                if let log2 = Self.parseLUT(log2URL) { return AppleLog.forLog1(log2) }
                 let neutral = Self.neutralAppleLog
                 return Self.parseLUT(videoURL ?? photoURL).map { neutral.followed(by: $0) } ?? neutral
             }
@@ -349,7 +372,7 @@ final class AppModel {
         let look = FilmLook(lut: lut, grain: preset.grain, halation: preset.halation, adjustments: adjustments)
         // Every slider step makes a new 65^3 LUT (4 MB), so only the newest ARRI mix of each kind is kept.
         if usesArriPair { lookCache = lookCache.filter { !$0.key.hasPrefix("\(preset.id)|\(slot.rawValue)|") } }
-        lookCache[key] = look
+        if !Task.isCancelled { cache(look, key: key) }
         return look
     }
 
@@ -371,11 +394,24 @@ final class AppModel {
 
     nonisolated static let neutralAppleLog = AppleLog.neutralRec709LUT()
 
-    /// Loads every preset's photo look in the background, so the first switch to each is instant too.
-    func prepareLooks() async {
-        for preset in presets {
-            _ = await baseLook(for: preset)
-        }
+    /// The preset's Apple Log look for Apple Log 2 frames: the exact Log 2 → Log conversion baked in front of its
+    /// Apple Log LUT (or the neutral chain), so Log LUTs work unchanged.
+    func appleLog2Look(for preset: Preset) async -> FilmLook {
+        let key = "\(preset.id)|appleLog2|\(preset.adjustments.crossover)"
+        if let cached = lookCache[key] { return cached }
+        let base = await baseLook(for: preset, slot: .appleLog)
+        let log2URL = presetLibrary.appleLog2URL(for: preset.id)
+        let lut = base.lut
+        // The preset's own Apple Log 2 LUT when it has one, otherwise its Apple Log chain behind the conversion.
+        let converted = await Task.detached(priority: .userInitiated) {
+            Self.parseLUT(log2URL) ?? AppleLog.forLog2(lut ?? Self.neutralAppleLog)
+        }.value
+        if let cached = lookCache[key] { return cached }
+        let look = FilmLook(lut: converted, grain: base.grain, halation: base.halation, adjustments: base.adjustments)
+        // ARRI makes a new mix on every Crossover step; keep only the newest.
+        if preset.id == ArriLook.presetID { lookCache = lookCache.filter { !$0.key.hasPrefix("\(preset.id)|appleLog2|") } }
+        if !Task.isCancelled { cache(look, key: key) }
+        return look
     }
 
     /// The preset's look with grain and halation at the given levels, as on the camera screen.
@@ -406,7 +442,12 @@ final class AppModel {
     /// The preset's look with the camera-screen grain and halation toggles applied.
     func cameraLook(for preset: Preset, slot: LUTSlot = .photo) async -> FilmLook {
         let base = await baseLook(for: preset, slot: slot)
-        return base.with(
+        return atCameraLevels(base)
+    }
+
+    /// The camera-screen grain and halation levels on a look.
+    private func atCameraLevels(_ base: FilmLook) -> FilmLook {
+        base.with(
             grain: min(1, base.grain * settings.grainLevel.multiplier),
             halation: base.halation * settings.halationLevel.multiplier,
             adjustments: base.adjustments
@@ -416,14 +457,34 @@ final class AppModel {
     /// Resolves the selected preset in the background, then hands it to the camera. The old look stays on
     /// screen until then, and the camera crossfades to the new one.
     private func pushLooks() {
+        lookTask?.cancel()
         let preset = selectedPreset
-        Task {
-            let photo = await cameraLook(for: preset, slot: .photo)
-            let video = await cameraLook(for: preset, slot: .video)
-            let appleLog = await cameraLook(for: preset, slot: .appleLog)
-            guard preset.id == selectedPreset.id else { return }
-            engine.setLooks(CameraEngine.Looks(photo: photo, video: video, appleLog: appleLog))
+        let source = engine.source
+        lookTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let base: FilmLook
+            switch source {
+            case .photo: base = await baseLook(for: preset)
+            case .sdr: base = await baseLook(for: preset, slot: .video)
+            case .log: base = await baseLook(for: preset, slot: .appleLog)
+            case .log2: base = await appleLog2Look(for: preset)
+            }
+            guard !Task.isCancelled else { return }
+            // Upload on a worker, before the capture queue sees the new look.
+            await Task.detached(priority: .userInitiated) {
+                if let device = MetalGrader.shared?.device { _ = base.texture(on: device) }
+            }.value
+            guard !Task.isCancelled, preset.id == selectedPreset.id else { return }
+            engine.setLook(atCameraLevels(base), for: source)
         }
+    }
+
+    private func cache(_ look: FilmLook, key: String) {
+        // A 65³ LUT plus its GPU copy takes over 6 MiB. Keep a bounded working set.
+        cacheOrder.removeAll { $0 == key || lookCache[$0] == nil }
+        cacheOrder.append(key)
+        lookCache[key] = look
+        while cacheOrder.count > 10 { lookCache.removeValue(forKey: cacheOrder.removeFirst()) }
     }
 
     private static func describe(_ error: LUTError) -> String {
@@ -518,8 +579,8 @@ final class AppModel {
         let frame = settings.frame
 
         Task {
-            let look = await cameraLook(for: preset, slot: .photo)
             let place = saveLocation ? await location.currentPlaceName() : nil
+            let look = await cameraLook(for: preset, slot: .photo)
             let developed = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.develop(
                     raw: photo.raw,
@@ -581,7 +642,7 @@ final class AppModel {
         }
     }
 
-    private func ingest(videoAt tempURL: URL, keepsLog: Bool) {
+    private func ingest(videoAt tempURL: URL, keepsLog: Bool, log2: Bool = false) {
         let preset = selectedPreset
         let saveLocation = settings.savesLocation
         let grain = settings.grainLevel
@@ -597,6 +658,7 @@ final class AppModel {
                 grainLevel: grain,
                 halationLevel: halation,
                 logVideo: keepsLog,
+                logVersion2: keepsLog && log2,
                 crossover: preset.id == ArriLook.presetID ? preset.adjustments.crossover : nil
             )
             do {
@@ -627,10 +689,10 @@ final class AppModel {
     }
 
     /// The look a Log video is graded with: the preset's Apple Log look, with grain and halation at the given levels.
-    func videoDevelopLook(presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil) async -> FilmLook? {
+    func videoDevelopLook(presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil, log2: Bool = false) async -> FilmLook? {
         guard var preset = preset(id: presetID) else { return nil }
         if presetID == ArriLook.presetID, let crossover { preset.adjustments.crossover = crossover }
-        let base = await baseLook(for: preset, slot: .appleLog)
+        let base = log2 ? await appleLog2Look(for: preset) : await baseLook(for: preset, slot: .appleLog)
         return base.with(
             grain: min(1, base.grain * grain.multiplier),
             halation: base.halation * halation.multiplier,
@@ -643,14 +705,14 @@ final class AppModel {
     @discardableResult
     func redevelopVideo(_ record: CaptureRecord, presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil) async -> Bool {
         let crossover = presetID == ArriLook.presetID ? crossover : nil
-        guard let look = await videoDevelopLook(presetID: presetID, grain: grain, halation: halation, crossover: crossover) else { return false }
+        guard let look = await videoDevelopLook(presetID: presetID, grain: grain, halation: halation, crossover: crossover, log2: record.logVersion2) else { return false }
         let id = record.id
         let source = captureStore.url(.video, for: id)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("redevelop-\(UUID().uuidString).mov")
         videoProgress[id] = 0
         defer { videoProgress[id] = nil }
         do {
-            try await VideoRedeveloper.develop(source: source, output: temporary, look: look) { [weak self] value in
+            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, bitrate: settings.videoBitrate) { [weak self] value in
                 Task { @MainActor in self?.videoProgress[id] = value }
             }
             let output = captureStore.url(.processedVideo, for: id)

@@ -2,21 +2,12 @@ import CameraCore
 import PhotosUI
 import SwiftUI
 
-/// The preset editor, in the three tabs of mood.camera: Emulation (strength and colour balance), Quality
-/// (grain, halation, fringing, bloom, film speed) and Tone (contrast, curve, fade, mute, contrast
-/// curves). A live preview on top shows the look on a test picture; holding it shows the picture untouched.
 /// Every change is saved as soon as the control is released.
 struct PresetEditorView: View {
     @Environment(AppModel.self) private var model
     let presetID: String
     /// Opens a newly created preset; without it the new preset is only selected.
     var onCreated: ((String) -> Void)?
-
-    enum Tab: String, CaseIterable {
-        case emulation = "EMULATION"
-        case quality = "QUALITY"
-        case tone = "TONE"
-    }
 
     /// What the preview shows.
     enum PreviewSource: Equatable {
@@ -25,13 +16,9 @@ struct PresetEditorView: View {
         case picked
     }
 
-    @State private var tab: Tab = .emulation
     @State private var name = ""
     @State private var grain = 0.0
     @State private var halation = 0.0
-    /// What grain and halation were when the preset opened: where a double tap puts their sliders back.
-    @State private var openingGrain = 0.0
-    @State private var openingHalation = 0.0
     @State private var adjustments = LookAdjustments.neutral
     @State private var loaded = false
     @State private var lut: LUT3D?
@@ -52,7 +39,6 @@ struct PresetEditorView: View {
     @State private var confirmDelete = false
     @Environment(\.dismiss) private var dismiss
 
-    /// Built-in presets only change film speed and contrast curve, as in mood.
     private var isCustom: Bool { current.isCustom }
 
     private var preset: Preset? { model.preset(id: presetID) }
@@ -67,7 +53,6 @@ struct PresetEditorView: View {
             nameBar
             previewCard
             if isCustom {
-                tabBar
                 customControls
             } else {
                 builtInControls
@@ -138,25 +123,13 @@ struct PresetEditorView: View {
         name = preset.name
         grain = preset.grain
         halation = preset.halation
-        openingGrain = preset.grain
-        openingHalation = preset.halation
         adjustments = preset.adjustments
     }
 
-    /// Built-in preset: the Quality and Tone wheels, like mood's preset screen.
     private var builtInControls: some View {
         ScrollView {
             VStack(spacing: 10) {
-                WheelPicker(title: "Quality", labels: FilmSpeed.allCases.map(\.label), index: selectedSpeed) { index in
-                    var g = grain
-                    FilmSpeed.allCases[index].apply(grain: &g, to: &adjustments)
-                    grain = g
-                    save()
-                }
-                WheelPicker(title: "Tone", labels: ContrastCurve.allCases.map { $0.label.uppercased() }, index: selectedCurve) { index in
-                    ContrastCurve.allCases[index].apply(to: &adjustments)
-                    save()
-                }
+                highlightControls
                 grid {
                     continuousTile("LUT strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength) { String(format: "%.0f%%", $0 * 100) }
                     continuousTile("Saturation", value: $adjustments.saturation, range: 0 ... 2, reset: LookAdjustments.neutral.saturation) { String(format: "%.2f×", $0) }
@@ -164,7 +137,7 @@ struct PresetEditorView: View {
                 }
                 cardSection
                     .padding(.top, 6)
-                Text("Built-in presets keep their LUT and colour grade. LUT strength and saturation are yours to set. To change anything else, make your own preset from this one.")
+                Text("Curves shape the bright parts of the image after the LUT. Original keeps the filter unchanged.")
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -186,24 +159,17 @@ struct PresetEditorView: View {
         .scrollIndicators(.hidden)
     }
 
-    /// Custom preset: every regulator, in mood's three tabs.
     private var customControls: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                switch tab {
-                case .emulation: emulation
-                case .quality: quality
-                case .tone: tone
-                }
+                highlightControls
+                emulation
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
             .padding(.bottom, 40)
-            .id(tab)
-            .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
         .scrollIndicators(.hidden)
-        .animation(.spring(response: 0.35, dampingFraction: 0.88), value: tab)
     }
 
     // MARK: Preview
@@ -401,46 +367,21 @@ struct PresetEditorView: View {
         .padding(.horizontal, 16)
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(Tab.allCases, id: \.self) { item in
-                Button {
-                    Haptics.selection()
-                    tab = item
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 12, weight: .bold))
-                        .tracking(0.8)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(tab == item ? Color.black : Theme.secondaryText)
-                        .background {
-                            if tab == item {
-                                Capsule().fill(Theme.accent).matchedGeometryEffect(id: "tab", in: tabSpace)
-                            }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
+    private var highlightControls: some View {
+        section("Highlights") {
+            let curves = HighlightCurve.allCases
+            chips(curves.map(\.label), selected: curves.firstIndex(of: adjustments.highlightCurve)) { index in
+                adjustments.highlightCurve = curves[index]
+                save()
             }
         }
-        .padding(4)
-        .background(Capsule().fill(Theme.chrome.opacity(0.7)))
-        .padding(.horizontal, 16)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: tab)
     }
-
-    @Namespace private var tabSpace
-
-    // MARK: Tabs
 
     private var emulation: some View {
         VStack(alignment: .leading, spacing: 18) {
             grid {
                 continuousTile("Strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength) { String(format: "%.0f%%", $0 * 100) }
                 continuousTile("Saturation", value: $adjustments.saturation, range: 0 ... 2, reset: LookAdjustments.neutral.saturation) { String(format: "%.2f×", $0) }
-                continuousTile("Temp", value: $adjustments.temp, range: -1 ... 1, reset: LookAdjustments.neutral.temp) { Regulator.temp.format($0) }
-                continuousTile("Tint", value: $adjustments.tint, range: -1 ... 1, reset: LookAdjustments.neutral.tint) { Regulator.tint.format($0) }
                 continuousTile("Hue", value: $adjustments.hue, range: -30 ... 30, reset: LookAdjustments.neutral.hue) { Regulator.hue.format($0) }
             }
             section("Colour chart") {
@@ -448,66 +389,6 @@ struct PresetEditorView: View {
             }
             lutSection
             cardSection
-        }
-    }
-
-    private var quality: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            section("Film speed") {
-                chips(FilmSpeed.allCases.map(\.label), selected: selectedSpeed) { index in
-                    var g = grain
-                    FilmSpeed.allCases[index].apply(grain: &g, to: &adjustments)
-                    grain = g
-                    save()
-                }
-            }
-            grid {
-                continuousTile("Grain level", value: $grain, range: 0 ... 1, reset: openingGrain) { String(Int(($0 * 10).rounded())) }
-                steppedTile("Grain size", labels: ["Fine", "Medium", "Coarse", "Heavy"], values: [1, 2, 3, 4], value: $adjustments.grainSize, reset: LookAdjustments.neutral.grainSize)
-                steppedTile("Halation", labels: ["Off", "Low", "Medium", "High"], values: [0, 1.0 / 3, 2.0 / 3, 1], value: $halation, reset: openingHalation)
-                steppedTile("Aberration", labels: ["Off", "Low", "Medium", "High"], values: [0, 1, 2, 4], value: $adjustments.chromaticAberration, reset: LookAdjustments.neutral.chromaticAberration)
-                steppedTile("Bloom", labels: ["Off", "Low", "Medium", "High"], values: [0, 1.0 / 3, 2.0 / 3, 1], value: $adjustments.bloom, reset: LookAdjustments.neutral.bloom)
-                continuousTile("Sharpness", value: $adjustments.sharpness, range: -0.5 ... 0.5, reset: LookAdjustments.neutral.sharpness) { Regulator.sharpness.format($0) }
-            }
-        }
-    }
-
-    private var tone: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            section("Contrast curve") {
-                chips(ContrastCurve.allCases.map(\.label), selected: selectedCurve) { index in
-                    ContrastCurve.allCases[index].apply(to: &adjustments)
-                    save()
-                }
-            }
-            grid {
-                continuousTile("Contrast", value: $adjustments.contrast, range: 0.5 ... 1.5, reset: LookAdjustments.neutral.contrast) { String(format: "%.2f×", $0) }
-                continuousTile("Shadows", value: $adjustments.shadows, range: -1 ... 1, reset: LookAdjustments.neutral.shadows) { Regulator.shadows.format($0) }
-                continuousTile("Midtones", value: $adjustments.midpoint, range: -1 ... 1, reset: LookAdjustments.neutral.midpoint) { Regulator.midpoint.format($0) }
-                continuousTile("Highlights", value: $adjustments.highlights, range: -1 ... 1, reset: LookAdjustments.neutral.highlights) { Regulator.highlights.format($0) }
-                continuousTile("Fade", value: $adjustments.fade, range: 0 ... 1, reset: LookAdjustments.neutral.fade) { String(format: "%.0f%%", $0 * 100) }
-                continuousTile("Mute", value: $adjustments.mute, range: 0 ... 1, reset: LookAdjustments.neutral.mute) { String(format: "%.0f%%", $0 * 100) }
-                continuousTile("Brightness", value: $adjustments.postExposure, range: -1 ... 1, reset: LookAdjustments.neutral.postExposure) { Regulator.postExposure.format($0) }
-            }
-        }
-    }
-
-    /// The film speed whose values the preset has now, if any.
-    private var selectedSpeed: Int? {
-        FilmSpeed.allCases.firstIndex { speed in
-            var g = grain
-            var a = adjustments
-            speed.apply(grain: &g, to: &a)
-            return g == grain && a == adjustments
-        }
-    }
-
-    /// The contrast curve whose values the preset has now, if any.
-    private var selectedCurve: Int? {
-        ContrastCurve.allCases.firstIndex { curve in
-            var a = adjustments
-            curve.apply(to: &a)
-            return a == adjustments
         }
     }
 
@@ -621,28 +502,6 @@ struct PresetEditorView: View {
             save()
         }) {
             ResettableSlider(value: value, range: range, reset: reset) { editing in
-                if !editing { save() }
-            }
-        }
-    }
-
-    /// Stops the slider on fixed values, the way mood's Off / Low / Medium / High controls do.
-    private func steppedTile(_ title: String, labels: [String], values: [Double], value: Binding<Double>, reset: Double) -> some View {
-        let index = Binding<Double>(
-            get: {
-                let current = value.wrappedValue
-                let nearest = values.indices.min { abs(values[$0] - current) < abs(values[$1] - current) } ?? 0
-                return Double(nearest)
-            },
-            set: { value.wrappedValue = values[min(max(Int($0.rounded()), 0), values.count - 1)] }
-        )
-        let text = labels[min(max(Int(index.wrappedValue.rounded()), 0), labels.count - 1)]
-        let resetIndex = Double(values.indices.min { abs(values[$0] - reset) < abs(values[$1] - reset) } ?? 0)
-        return DialTile(title: title, valueText: text, reset: {
-            value.wrappedValue = reset
-            save()
-        }) {
-            ResettableSlider(value: index, range: 0 ... Double(values.count - 1), reset: resetIndex, step: 1) { editing in
                 if !editing { save() }
             }
         }

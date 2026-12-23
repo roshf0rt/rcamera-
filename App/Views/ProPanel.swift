@@ -16,8 +16,7 @@ struct ProRow: View {
         if settings.falseColor { names.append("FALSE") }
         if settings.histogram { names.append("HIST") }
         if settings.waveform { names.append("WAVE") }
-        if settings.whiteBalanceKelvin != nil { names.append(WhiteBalanceSteps.label(kelvin: settings.whiteBalanceKelvin)) }
-        if mode == .video, settings.lockExposureWhileRecording || settings.lockWhiteBalanceWhileRecording { names.append("REC LOCK") }
+        if mode == .video, settings.lockExposureWhileRecording { names.append("REC LOCK") }
         return names
     }
 
@@ -31,7 +30,7 @@ struct ProRow: View {
                     .padding(.horizontal, 8)
                     .frame(height: 22)
                     .background(Capsule().fill(Theme.accent))
-                Text(active.isEmpty ? "Exposure tools, white balance" : active.joined(separator: " · "))
+                Text(active.isEmpty ? "Exposure tools" : active.joined(separator: " · "))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(active.isEmpty ? Theme.secondaryText : .white)
                     .lineLimit(1)
@@ -51,7 +50,7 @@ struct ProRow: View {
 }
 
 /// Tools for those who want them, kept out of the way under PRO in the options shade: aids drawn on the
-/// viewfinder only, white balance, and for video AutoMotion and the recording locks.
+/// viewfinder only, and for video AutoMotion and the recording locks.
 struct ProPanel: View {
     let mode: CaptureMode
     let settings: AppSettings
@@ -96,23 +95,6 @@ struct ProPanel: View {
                     LazyVGrid(columns: columns, spacing: 10) {
                         tool("AutoMotion", text: "180°", on: settings.autoMotion) { $0.autoMotion.toggle() }
                         tool("AE lock REC", symbol: "lock.circle", on: settings.lockExposureWhileRecording) { $0.lockExposureWhileRecording.toggle() }
-                        tool("WB lock REC", symbol: "lock.square", on: settings.lockWhiteBalanceWhileRecording) { $0.lockWhiteBalanceWhileRecording.toggle() }
-                    }
-                }
-            }
-
-            section("WHITE BALANCE") {
-                VStack(alignment: .leading, spacing: 8) {
-                    chips(["AUTO"] + WhiteBalanceSteps.kelvins.map { "\($0)K" },
-                          selected: settings.whiteBalanceKelvin.map { "\($0)K" } ?? "AUTO") { title in
-                        update { $0.whiteBalanceKelvin = title == "AUTO" ? nil : Int(title.dropLast()) }
-                    }
-                    if settings.whiteBalanceKelvin != nil {
-                        chips(WhiteBalanceSteps.tints.map(Self.tintLabel), selected: Self.tintLabel(settings.whiteBalanceTint)) { title in
-                            if let index = WhiteBalanceSteps.tints.map(Self.tintLabel).firstIndex(of: title) {
-                                update { $0.whiteBalanceTint = WhiteBalanceSteps.tints[index] }
-                            }
-                        }
                     }
                 }
             }
@@ -121,12 +103,6 @@ struct ProPanel: View {
         .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .padding(.horizontal, 10)
-        .animation(CameraView.panelSpring, value: settings.whiteBalanceKelvin != nil)
-    }
-
-    /// "G15", "0", "M15": green or magenta.
-    private static func tintLabel(_ tint: Int) -> String {
-        tint == 0 ? "TINT 0" : (tint < 0 ? "G\(-tint)" : "M\(tint)")
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -165,24 +141,6 @@ struct ProPanel: View {
         }
         .buttonStyle(.plain)
         .haptic(.selection, trigger: on)
-    }
-
-    private func chips(_ titles: [String], selected: String, pick: @escaping (String) -> Void) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(titles, id: \.self) { title in
-                    Button { pick(title) } label: {
-                        Text(title)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(title == selected ? Color.black : .white)
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(Capsule().fill(title == selected ? Theme.accent : Color.white.opacity(0.1)))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
     }
 }
 

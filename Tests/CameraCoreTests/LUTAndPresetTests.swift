@@ -90,11 +90,12 @@ final class PresetLibraryTests: XCTestCase {
 
     func testDefaultsHaveElevenNamedPresets() throws {
         let library = try PresetLibrary(storageDirectory: makeTempDirectory())
-        XCTAssertEqual(library.presets.count, 11)
-        XCTAssertEqual(library.presets.map(\.name), ["JaneSu", "ARRI", "Solstice", "Velvet", "Rise", "Carbon", "Clear", "Mosaic", "Silver", "Sienna", "Drift"])
-        XCTAssertEqual(library.presets.last?.id, "preset-4")
+        XCTAssertEqual(library.presets.count, PresetCatalog.defaultCount)
+        let classics = Array(library.presets.prefix(PresetCatalog.classicCount))
+        XCTAssertEqual(classics.map(\.name), ["JaneSu", "ARRI", "Solstice", "Velvet", "Rise", "Carbon", "Clear", "Mosaic", "Silver", "Sienna", "Drift"])
+        XCTAssertEqual(classics.last?.id, "preset-4")
         XCTAssertFalse(library.presets.contains(where: \.isHidden))
-        XCTAssertTrue(library.presets.allSatisfy { $0.grain > 0 }, "presets start with film grain")
+        XCTAssertTrue(classics.allSatisfy { $0.grain > 0 }, "presets start with film grain")
         XCTAssertFalse(library.hasLUT(for: "preset-1"))
     }
 
@@ -394,7 +395,7 @@ final class CustomPresetTests: XCTestCase {
         let original = edited
         edited.name = "Renamed"
         edited.halation = 0
-        edited.adjustments.temp = 0.8
+        edited.adjustments.bloom = 0.8
         edited.adjustments.hue = 20
         ContrastCurve.crush.apply(to: &edited.adjustments)
         FilmSpeed.iso800.apply(grain: &edited.grain, to: &edited.adjustments)
@@ -404,7 +405,7 @@ final class CustomPresetTests: XCTestCase {
         let stored = try XCTUnwrap(library.preset(id: original.id))
         XCTAssertEqual(stored.name, original.name)
         XCTAssertEqual(stored.halation, original.halation)
-        XCTAssertEqual(stored.adjustments.temp, 0)
+        XCTAssertEqual(stored.adjustments.bloom, 0)
         XCTAssertEqual(stored.adjustments.hue, 0)
         XCTAssertEqual(stored.adjustments.curve, .crush)
         XCTAssertEqual(stored.adjustments.contrast, edited.adjustments.contrast)
@@ -448,11 +449,11 @@ final class CustomPresetTests: XCTestCase {
         let reopened = try PresetLibrary(storageDirectory: directory)
         XCTAssertEqual(Array(reopened.presets.map(\.id).prefix(11)), PresetCatalog.displayOrder)
         XCTAssertEqual(reopened.preset(id: mine.id)?.isHidden, true)
-        XCTAssertEqual(reopened.presets.filter { !$0.isHidden }.count, 11)
+        XCTAssertEqual(reopened.presets.filter { !$0.isHidden }.count, PresetCatalog.visibleOrder.count)
 
         try reopened.setHidden(false, id: mine.id)
         XCTAssertEqual(try PresetLibrary(storageDirectory: directory).preset(id: mine.id)?.isHidden, false, "the order is adopted once")
-        for id in PresetCatalog.displayOrder { try reopened.setHidden(true, id: id) }
+        for id in PresetCatalog.visibleOrder { try reopened.setHidden(true, id: id) }
         XCTAssertEqual(reopened.presets.filter { !$0.isHidden }.count, 1, "one preset always stays visible")
     }
 
@@ -461,10 +462,10 @@ final class CustomPresetTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         var added = try library.addCustom(copying: library.presets[0], name: "Mine")
         added.name = "Mine 2"
-        added.adjustments.temp = 0.8
+        added.adjustments.bloom = 0.8
         try library.update(added)
         XCTAssertEqual(library.preset(id: added.id)?.name, "Mine 2")
-        XCTAssertEqual(library.preset(id: added.id)?.adjustments.temp, 0.8)
+        XCTAssertEqual(library.preset(id: added.id)?.adjustments.bloom, 0.8)
     }
 
     func testFromScratchStartsNeutralWithoutLUT() throws {
@@ -512,7 +513,7 @@ final class CustomPresetTests: XCTestCase {
         // An install from before the lock, with a built-in the user had tuned and renamed.
         var presets = library.presets
         presets[1].name = "My Carbon"
-        presets[1].adjustments.temp = 0.5
+        presets[1].adjustments.bloom = 0.5
         try JSONEncoder().encode(presets).write(to: directory.appendingPathComponent("presets.json"))
         try "3".write(to: directory.appendingPathComponent("catalog-revision"), atomically: true, encoding: .utf8)
 
@@ -520,7 +521,7 @@ final class CustomPresetTests: XCTestCase {
         XCTAssertEqual(reopened.preset(id: "preset-2"), PresetCatalog.defaults()[1])
         let copy = try XCTUnwrap(reopened.presets.first { $0.isCustom })
         XCTAssertEqual(copy.name, "My Carbon")
-        XCTAssertEqual(copy.adjustments.temp, 0.5)
+        XCTAssertEqual(copy.adjustments.bloom, 0.5)
         XCTAssertEqual(reopened.presets.count, PresetCatalog.defaultCount + 1)
 
         // Opening again does not copy twice.

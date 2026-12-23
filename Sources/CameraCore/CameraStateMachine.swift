@@ -12,6 +12,8 @@ public enum CameraPhase: Equatable, Sendable {
 public enum CameraEvent: Equatable, Sendable {
     case switchMode(CaptureMode)
     case switchDevice(LensID)
+    /// A native virtual-camera zoom changes the logical lens without changing session input or phase.
+    case updateZoomLens(LensID)
     case updateVideoConfiguration(VideoFormat)
     case startRecordingTap
     case stopRecordingTap
@@ -53,6 +55,12 @@ public struct CameraStateMachine: Sendable {
             return try switchMode(to: mode, event: event)
         case .switchDevice(let lens):
             return try switchDevice(to: lens, event: event)
+        case .updateZoomLens(let lens):
+            guard lens != .front, configuration.lens != .front, [.idle, .videoRecording, .reconfiguringMode, .reconfiguringVideoFormat].contains(phase) else {
+                throw CameraStateMachineError.insufficientTransition(from: phase, event: event)
+            }
+            configuration.lens = lens
+            return []
         case .updateVideoConfiguration(let format):
             // Accepted from any phase, including recording. The table shows no guard here.
             configuration.format = format
@@ -88,7 +96,7 @@ public struct CameraStateMachine: Sendable {
         case .videoRecordingDidFinish:
             // The table sends these phases to idle. The last mode stays in configuration.
             switch phase {
-            case .startingRecording, .finishingRecording, .videoRecording:
+            case .startingRecording, .finishingRecording, .videoRecording, .reconfiguringLensInRecording:
                 phase = .idle
             default:
                 break

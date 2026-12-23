@@ -1,6 +1,6 @@
 import Foundation
 
-/// Manual regulators on top of a preset's LUT: exposure, white balance, tone, colour, fade and the
+/// Manual regulators on top of a preset's LUT: exposure, tone, colour, fade and the
 /// film-speed values that set grain size, sharpness and colour fringing. Neutral values change nothing.
 /// The regulators follow mood.camera 2.4.0 (docs/research/mood-2.4.0/DATA_MODEL.md).
 public struct LookAdjustments: Codable, Equatable, Sendable {
@@ -8,10 +8,6 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
     public var postExposure: Double = 0
     public var contrast: Double = 1
     public var saturation: Double = 1
-    /// Blue (−) to amber (+).
-    public var temp: Double = 0
-    /// Green (−) to magenta (+).
-    public var tint: Double = 0
     /// Hue rotation in degrees.
     public var hue: Double = 0
     /// Shadows, midtones and highlights, −1...1.
@@ -39,6 +35,7 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
     public var crossover: Double = 0
     /// The contrast curve last applied, if any. Only used to show its name.
     public var curve: ContrastCurve?
+    public var highlightCurve: HighlightCurve = .neutral
 
     public init() {}
 
@@ -52,8 +49,6 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
         postExposure = Self.clamp(postExposure, -1, 1)
         contrast = Self.clamp(contrast, 0.5, 1.5)
         saturation = Self.clamp(saturation, 0, 2)
-        temp = Self.clamp(temp, -1, 1)
-        tint = Self.clamp(tint, -1, 1)
         hue = Self.clamp(hue, -30, 30)
         shadows = Self.clamp(shadows, -1, 1)
         midpoint = Self.clamp(midpoint, -1, 1)
@@ -74,8 +69,8 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case postExposure, contrast, saturation, temp, tint, hue, shadows, midpoint, highlights
-        case fade, mute, filmStrength, dynamicRange, grainSize, sharpness, chromaticAberration, bloom, crossover, curve
+        case postExposure, contrast, saturation, hue, shadows, midpoint, highlights
+        case fade, mute, filmStrength, dynamicRange, grainSize, sharpness, chromaticAberration, bloom, crossover, curve, highlightCurve
     }
 
     /// Missing keys keep their neutral values, so files written before a regulator existed still load.
@@ -88,8 +83,6 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
         postExposure = value(.postExposure, postExposure)
         contrast = value(.contrast, contrast)
         saturation = value(.saturation, saturation)
-        temp = value(.temp, temp)
-        tint = value(.tint, tint)
         hue = value(.hue, hue)
         shadows = value(.shadows, shadows)
         midpoint = value(.midpoint, midpoint)
@@ -104,6 +97,7 @@ public struct LookAdjustments: Codable, Equatable, Sendable {
         bloom = value(.bloom, bloom)
         crossover = value(.crossover, crossover)
         curve = try? c.decodeIfPresent(ContrastCurve.self, forKey: .curve)
+        highlightCurve = (try? c.decode(HighlightCurve.self, forKey: .highlightCurve)) ?? .neutral
         clamp()
     }
 }

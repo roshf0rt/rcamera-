@@ -27,8 +27,7 @@ private struct GradeParams {
     var previousLutOffset: Float = 0
     var previousMix: Float = 0
     var exposure: Float = 1
-    var temp: Float = 0
-    var tint: Float = 0
+    var highlightStrength: Float = 0
     var contrast: Float = 1
     var shadows: Float = 0
     var midpoint: Float = 0
@@ -230,8 +229,7 @@ final class MetalGrader: @unchecked Sendable {
         let regulators = RegulatorUniforms(look.adjustments)
         params.grainScale = Float(max(1, Double(min(crop.width, crop.height)) / 1080) * regulators.grainSizeScale)
         params.exposure = Float(regulators.exposure)
-        params.temp = Float(regulators.temp)
-        params.tint = Float(regulators.tint)
+        params.highlightStrength = Float(look.adjustments.highlightCurve.strength)
         params.contrast = Float(regulators.contrast)
         params.shadows = Float(regulators.shadows)
         params.midpoint = Float(regulators.midpoint)

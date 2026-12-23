@@ -55,17 +55,6 @@ public enum ExposureAssist {
     }
 }
 
-/// White balance the camera is held at: auto, or a colour temperature with a tint.
-public enum WhiteBalanceSteps {
-    public static let kelvins = [2800, 3200, 4000, 4800, 5600, 6500, 7500]
-    public static let tints = [-30, -15, 0, 15, 30]
-
-    /// "5600K", or "AUTO".
-    public static func label(kelvin: Int?) -> String {
-        kelvin.map { "\($0)K" } ?? "AUTO"
-    }
-}
-
 /// A luma waveform, as video monitors and Kino draw it: across are the columns of the picture as the phone
 /// is held, up the brightness, brighter where more pixels share that brightness in that column.
 public struct Waveform: Equatable, Sendable {

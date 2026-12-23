@@ -7,8 +7,6 @@ public enum Regulator: String, CaseIterable, Sendable {
     case contrast
     case dynamicRange
     case saturation
-    case temp
-    case tint
     case hue
     case highlights
     case midpoint
@@ -27,8 +25,6 @@ public enum Regulator: String, CaseIterable, Sendable {
         case .contrast: "Contrast"
         case .dynamicRange: "Dynamic range"
         case .saturation: "Saturation"
-        case .temp: "Temperature"
-        case .tint: "Tint"
         case .hue: "Hue"
         case .highlights: "Highlights"
         case .midpoint: "Midtones"
@@ -49,7 +45,7 @@ public enum Regulator: String, CaseIterable, Sendable {
         case .contrast: 0.5 ... 1.5
         case .dynamicRange: 0 ... 1.5
         case .saturation: 0 ... 2
-        case .temp, .tint, .highlights, .midpoint, .shadows: -1 ... 1
+        case .highlights, .midpoint, .shadows: -1 ... 1
         case .hue: -30 ... 30
         case .fade, .mute, .filmStrength, .bloom: 0 ... 1
         case .grainSize: 1 ... 4
@@ -64,8 +60,6 @@ public enum Regulator: String, CaseIterable, Sendable {
         case .contrast: \.contrast
         case .dynamicRange: \.dynamicRange
         case .saturation: \.saturation
-        case .temp: \.temp
-        case .tint: \.tint
         case .hue: \.hue
         case .highlights: \.highlights
         case .midpoint: \.midpoint

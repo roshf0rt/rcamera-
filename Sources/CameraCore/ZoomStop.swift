@@ -38,8 +38,8 @@ public struct ZoomStop: Equatable, Hashable, Sendable, Identifiable {
 
     /// Photo stops are labelled as zoom factors relative to the wide lens: 0.5, 1, 4.
     /// Only lenses the phone has appear. `digital` adds one optional crop stop (1.5 or 2).
-    public static func photoStops(focalLengths: [LensID: Double], digital: DigitalZoomStop = .none) -> [ZoomStop] {
-        let focals = normalized(focalLengths)
+    public static func photoStops(focalLengths: [LensID: Double], digital: DigitalZoomStop = .none, normalize: Bool = true) -> [ZoomStop] {
+        let focals = normalize ? normalized(focalLengths) : focalLengths
         let reference = focals[.wide] ?? defaultFocalLengths[.wide]!
         var stops: [ZoomStop] = []
         if let ultraWide = focals[.ultraWide] {
@@ -66,8 +66,8 @@ public struct ZoomStop: Equatable, Hashable, Sendable, Identifiable {
 
     /// The zoom this stop gives, in the units the chips are labelled in: the wide lens is 1, the ultra wide
     /// about 0.5, a telephoto its focal length over the wide one, digital zoom multiplies on top.
-    public func factor(focalLengths: [LensID: Double]) -> Double {
-        let focals = Self.normalized(focalLengths)
+    public func factor(focalLengths: [LensID: Double], normalize: Bool = true) -> Double {
+        let focals = normalize ? Self.normalized(focalLengths) : focalLengths
         let reference = focals[.wide] ?? Self.defaultFocalLengths[.wide]!
         return Self.zoomFactor(self, reference: reference, focals: focals)
     }
@@ -84,9 +84,9 @@ public struct ZoomStop: Equatable, Hashable, Sendable, Identifiable {
         }
     }
 
-    public static func reading(zoom: Double, stops: [ZoomStop], focalLengths: [LensID: Double]) -> Reading {
+    public static func reading(zoom: Double, stops: [ZoomStop], focalLengths: [LensID: Double], normalize: Bool = true) -> Reading {
         let below = stops
-            .map { (stop: $0, value: $0.factor(focalLengths: focalLengths)) }
+            .map { (stop: $0, value: $0.factor(focalLengths: focalLengths, normalize: normalize)) }
             .filter { $0.value <= zoom + 0.05 }
             .max { $0.value < $1.value }
         guard let below else { return Reading(stop: nil, live: zoom) }

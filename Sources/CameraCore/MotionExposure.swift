@@ -1,12 +1,11 @@
 import Foundation
 
-/// Auto exposure for video that keeps motion cinematic, after Kino's AutoMotion: the camera's metering says
-/// how bright the picture should be, and the loop makes that brightness with the shutter on 180°
-/// (`CineExposure.referenceShutter`) and ISO doing the work, moving a fifth of the way per step so the
-/// picture ramps instead of jumping.
+/// Auto exposure for video. RCamera uses RWater's `Policy.holdShutter`: ISO glides every frame while
+/// the shutter stays on 180° (`CineExposure.referenceShutter`), leaving it only at the ends of the ISO range.
+/// Apple Log can be exposed to the right (`bias`), without handing over to native AE at the ISO limits.
 ///
-/// The ISO is kept comfortable first (`comfortISO`): in dim light the shutter slows up to a stop past 180° before
-/// the ISO climbs. When ISO alone cannot reach the brightness at all, the shutter gives up to one stop (faster in
+/// The legacy `Policy.classic` keeps ISO comfortable first (`comfortISO`): in dim light the shutter slows
+/// up to a stop past 180° before the ISO climbs. When ISO alone cannot reach the brightness at all, the shutter gives up to one stop (faster in
 /// bright light, slower in the dark, never longer than a frame). Past that, for `patience` steps in a row, the light is
 /// out of reach of 180° and the iPhone's own auto exposure takes over, until the light has been back within
 /// 0.7 stops for as long. The wait keeps a brief flash or a noisy meter from throwing the camera between
@@ -15,6 +14,14 @@ import Foundation
 /// The meter is the camera's: `AVCaptureDevice.exposureTargetOffset`, which in custom exposure still says
 /// how far the picture is from the camera's target, with the EV bias added.
 public enum MotionExposure {
+    /// How the loop splits the light between shutter and ISO.
+    public enum Policy: Equatable, Sendable {
+        /// Legacy: a comfortable ISO first, the shutter bends up to a stop, the camera takes over out of reach.
+        case classic
+        /// RCamera / RWater: the shutter holds 180° and the ISO does all the work; the shutter leaves 180° only past the
+        /// ends of the ISO range, on the same ramp, and the camera never takes over.
+        case holdShutter
+    }
     public enum Mode: Equatable, Sendable {
         /// The loop sets shutter and ISO.
         case motion
@@ -31,6 +38,8 @@ public enum MotionExposure {
         /// The shutter had to leave 180° by `stops`: positive faster (too much light), negative slower.
         case bent(stops: Double)
         /// Out of reach of 180°; the camera's own auto exposure runs.
+        /// With `Policy.holdShutter` the loop keeps running and this says the light is past what the shutter and
+        /// ISO can make by more than `outOfReach` stops.
         case handedOver(tooBright: Bool)
         /// The camera's meter did not answer a test change in exposure; its own auto exposure runs.
         case noMeter
@@ -72,6 +81,8 @@ public enum MotionExposure {
         public var status: Status
         /// Steps in a row the light has stood past the threshold for switching mode; pass it to the next step.
         public var strikes = 0
+        /// `Policy.holdShutter`: how fast the exposure is moving, in stops per second; pass it to the next step.
+        public var velocity = 0.0
     }
 
     /// Steps in a row past a threshold before the mode switches.
@@ -105,8 +116,15 @@ public enum MotionExposure {
         fps: Int,
         limits: CineExposure.Limits,
         mainsHz: Int? = nil,
-        strikes: Int = 0
+        strikes: Int = 0,
+        policy: Policy = .classic,
+        bias: Double = 0,
+        velocity: Double = 0,
+        interval: Double = 0.1
     ) -> Decision {
+        if policy == .holdShutter {
+            return holdStep(mode: mode, current: current, offset: offset, fps: fps, limits: limits, mainsHz: mainsHz, bias: bias, velocity: velocity, interval: interval)
+        }
         let longest = min(limits.maxDuration, 1 / Double(max(fps, 1)))
         let reference = min(max(CineExposure.referenceShutter(fps: fps, mainsHz: mainsHz), limits.minDuration), longest)
         let wanted = current.iso * current.duration * pow(2, -offset)
@@ -173,5 +191,157 @@ public enum MotionExposure {
             setting: .init(iso: finalISO, duration: duration),
             status: .bent(stops: log2(reference / duration))
         )
+    }
+    // MARK: Holding the shutter (RWater)
+
+    /// `Policy.holdShutter` moves the exposure like a hand on a dial, every frame: at a speed that follows the
+    /// error (`glideGain` per second), never faster than `glideSpeed`, and that speed itself changes no faster
+    /// than `glideAccel`, so a change of light starts and ends softly instead of in steps.
+    public static let glideGain = 1.6
+    /// The fastest the exposure moves, in stops per second.
+    public static let glideSpeed = 1.5
+    /// How fast that speed may change, in stops per second per second.
+    public static let glideAccel = 4.0
+    /// Meter wobble under this, in stops, is ignored (a soft edge, not a step).
+    public static let glideQuiet = 0.08
+    /// Stops past the ends of ISO and shutter at which `Policy.holdShutter` says the light is out of reach.
+    public static let outOfReach = 1.0
+
+    /// One step with the shutter held on 180°. `bias` moves the target: +0.7 exposes 0.7 stops brighter than
+    /// the camera would (ETTR for Log). `velocity` is the last decision's, `interval` the seconds since it.
+    static func holdStep(mode: Mode, current: CineExposure.Setting, offset: Double, fps: Int, limits: CineExposure.Limits, mainsHz: Int?, bias: Double, velocity: Double, interval: Double) -> Decision {
+        let longest = min(limits.maxDuration, 1 / Double(max(fps, 1)))
+        let reference = min(max(CineExposure.referenceShutter(fps: fps, mainsHz: mainsHz), limits.minDuration), longest)
+        let error = offset - bias
+        let dt = min(max(interval, 0.005), 0.25)
+        let exposure: Double
+        var speed = 0.0
+        switch mode {
+        case .native:
+            // The camera was exposing right, so the loop starts from its brightness at once and glides to the bias.
+            exposure = current.iso * current.duration * pow(2, -offset)
+        case .motion:
+            let quiet = abs(error) <= glideQuiet ? 0 : error - glideQuiet * (error > 0 ? 1 : -1)
+            let wanted = min(max(-quiet * glideGain, -glideSpeed), glideSpeed)
+            let change = glideAccel * dt
+            speed = velocity + min(max(wanted - velocity, -change), change)
+            // Never past the target within one step.
+            if quiet != 0, abs(speed * dt) > abs(quiet) { speed = -quiet / dt }
+            exposure = current.iso * current.duration * pow(2, speed * dt)
+        }
+        let iso = exposure / reference
+        if iso >= limits.minISO, iso <= limits.maxISO {
+            let status: Status = abs(error) < 0.5 ? .cinematic : .settling
+            return Decision(mode: .motion, setting: .init(iso: iso, duration: reference), status: status, velocity: speed)
+        }
+        let edgeISO = iso < limits.minISO ? limits.minISO : limits.maxISO
+        let duration = min(max(exposure / edgeISO, limits.minDuration), longest)
+        let finalISO = min(max(exposure / duration, limits.minISO), limits.maxISO)
+        // At the end of both the ISO and the shutter, an error past `outOfReach` is light the camera cannot make.
+        let atEnd = iso < limits.minISO ? duration <= limits.minDuration * 1.001 : duration >= longest * 0.999
+        let status: Status = atEnd && abs(error) > outOfReach
+            ? .handedOver(tooBright: iso < limits.minISO)
+            : .bent(stops: log2(reference / duration))
+        // Pressed against the end, the dial stops.
+        return Decision(mode: .motion, setting: .init(iso: finalISO, duration: duration), status: status, velocity: atEnd ? 0 : speed)
+    }
+}
+
+/// Catches a loop that runs on a meter read the wrong way. Such a loop drives the picture to black while the meter
+/// says it is far too bright (or to white while it says far too dark). A scene that is really dark reads dark on
+/// the meter and in the picture alike and is never touched, nor is any change of light: only the meter and the
+/// picture contradicting each other for `stuckSteps` steps in a row counts.
+public struct MeterWatch: Equatable, Sendable {
+    /// Steps in a row the contradiction must last (half a second with the loop on every frame).
+    public static let stuckSteps = 15
+    /// The meter reading, in stops, that counts as far off.
+    public static let pinned = 3.0
+    /// A picture darker than this (mean, 0…1) cannot be "far too bright"; one brighter than `white` not "far too dark".
+    public static let black = 0.25
+    public static let white = 0.75
+
+    private var stuck = 0
+
+    public init() {}
+
+    /// `offset` is the meter as the loop reads it (positive: too bright); `pictureLuma` the picture's mean
+    /// brightness, nil when unknown (then nothing is judged). True when the meter should be tested again.
+    public mutating func check(offset: Double, pictureLuma: Double?) -> Bool {
+        let contradicts: Bool
+        if let luma = pictureLuma {
+            contradicts = (offset >= Self.pinned && luma < Self.black) || (offset <= -Self.pinned && luma > Self.white)
+        } else {
+            contradicts = false
+        }
+        stuck = contradicts ? stuck + 1 : 0
+        guard stuck >= Self.stuckSteps else { return false }
+        stuck = 0
+        return true
+    }
+
+    public mutating func reset() {
+        stuck = 0
+    }
+}
+
+/// How far to the right Apple Log is exposed (ETTR), taken back while highlights clip.
+///
+/// Fed a few times a second with the share of the picture piled up at the top of the Log signal
+/// (`HighlightMeter.clippedShare`): above `clipLimit` the bias drops quickly, below `clearLimit` it creeps back
+/// to the target, in between it stays. It stops at zero: at worst the picture is exposed as the camera meters it.
+public struct HighlightGuard: Equatable, Sendable {
+    /// Share of clipped pixels that starts taking the bias back.
+    public static let clipLimit = 0.01
+    /// Under this share the bias returns to the target.
+    public static let clearLimit = 0.003
+    public static let dropPerUpdate = 0.15
+    public static let risePerUpdate = 0.03
+    /// The lowest the bias goes, in stops: the camera's own metering. The guard only takes back the push to the
+    /// right; it never exposes darker than the iPhone would.
+    public static let floor = 0.0
+
+    public private(set) var bias: Double
+
+    public init(bias: Double = 0) {
+        self.bias = bias
+    }
+
+    /// The bias to use now, for a wanted `target` and the latest `clippedShare` (nil: nothing measured).
+    @discardableResult
+    public mutating func update(target: Double, clippedShare: Double?) -> Double {
+        guard let share = clippedShare else {
+            bias = target
+            return bias
+        }
+        if share > Self.clipLimit {
+            bias = max(Self.floor, min(bias, target) - Self.dropPerUpdate)
+        } else if share < Self.clearLimit {
+            bias = min(target, bias + Self.risePerUpdate)
+        } else {
+            bias = min(bias, target)
+        }
+        return bias
+    }
+}
+
+/// Finds clipping in a Log picture: a clipped sensor piles its brightest pixels up at one code value, near the top
+/// of the signal, where an unclipped highlight spreads out.
+public enum HighlightMeter {
+    /// Levels under this (0...1 of the signal) are never taken for clipping: Apple Log reaches the sensor's
+    /// limit around 0.85–0.95.
+    public static let floor = 0.75
+    /// How close to the brightest level a pixel counts as piled up.
+    public static let width = 0.006
+
+    /// Share of `levels` (0...1) at the brightest level, when that level is high enough to be the clip point.
+    public static func clippedShare(levels: [Double]) -> Double {
+        guard let peak = levels.max(), peak >= floor else { return 0 }
+        let piled = levels.reduce(0) { $0 + ($1 >= peak - width ? 1 : 0) }
+        return Double(piled) / Double(levels.count)
+    }
+
+    /// The level of a 10-bit video-range luma code (64...940), 0...1.
+    public static func level(videoRangeCode code: Int) -> Double {
+        min(max(Double(code - 64) / 876, 0), 1)
     }
 }

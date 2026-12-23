@@ -81,8 +81,8 @@ final class ArriLookTests: XCTestCase {
     }
 
     func testSofteningLiftsBlacksEasesContrastAndKeepsGreyAndWhite() {
-        XCTAssertGreaterThan(ArriLook.soften(0), 0.06)
-        XCTAssertLessThan(ArriLook.soften(0), 0.12)
+        XCTAssertGreaterThan(ArriLook.soften(0), 0.04)
+        XCTAssertLessThan(ArriLook.soften(0), 0.065)
         XCTAssertEqual(ArriLook.soften(ArriLook.contrastPivot), ArriLook.contrastPivot, accuracy: 0.01)
         XCTAssertEqual(ArriLook.soften(1), 1, accuracy: 0.0001)
         XCTAssertEqual(ArriLook.soften(0.85), 0.85, accuracy: 0.03, "the highlights are left alone")
@@ -142,14 +142,14 @@ final class ArriLookTests: XCTestCase {
         try "5".write(to: directory.appendingPathComponent("catalog-revision"), atomically: true, encoding: .utf8)
 
         let library = try PresetLibrary(storageDirectory: directory)
-        XCTAssertEqual(library.presets.count, 11)
+        XCTAssertEqual(library.presets.count, PresetCatalog.defaultCount)
         let arri = try XCTUnwrap(library.preset(id: ArriLook.presetID))
         XCTAssertEqual(arri.name, "ARRI")
         XCTAssertFalse(arri.isHidden)
         XCTAssertFalse(arri.isCustom)
         XCTAssertEqual(library.presets[1].id, ArriLook.presetID, "next to the first preset")
         // It stays after a second launch.
-        XCTAssertEqual(try PresetLibrary(storageDirectory: directory).presets.count, 11)
+        XCTAssertEqual(try PresetLibrary(storageDirectory: directory).presets.count, PresetCatalog.defaultCount)
     }
 
     func testCrossoverIsTheOnlyEditARRIKeepsAndItSurvivesEncoding() throws {

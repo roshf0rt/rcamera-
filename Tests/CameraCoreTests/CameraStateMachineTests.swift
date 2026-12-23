@@ -250,10 +250,12 @@ final class CameraStateMachineTests: XCTestCase {
         }
     }
 
-    func testVideoRecordingDidFinishIsIgnoredInLensInRecording() throws {
+    func testEncoderFailureDuringLensSwapCannotRestartRecording() throws {
         var m = try machine(after: toLensInRecording)
         _ = try m.handle(.videoRecordingDidFinish)
-        XCTAssertEqual(m.phase, .reconfiguringLensInRecording)
+        XCTAssertEqual(m.phase, .idle)
+        _ = try m.handle(.reconfigurationSessionDidFinish)
+        XCTAssertEqual(m.phase, .idle)
     }
 
     // MARK: full cycle

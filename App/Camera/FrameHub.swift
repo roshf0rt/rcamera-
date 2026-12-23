@@ -20,6 +20,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private struct PendingRecording {
         var url: URL
         var fps: Int
+        var bitrate: VideoBitrate
         /// The phone held sideways: the file says to show the frames turned.
         var quarterTurns: Int
         /// Apple Log frames are written as they come, not graded.
@@ -34,7 +35,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     let displayLayer = AVSampleBufferDisplayLayer()
 
     private let queue: DispatchQueue
-    private let grader = MetalGrader.shared
+    private lazy var grader = MetalGrader.shared
     /// Used only if Metal is unavailable: crops without the look.
     private let fallbackContext = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false])
     private let lock = NSLock()
@@ -55,18 +56,26 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var assistFrame = 0
     private var lastCountTime = CMTime.invalid
     private var onScopes: ((CGImage?, Histogram?) -> Void)?
+    /// Gets the share of clipped highlights in Apple Log frames (`HighlightMeter`), four times a second.
+    private var onHighlights: ((Double) -> Void)?
+    private var lastHighlightTime = CMTime.invalid
+    private var onBrightness: ((Double) -> Void)?
+    private var lastBrightnessTime = CMTime.invalid
     /// At more than 60 fps the viewfinder is drawn at this many frames per second, so the grader has the
     /// time for the recording. Zero draws every frame.
     private var previewRate = 0.0
     private var lastPreviewTime = CMTime.invalid
-    private var aspect: AspectOption = .ratio4x3
+    private var aspect: AspectOption? = .ratio4x3
     private var mirror = false
     private weak var recordOutput: AVCaptureOutput?
     private var geometry: Geometry?
     private var pending: PendingRecording?
     private var recorder: VideoRecorder?
     private var startNotification: (() -> Void)?
+    private var recordingFailure: ((Error) -> Void)?
     private var deliveredFrames = 0
+    /// Reuse the display format until pixel format, dimensions or color attachments change.
+    private var displayFormat: CMVideoFormatDescription?
 
     private let previewPool = PixelBufferPool()
     private let recordPool = PixelBufferPool()
@@ -79,11 +88,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     /// `logLook` grades 10-bit Apple Log frames; everything else uses `look`.
     /// A change of LUT crossfades over `fadeDuration`, so switching presets feels smooth rather than abrupt.
-    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption, mirror: Bool) {
+    func configure(look: FilmLook, logLook: FilmLook?, aspect: AspectOption?, mirror: Bool, crossfade: Bool = true) {
         lock.lock()
         let lutChanged = look.lutIdentity != self.look.lutIdentity
             || logLook?.lutIdentity != self.logLook?.lutIdentity
-        if lutChanged, deliveredFrames > 0 {
+        if !crossfade { fade = nil }
+        else if lutChanged, deliveredFrames > 0 {
             fade = Fade(look: self.look, logLook: self.logLook, start: CACurrentMediaTime())
         }
         self.look = look
@@ -106,6 +116,79 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         lock.lock()
         onScopes = handler
         lock.unlock()
+    }
+
+    /// Called on the capture queue with the share of clipped highlights in Apple Log frames; nil stops it.
+    func setHighlightHandler(_ handler: ((Double) -> Void)?) {
+        lock.lock()
+        onHighlights = handler
+        lastHighlightTime = .invalid
+        lock.unlock()
+    }
+
+    /// The picture's mean brightness (0 black … 1 white of the video range) a few times a second, from the
+    /// viewfinder stream: AutoMotion checks its meter against what the picture actually looks like.
+    func setBrightnessHandler(_ handler: ((Double) -> Void)?) {
+        lock.lock()
+        onBrightness = handler
+        lastBrightnessTime = .invalid
+        lock.unlock()
+    }
+
+    private static func meanLuma(_ buffer: CVPixelBuffer) -> Double? {
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        let tenBit = [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                      kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange].contains(format)
+        let eightBit = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange].contains(format)
+        guard tenBit || eightBit, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0), height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        guard width > 0, height > 0 else { return nil }
+        let videoRange = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let columns = 32, rows = 20
+        var sum = 0.0
+        for row in 0 ..< rows {
+            let y = (row * height + height / 2) / rows
+            let line = base.advanced(by: y * rowBytes)
+            for column in 0 ..< columns {
+                let x = (column * width + width / 2) / columns
+                let code: Double
+                if tenBit {
+                    let value = Double(line.assumingMemoryBound(to: UInt16.self)[x] >> 6)
+                    code = videoRange ? (value - 64) / 876 : value / 1023
+                } else {
+                    let value = Double(line.assumingMemoryBound(to: UInt8.self)[x])
+                    code = videoRange ? (value - 16) / 219 : value / 255
+                }
+                sum += min(max(code, 0), 1)
+            }
+        }
+        return sum / Double(columns * rows)
+    }
+
+    private static func lumaLevels(_ buffer: CVPixelBuffer) -> [Double] {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return [] }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return [] }
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0), height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        guard width > 0, height > 0 else { return [] }
+        let columns = 56, rows = 36
+        var levels: [Double] = []
+        levels.reserveCapacity(columns * rows)
+        for row in 0 ..< rows {
+            let y = (row * height + height / 2) / rows
+            let line = base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt16.self)
+            for column in 0 ..< columns {
+                let x = (column * width + width / 2) / columns
+                // Ten bits in the top of each 16-bit sample.
+                levels.append(HighlightMeter.level(videoRangeCode: Int(line[x] >> 6)))
+            }
+        }
+        return levels
     }
 
     /// Zebra, false colour, focus peaking, the histogram and the waveform for the viewfinder. `quarterTurns`
@@ -143,10 +226,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
     // MARK: Recording
 
-    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
+    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, audioSettings: [String: Any]?, onStart: @escaping () -> Void, onFail: @escaping (Error) -> Void) {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         lock.lock()
-        pending = PendingRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: audioSettings, requestTime: now, onStart: onStart, onFail: onFail)
+        pending = PendingRecording(url: url, fps: fps, bitrate: bitrate, quarterTurns: quarterTurns, keepsLog: keepsLog, audioSettings: audioSettings, requestTime: now, onStart: onStart, onFail: onFail)
         lock.unlock()
     }
 
@@ -156,6 +239,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let hadPending = pending != nil
         self.recorder = nil
         pending = nil
+        startNotification = nil
+        recordingFailure = nil
         lock.unlock()
 
         guard let recorder else {
@@ -203,7 +288,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let keepsLog = (recorder?.keepsLog ?? pending?.keepsLog) ?? false
         // The viewfinder may skip frames, unless it is also what gets recorded.
         var skipsFrame = false
-        if previewRate > 0, !isRecordStream, separateRecordStream || !wantsRecording {
+        if previewRate > 0, !isRecordStream, separateRecordStream || !wantsRecording || keepsLog {
             if lastPreviewTime.isValid, CMTimeGetSeconds(CMTimeSubtract(time, lastPreviewTime)) < 0.9 / previewRate {
                 skipsFrame = true
             } else {
@@ -212,7 +297,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
         // The aids go on the viewfinder only; with a single stream they wait until recording stops.
         var frameAssist: AssistPass?
-        if !isRecordStream, !assist.isEmpty, separateRecordStream || !wantsRecording {
+        if !skipsFrame, !isRecordStream, !assist.isEmpty, separateRecordStream || !wantsRecording {
             assistFrame += 1
             var pass = assist
             pass.phase = assistFrame
@@ -223,19 +308,42 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             frameAssist = pass
         }
         let scopesHandler = onScopes
+        var highlightHandler: ((Double) -> Void)?
+        if isLog, !isRecordStream, let onHighlights,
+           !lastHighlightTime.isValid || CMTimeGetSeconds(CMTimeSubtract(time, lastHighlightTime)) >= 0.25 {
+            lastHighlightTime = time
+            highlightHandler = onHighlights
+        }
+        var brightnessHandler: ((Double) -> Void)?
+        if !isRecordStream, let onBrightness,
+           !lastBrightnessTime.isValid || CMTimeGetSeconds(CMTimeSubtract(time, lastBrightnessTime)) >= 0.2 {
+            lastBrightnessTime = time
+            brightnessHandler = onBrightness
+        }
         lock.unlock()
-        if skipsFrame { return }
-
+        if let brightnessHandler, let luma = Self.meanLuma(source) {
+            brightnessHandler(luma)
+        }
+        if let highlightHandler {
+            highlightHandler(HighlightMeter.clippedShare(levels: Self.lumaLevels(source)))
+        }
+        // Record flat Log before any viewfinder throttling, even on single-output devices.
+        if wantsRecording && (isRecordStream || !separateRecordStream) && keepsLog {
+            record(source, at: time, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
+        }
         if isRecordStream {
-            guard wantsRecording else { return }
-            if keepsLog {
-                record(source, at: time, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
-                return
-            }
-            guard let rendered = render(source, pool: recordPool, look: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror)
-            else { return }
-            record(rendered.buffer, at: time, width: rendered.crop.width, height: rendered.crop.height)
+            guard wantsRecording, !keepsLog,
+                  let result = render(source, pool: recordPool, look: look, previous: previous,
+                                      previousMix: previousMix, aspect: aspect, mirror: mirror) else { return }
+            record(result.buffer, at: time, width: result.crop.width, height: result.crop.height)
             return
+        }
+        if skipsFrame { return }
+        // Drop stale preview work before running Metal. A shared graded recording needs every frame.
+        if separateRecordStream || !wantsRecording || keepsLog {
+            let renderer = displayLayer.sampleBufferRenderer
+            if renderer.status == .failed { renderer.flush() }
+            guard renderer.isReadyForMoreMediaData else { return }
         }
 
         guard let rendered = render(source, pool: previewPool, look: look, previous: previous, previousMix: previousMix, aspect: aspect, mirror: mirror, assist: frameAssist) else { return }
@@ -249,12 +357,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         lock.unlock()
 
         display(buffer, at: time)
-        if !separateRecordStream, wantsRecording {
-            if keepsLog {
-                record(source, at: time, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
-            } else {
-                record(buffer, at: time, width: crop.width, height: crop.height)
-            }
+        if !separateRecordStream, wantsRecording, !keepsLog {
+            record(buffer, at: time, width: crop.width, height: crop.height)
         }
     }
 
@@ -282,17 +386,22 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         return format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
     }
 
+    private static func crop(_ source: CVPixelBuffer, aspect: AspectOption?) -> CropRect {
+        let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+        return aspect?.cropRect(sourceWidth: width, sourceHeight: height) ?? CropRect(x: 0, y: 0, width: width, height: height)
+    }
+
     private func render(
         _ source: CVPixelBuffer,
         pool: PixelBufferPool,
         look: FilmLook,
         previous: FilmLook?,
         previousMix: Float,
-        aspect: AspectOption,
+        aspect: AspectOption?,
         mirror: Bool,
         assist: AssistPass? = nil
     ) -> (buffer: CVPixelBuffer, crop: CropRect)? {
-        let crop = aspect.cropRect(sourceWidth: CVPixelBufferGetWidth(source), sourceHeight: CVPixelBufferGetHeight(source))
+        let crop = Self.crop(source, aspect: aspect)
         guard let output = pool.buffer(width: crop.width, height: crop.height) else { return nil }
         if let grader, grader.grade(source: source, crop: crop, mirror: mirror, look: look, into: output, previous: previous, previousMix: previousMix, assist: assist) {
             return (output, crop)
@@ -327,7 +436,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                     fps: pending.fps,
                     quarterTurns: pending.quarterTurns,
                     keepsLog: pending.keepsLog,
-                    pixelFormat: pending.keepsLog ? CVPixelBufferGetPixelFormatType(buffer) : kCVPixelFormatType_32BGRA,
+                    pixelFormat: CVPixelBufferGetPixelFormatType(buffer),
+                    bitrate: pending.bitrate,
                     audioSettings: pending.audioSettings
                 )
             } catch {
@@ -341,24 +451,41 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             self.recorder = recorder
             self.pending = nil
             startNotification = pending.onStart
+            recordingFailure = pending.onFail
             lock.unlock()
         }
 
-        if let recorder, recorder.appendVideo(buffer, at: time) {
-            lock.lock()
-            let notify = startNotification
-            startNotification = nil
-            lock.unlock()
-            notify?()
+        if let recorder {
+            do {
+                if try recorder.appendVideo(buffer, at: time) {
+                    lock.lock()
+                    let notify = startNotification
+                    startNotification = nil
+                    lock.unlock()
+                    notify?()
+                }
+            } catch {
+                lock.lock()
+                let report = self.recorder === recorder ? recordingFailure : nil
+                if self.recorder === recorder {
+                    self.recorder = nil
+                    recordingFailure = nil
+                    startNotification = nil
+                }
+                lock.unlock()
+                recorder.cancel()
+                report?(error)
+            }
         }
     }
 
     // MARK: Display
 
     private func display(_ buffer: CVPixelBuffer, at time: CMTime) {
-        var format: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format)
-        guard let format else { return }
+        if displayFormat == nil || !CMVideoFormatDescriptionMatchesImageBuffer(displayFormat!, imageBuffer: buffer) {
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &displayFormat)
+        }
+        guard let format = displayFormat else { return }
 
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sampleBuffer: CMSampleBuffer?
@@ -370,7 +497,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             sampleBufferOut: &sampleBuffer
         )
         guard let sampleBuffer else { return }
+        enqueueForDisplay(sampleBuffer)
+    }
 
+    private func enqueueForDisplay(_ sampleBuffer: CMSampleBuffer) {
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
            CFArrayGetCount(attachments) > 0 {
             let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
@@ -383,7 +513,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed { renderer.flush() }
-        renderer.enqueue(sampleBuffer)
+        if renderer.isReadyForMoreMediaData { renderer.enqueue(sampleBuffer) }
     }
 }
 

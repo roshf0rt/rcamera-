@@ -74,7 +74,6 @@ struct RedevelopView: View {
         .onAppear(perform: load)
         .task(id: renderKey) { await renderPreview() }
         .task(id: source != nil) { await renderThumbnails() }
-        .task { await model.prepareLooks() }
     }
 
     private var topBar: some View {
@@ -294,7 +293,7 @@ struct RedevelopView: View {
     private var presetRow: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(editingPresets) { preset in
                         PresetCard(preset: preset, isSelected: preset.id == presetID, thumbnail: thumbnails[preset.id]) {
                             presetID = preset.id

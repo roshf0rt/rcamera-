@@ -2,7 +2,7 @@ import Foundation
 
 /// CPU copy of the regulator maths in `App/Camera/Grade.metal`. The shader runs in the app; this copy
 /// is tested here, so the formulas stay in range and neutral values stay an identity.
-/// Order: exposure, white balance, shadows/midtones/highlights, contrast, fade, dynamic range,
+/// Order: exposure, shadows/midtones/highlights, contrast, fade, dynamic range,
 /// saturation and mute, hue. The LUT comes after this.
 ///
 /// Photos are graded in half float, so a developed RAW can arrive with highlights above 1. Dynamic range
@@ -15,10 +15,6 @@ public enum ToneMath {
 
     public static func regulate(_ color: SIMD3<Double>, _ look: LookAdjustments) -> SIMD3<Double> {
         var c = color * pow(2, look.postExposure)
-
-        c.x += 0.06 * look.temp + 0.02 * look.tint
-        c.y -= 0.04 * look.tint
-        c.z += -0.06 * look.temp + 0.02 * look.tint
 
         c = SIMD3(tone(c.x, look), tone(c.y, look), tone(c.z, look))
         c = (c - 0.5) * look.contrast + 0.5
@@ -101,8 +97,6 @@ public struct DynamicRangeCurve: Equatable, Sendable {
 /// the tests, so the shader only ever sees final numbers.
 public struct RegulatorUniforms: Equatable, Sendable {
     public var exposure: Double
-    public var temp: Double
-    public var tint: Double
     public var contrast: Double
     public var shadows: Double
     public var midpoint: Double
@@ -127,8 +121,6 @@ public struct RegulatorUniforms: Equatable, Sendable {
 
     public init(_ look: LookAdjustments) {
         exposure = pow(2, look.postExposure)
-        temp = look.temp
-        tint = look.tint
         contrast = look.contrast
         shadows = look.shadows
         midpoint = look.midpoint

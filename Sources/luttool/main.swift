@@ -19,6 +19,9 @@ func fail(_ message: String) -> Never {
 let arguments = Array(CommandLine.arguments.dropFirst())
 do {
     switch arguments.first {
+    case "sdr" where arguments.count == 3:
+        let lut = AppleLog.forRec709(try load(arguments[1]))
+        try lut.binaryLUTData().write(to: URL(fileURLWithPath: arguments[2]))
     case "convert" where arguments.count == 3:
         let lut = try load(arguments[1])
         try lut.binaryLUTData().write(to: URL(fileURLWithPath: arguments[2]))
@@ -41,7 +44,7 @@ do {
             print("{\"file\":\"\(URL(fileURLWithPath: path).lastPathComponent)\",\"profile\":\(json)}")
         }
     default:
-        fail("usage: luttool convert <in> <out.lut> | compose <target> <curve source> <out.lut> | curve <lut> | profile <lut>...")
+        fail("usage: luttool sdr <log LUT> <out.lut> | convert <in> <out.lut> | compose <target> <curve source> <out.lut> | curve <lut> | profile <lut>...")
     }
 } catch {
     fail("error: \(error)")

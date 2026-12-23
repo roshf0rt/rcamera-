@@ -12,12 +12,14 @@ final class CameraEngine {
         case unknown, granted, denied
     }
 
-    /// The preset resolved for each kind of input. `appleLog` is the preset's Apple Log LUT, or a neutral
-    /// Apple Log → Rec.709 conversion followed by its video LUT, so every preset works in Apple Log.
-    struct Looks {
-        var photo = FilmLook.identity
-        var video = FilmLook.identity
-        var appleLog: FilmLook?
+    enum Source: Equatable {
+        case photo, sdr, log, log2
+    }
+
+    var source: Source {
+        if mode == .photo { return .photo }
+        if appleLog2Active { return .log2 }
+        return appleLogActive ? .log : .sdr
     }
 
     struct PhotoResult {
@@ -56,6 +58,8 @@ final class CameraEngine {
     /// The viewfinder's histogram while it is on.
     private(set) var histogram: Histogram?
     private(set) var appleLogActive = false
+    /// The Log that runs is Apple Log 2 (`AppSettings.appleLog2` on a camera that has it).
+    private(set) var appleLog2Active = false
     /// Shown over the viewfinder while the session rebuilds, until fresh frames arrive (Lampa's "unblur").
     private(set) var showsSwitchBlur = false
     var message: String?
@@ -72,15 +76,18 @@ final class CameraEngine {
 
     @ObservationIgnored let controller = CaptureSessionController()
     @ObservationIgnored var onPhoto: ((PhotoResult) -> Void)?
-    /// The finished video, and whether it was recorded as flat Apple Log.
-    @ObservationIgnored var onVideo: ((URL, Bool) -> Void)?
+    /// The finished video, whether it was recorded as flat Apple Log, and whether that Log is Apple Log 2.
+    @ObservationIgnored var onVideo: ((URL, Bool, Bool) -> Void)?
     @ObservationIgnored private var recordingKeepsLog = false
+    @ObservationIgnored private var recordingIsLog2 = false
     @ObservationIgnored var onModeChanged: ((CaptureMode) -> Void)?
     /// The video format had to step down to fit the camera's hardware budget.
     @ObservationIgnored var onFormatFallback: ((VideoFormat) -> Void)?
 
     @ObservationIgnored private var settings: AppSettings
-    @ObservationIgnored private var looks = Looks()
+    @ObservationIgnored private var look = FilmLook.identity
+    @ObservationIgnored private var lookSource: Source?
+    @ObservationIgnored var onSourceChanged: (() -> Void)?
     /// One back camera runs (Bayer RAW, video with AutoMotion, or the Separate cameras setting): lenses change by swapping cameras, so a pinch hands over itself.
     @ObservationIgnored private var isSingleCamera = false
     @ObservationIgnored private var appleLogRequested = false
@@ -94,6 +101,23 @@ final class CameraEngine {
     /// How far the frames of the camera in use are turned (90 almost everywhere), and what was measured per camera.
     @ObservationIgnored private var rotationAngle: CGFloat = 90
     @ObservationIgnored private var portraitAngles: [String: CGFloat] = [:]
+
+    @ObservationIgnored private var maximumDigitalZoom = 30.0
+    @ObservationIgnored private var nativeZoomRange: ClosedRange<Double> = 1 ... 30
+    @ObservationIgnored private var queuedZoom: ZoomStop?
+    @ObservationIgnored private var queuedPinch: Double?
+    @ObservationIgnored private var recordingLenses: Set<LensID> = []
+
+    private func drainZoom() {
+        guard phase == .idle || phase == .videoRecording else { return }
+        let stop = queuedZoom, pinch = queuedPinch
+        queuedZoom = nil
+        queuedPinch = nil
+        if let stop { selectZoom(stop) }
+        else if let pinch { setContinuousZoom(pinch) }
+    }
+
+    private(set) var activeVideoFormat = VideoFormat.hd1080p30
 
     var displayLayer: AVSampleBufferDisplayLayer { controller.hub.displayLayer }
 
@@ -123,22 +147,25 @@ final class CameraEngine {
         controller.stop()
     }
 
-    func setLooks(_ looks: Looks) {
-        self.looks = looks
-        updateHub()
-        reapplyIfAppleLogChanged()
+    func setLook(_ look: FilmLook, for encoding: Source) {
+        guard encoding == source else { return }
+        let sameSource = lookSource == encoding
+        self.look = look
+        lookSource = encoding
+        updateHub(crossfade: sameSource)
     }
 
     func update(settings new: AppSettings) {
         let old = settings
         settings = new
+        if new.selectedPresetID != old.selectedPresetID && new.videoFormat == old.videoFormat { return }
         if new.videoFormat != old.videoFormat, !isRecording {
             send(.updateVideoConfiguration(new.videoFormat))
         } else if new.autoMotion != old.autoMotion, mode == .video, lens != .front, !isRecording {
             // AutoMotion needs one camera; the combined one returns when it is off.
-            Task { await applyConfig() }
-        } else if (new.videoStabilization != old.videoStabilization || new.capturesRAW != old.capturesRAW || new.rawFormat != old.rawFormat || new.photoResolution != old.photoResolution || new.separateCameras != old.separateCameras || new.autoMacro != old.autoMacro), !isRecording {
-            Task { await applyConfig() }
+            refreshConfiguration()
+        } else if (new.videoStabilization != old.videoStabilization || new.capturesRAW != old.capturesRAW || new.rawFormat != old.rawFormat || new.photoResolution != old.photoResolution || new.separateCameras != old.separateCameras || new.autoMacro != old.autoMacro || new.appleLog2 != old.appleLog2), !isRecording {
+            refreshConfiguration()
         } else {
             reapplyIfAppleLogChanged()
         }
@@ -152,7 +179,7 @@ final class CameraEngine {
         syncExposure()
     }
 
-    /// Video mode reads shutter and ISO out, and AutoMotion runs there when it is on. White balance and the
+    /// Video mode reads shutter and ISO out, and AutoMotion runs there when it is on. The
     /// viewfinder aids apply in both modes.
     private func syncExposure() {
         if controller.onCineState == nil {
@@ -167,8 +194,13 @@ final class CameraEngine {
                 }
             }
         }
-        controller.setExposureMonitor(video: mode == .video, autoMotion: settings.autoMotion, fps: settings.videoFPS)
-        controller.setWhiteBalance(kelvin: settings.whiteBalanceKelvin, tint: settings.whiteBalanceTint)
+        controller.setExposureMonitor(
+            video: mode == .video,
+            autoMotion: settings.autoMotion,
+            fps: activeVideoFormat.fps,
+            holdsShutter: true,
+            ettr: mode == .video && appleLogActive ? settings.logETTR : 0
+        )
         updateAssist()
         if !settings.waveform { waveform = nil }
         if !settings.histogram { histogram = nil }
@@ -188,6 +220,10 @@ final class CameraEngine {
     // MARK: User actions
 
     func selectMode(_ new: CaptureMode) {
+        changeMode(new)
+    }
+
+    private func changeMode(_ new: CaptureMode) {
         guard new != mode else { return }
         let previousZoom = digitalZoom
         digitalZoom = 1
@@ -202,7 +238,7 @@ final class CameraEngine {
     }
 
     /// Shows `text` over the viewfinder for a few seconds.
-    private func showNotice(_ text: String) {
+    func showNotice(_ text: String) {
         notice = text
         noticeTask?.cancel()
         noticeTask = Task { [weak self] in
@@ -217,44 +253,68 @@ final class CameraEngine {
             showNotice("\(Self.describe(machine.configuration.format)) runs on the main camera only. Lower the frame rate to switch lenses.")
             return
         }
+        guard phase == .idle || phase == .videoRecording else {
+            queuedZoom = stop
+            queuedPinch = nil
+            return
+        }
+        let changesInput = isSingleCamera && stop.lens != lens
+        if changesInput && isRecording && !recordingLenses.contains(stop.lens) {
+            showNotice("This lens cannot keep the recording profile and frame rate.")
+            return
+        }
         let previousZoom = digitalZoom
         digitalZoom = stop.digitalZoom
         if stop.lens != lens {
-            guard send(.switchDevice(stop.lens)) else {
+            let event: CameraEvent = changesInput ? .switchDevice(stop.lens) : .updateZoomLens(stop.lens)
+            guard send(event) else {
                 digitalZoom = previousZoom
                 return
             }
         }
-        // The back cameras are one virtual device, so changing lens is only a zoom change. Apply it at once
-        // instead of waiting for the session to be reconfigured.
-        controller.setZoom(lens: stop.lens, digital: stop.digitalZoom, move: .glide)
-        zoomFactor = stop.digitalZoom
+        // An input swap applies its own zoom. Never ramp the outgoing lens.
+        if !changesInput { controller.setZoom(lens: stop.lens, digital: digitalZoom, move: .glide) }
+        zoomFactor = digitalZoom
         updateZoomReading()
     }
 
     /// The zoom in the chips' units (the wide lens is 1), what the lens in use and its digital zoom make.
     var absoluteZoom: Double {
-        ZoomStop(lens: lens, digitalZoom: digitalZoom, label: "").factor(focalLengths: focalLengths)
+        zoomValue(ZoomStop(lens: lens, digitalZoom: digitalZoom, label: ""))
+    }
+
+    private func zoomValue(_ stop: ZoomStop) -> Double {
+        return stop.factor(focalLengths: focalLengths, normalize: false)
     }
 
     /// A pinch sets the zoom in the chips' units. The digital zoom on the lens in use follows, and the
     /// camera switches lenses itself where the zoom passes them, so the chips show the value as it goes.
     func setContinuousZoom(_ zoom: Double) {
-        let lowest = zoomStops.map { $0.factor(focalLengths: focalLengths) }.min() ?? 1
-        let target = min(max(zoom, lowest), Self.maxZoom)
-        // On a single camera nothing hands the lenses over, so a pinch swaps to the lens the zoom has reached (not
-        // while recording: swapping cameras would stall the recording).
-        if isSingleCamera, !isRecording, lens != .front, let next = lensReached(by: target), next != lens {
-            digitalZoom = target / ZoomStop(lens: next, label: "").factor(focalLengths: focalLengths)
-            zoomFactor = digitalZoom
-            if send(.switchDevice(next)) {
-                controller.setZoom(lens: next, digital: digitalZoom, move: .jump)
-                updateZoomReading()
+        guard zoom.isFinite, zoom > 0 else { return }
+        guard phase == .idle || phase == .videoRecording else {
+            queuedPinch = zoom
+            queuedZoom = nil
+            return
+        }
+        let physical = isSingleCamera || lens == .front
+        let canSwap = physical && !isRecording && lens != .front &&
+            (mode == .photo || activeVideoFormat.fps <= FormatChooser.highFrameRate)
+        let low = canSwap ? (focalLengths.values.min() ?? 24) / 24 : nativeZoomRange.lowerBound
+        let high = canSwap ? Self.maxZoom : nativeZoomRange.upperBound
+        let target = min(max(zoom, low), high)
+        guard abs(log2(target / absoluteZoom)) >= 0.002 else { return }
+        if lens != .front, let next = lensReached(by: target), next != lens {
+            if canSwap {
+                let base = zoomValue(ZoomStop(lens: next, label: ""))
+                selectZoom(ZoomStop(lens: next, digitalZoom: target / base, label: ""))
                 return
+            } else if !physical {
+                guard send(.updateZoomLens(next)) else { return }
             }
         }
-        let lensFactor = ZoomStop(lens: lens, label: "").factor(focalLengths: focalLengths)
-        digitalZoom = target / lensFactor
+        let factor = zoomValue(ZoomStop(lens: lens, label: ""))
+        digitalZoom = target / factor
+        if physical { digitalZoom = min(max(1, digitalZoom), maximumDigitalZoom) }
         zoomFactor = digitalZoom
         controller.setZoom(lens: lens, digital: digitalZoom, move: .follow)
         updateZoomReading()
@@ -264,9 +324,10 @@ final class CameraEngine {
     /// lens's own zoom does not swap back and forth. Nil when the current lens already fits.
     private func lensReached(by zoom: Double) -> LensID? {
         let lenses = focalLengths.keys.filter { $0 != .front }
-        let factor: (LensID) -> Double = { ZoomStop(lens: $0, label: "").factor(focalLengths: self.focalLengths) }
+        let factor: (LensID) -> Double = { self.zoomValue(ZoomStop(lens: $0, label: "")) }
         let current = factor(lens)
-        if zoom < current - 0.04 {
+        let releaseThreshold = isSingleCamera ? current * 0.94 : current
+        if zoom < releaseThreshold {
             return lenses.filter { factor($0) <= zoom + 0.001 }.max { factor($0) < factor($1) } ?? lenses.min { factor($0) < factor($1) }
         }
         return lenses.filter { factor($0) > current + 0.001 && factor($0) <= zoom }.max { factor($0) < factor($1) }
@@ -276,7 +337,7 @@ final class CameraEngine {
     private static let maxZoom = 30.0
 
     private func updateZoomReading() {
-        zoomReading = ZoomStop.reading(zoom: absoluteZoom, stops: zoomStops, focalLengths: focalLengths)
+        zoomReading = ZoomStop.reading(zoom: absoluteZoom, stops: zoomStops, focalLengths: focalLengths, normalize: false)
     }
 
     func flipCamera() {
@@ -332,6 +393,7 @@ final class CameraEngine {
             if phase == .videoRecording {
                 send(.stopRecordingTap)
             } else if phase == .idle {
+                guard lookSource == source else { showNotice("Preparing filter…"); return }
                 send(.startRecordingTap)
             }
         }
@@ -361,6 +423,11 @@ final class CameraEngine {
         }
     }
 
+    private func refreshConfiguration() {
+        Task { await applyConfig() }
+    }
+
+
     private func reconfigure() {
         send(.reconfigurationSessionDidStart)
         Task {
@@ -375,6 +442,7 @@ final class CameraEngine {
             blur.cancel()
             showsSwitchBlur = false
             send(.reconfigurationSessionDidFinish)
+            drainZoom()
         }
     }
 
@@ -395,39 +463,52 @@ final class CameraEngine {
 
     private func reapplyIfAppleLogChanged() {
         guard mode == .video, !isRecording, wantsAppleLog != appleLogRequested else { return }
-        Task { await applyConfig() }
+        refreshConfiguration()
     }
 
     @discardableResult
     private func applyConfig() async -> CaptureSessionController.DeviceInfo {
         appleLogRequested = wantsAppleLog
+        let separateCameras = settings.separateCameras
+        if mode == .video, machine.configuration.format.fps > FormatChooser.highFrameRate,
+           lens != .front, lens != .wide {
+            _ = try? machine.handle(.updateZoomLens(.wide))
+            digitalZoom = 1
+        }
         let config = CaptureSessionController.Config(
             lens: machine.configuration.lens,
             mode: machine.configuration.mode,
             format: machine.configuration.format,
             stabilization: settings.videoStabilization,
             appleLog: appleLogRequested,
+            appleLog2: settings.appleLog2,
             digitalZoom: digitalZoom,
             exposureBias: evBias,
             wantsRAW: settings.capturesRAW,
             rawFormat: settings.rawFormat,
             photoResolution: settings.photoResolution,
             motion: settings.autoMotion && machine.configuration.mode == .video,
-            separateCameras: settings.separateCameras,
+            separateCameras: separateCameras,
             autoMacro: settings.autoMacro
         )
         let info = await controller.apply(config)
+        activeVideoFormat = info.effectiveFormat ?? machine.configuration.format
         isSingleCamera = info.singleCamera
+        recordingLenses = info.recordingLenses
+        maximumDigitalZoom = info.maxDigitalZoom
+        if let range = info.zoomRange { nativeZoomRange = range }
         focalLengths = info.focalLengths
         rawAvailable = info.rawAvailable
         appleLogActive = info.appleLogActive
+        appleLog2Active = info.appleLog2Active
         if !info.frameRates.isEmpty { frameRates = info.frameRates }
         settleRotation(deviceID: info.deviceID)
         syncExposure()
-        // Apple Log asked for, but the camera has no Log format at this frame rate: say so once.
-        if appleLogRequested, !info.appleLogActive, info.budgetFallback == nil, config.format.fps > FormatChooser.highFrameRate {
-            let note = "This iPhone has no Apple Log format at \(Self.describe(config.format)), so it is recorded with the preset. Pick a lower frame rate for Log."
-            if lastLogNote != note { message = note }
+        // Apple Log asked for, but the selected camera/format cannot deliver it: say so once.
+        if mode == .video, settings.appleLogVideo, !appleLogActive || (settings.appleLog2 && !appleLog2Active) {
+            let actual = appleLogActive ? "Apple Log" : "graded SDR"
+            let note = "\(settings.videoProfile.rawValue) is unavailable on this lens at \(Self.describe(activeVideoFormat)). Using \(actual)."
+            if lastLogNote != note { showNotice(note) }
             lastLogNote = note
         } else {
             lastLogNote = nil
@@ -438,13 +519,14 @@ final class CameraEngine {
             onFormatFallback?(fallback)
         }
         refreshStops()
+        if lookSource != source { onSourceChanged?() }
         updateHub()
         return info
     }
 
     /// "4K 120 fps".
     private static func describe(_ format: VideoFormat) -> String {
-        "\(format.width >= 3840 ? "4K" : "\(format.height)p") \(format.fps) fps"
+        return "\(format.width >= 3840 ? "4K" : "\(format.height)p") \(format.fps) fps"
     }
 
     /// Back cameras turn a quarter turn to stand upright. Front cameras are measured with a rotation
@@ -501,22 +583,15 @@ final class CameraEngine {
 
     private var mirrorsOutput: Bool { lens == .front && settings.mirrorFrontCamera }
 
-    /// 10-bit Apple Log frames pick the Apple Log look by themselves. If the camera can only deliver
-    /// Apple Log as BGRA, every video frame is log while it is active.
-    private func updateHub() {
-        let look: FilmLook
-        if mode == .photo {
-            look = looks.photo
-        } else if appleLogActive, let appleLog = looks.appleLog {
-            look = appleLog
-        } else {
-            look = looks.video
-        }
+    private func updateHub(crossfade: Bool = false) {
+        guard lookSource == source else { return }
+        let aspect: AspectOption? = mode == .photo ? settings.aspect : .ratio16x9
         controller.hub.configure(
             look: look,
-            logLook: mode == .video ? looks.appleLog : nil,
-            aspect: mode == .photo ? settings.aspect : .ratio16x9,
-            mirror: mirrorsOutput
+            logLook: appleLogActive ? look : nil,
+            aspect: aspect,
+            mirror: mirrorsOutput,
+            crossfade: crossfade
         )
         // 4K at 120 fps cannot be graded twice per frame, so the viewfinder runs at 30 while recording is whole.
         controller.hub.setPreviewRate(mode == .video && settings.videoFPS > FormatChooser.highFrameRate ? 30 : 0)
@@ -573,26 +648,35 @@ final class CameraEngine {
     // MARK: Video
 
     private func beginRecording() {
-        controller.setRecordingLocks(exposure: settings.lockExposureWhileRecording, whiteBalance: settings.lockWhiteBalanceWhileRecording)
+        controller.setRecordingLock(exposure: settings.lockExposureWhileRecording)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rec-\(UUID().uuidString).mov")
         recordingKeepsLog = appleLogActive && !settings.instantGrade
-        controller.startRecording(url: url, fps: machine.configuration.format.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog) { [weak self] in
+        recordingIsLog2 = recordingKeepsLog && appleLog2Active
+        let bitrate = settings.videoBitrate
+        controller.startRecording(url: url, fps: activeVideoFormat.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog, bitrate: bitrate) { [weak self] in
             Task { @MainActor in self?.recordingDidStart() }
         } onFail: { [weak self] error in
-            Task { @MainActor in
-                self?.controller.setRecordingLocks(exposure: false, whiteBalance: false)
-                self?.message = error.localizedDescription
-                self?.send(.videoRecordingDidFinish)
-            }
+            Task { @MainActor in self?.recordingDidFail(error) }
         }
+    }
+
+    private func recordingDidFail(_ error: Error) {
+        controller.setRecordingLock(exposure: false)
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+        recordingStart = nil
+        message = error.localizedDescription
+        send(.videoRecordingDidFinish)
     }
 
     private func recordingDidStart() {
         send(.videoRecordingDidStart)
+        drainZoom()
         recordingSeconds = 0
         recordingStart = Date()
         recordingTimer?.invalidate()
-        recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        let timerInterval = 0.2
+        recordingTimer = Timer.scheduledTimer(withTimeInterval: timerInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let start = self.recordingStart else { return }
                 self.recordingSeconds = Date().timeIntervalSince(start)
@@ -601,7 +685,7 @@ final class CameraEngine {
     }
 
     private func endRecording() {
-        controller.setRecordingLocks(exposure: false, whiteBalance: false)
+        controller.setRecordingLock(exposure: false)
         controller.stopRecording { [weak self] url, error in
             Task { @MainActor in
                 guard let self else { return }
@@ -610,7 +694,7 @@ final class CameraEngine {
                 self.recordingStart = nil
                 self.send(.videoRecordingDidFinish)
                 if let url {
-                    self.onVideo?(url, self.recordingKeepsLog)
+                    self.onVideo?(url, self.recordingKeepsLog, self.recordingIsLog2)
                 } else if let error {
                     self.message = error.localizedDescription
                 }

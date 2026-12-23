@@ -148,8 +148,27 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public var videoResolution: VideoResolution = .hd1080
     public var videoFPS = 30
+    public var videoBitrate: VideoBitrate = .automatic
     public var videoStabilization: VideoStabilization = .standard
+    public enum VideoProfile: String, CaseIterable, Sendable {
+        case standard = "SDR"
+        case log = "Apple Log"
+        case log2 = "Apple Log 2"
+    }
+
+    /// Keep decoding existing installations' two settings, but expose a single choice.
+    public var videoProfile: VideoProfile {
+        get { appleLogVideo ? (appleLog2 ? .log2 : .log) : .standard }
+        set {
+            appleLogVideo = newValue != .standard
+            appleLog2 = newValue == .log2
+        }
+    }
+
     public var appleLogVideo = true
+    /// Record Apple Log 2 instead of Apple Log where the iPhone has it (iPhone 17 Pro, iOS 26). Apple Log LUTs are
+    /// used through an exact Log 2 → Log conversion (`AppleLog.forLog2`).
+    public var appleLog2 = false
     /// With Apple Log on: the look goes into the recording as it is shot. Off, the Log frames are recorded flat,
     /// the Log file is saved to Photos, and the preset is applied later in the gallery's Redevelop.
     public var instantGrade = true
@@ -170,14 +189,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var falseColor = false
     public var histogram = false
     public var waveform = false
-    /// Video: exposure and white balance stay as they were when recording started.
+    /// Video: exposure stays as it was when recording started.
     public var lockExposureWhileRecording = false
-    public var lockWhiteBalanceWhileRecording = false
-    /// White balance held at this colour temperature; nil lets the camera pick it.
-    public var whiteBalanceKelvin: Int?
-    /// Green (negative) to magenta (positive), with a fixed colour temperature.
-    public var whiteBalanceTint = 0
-    /// Bumped when defaults change; older files adopt the new defaults once.
+    /// Apple Log under AutoMotion is exposed this many stops to the right of the camera's target (ETTR),
+    /// taken back while highlights clip. 0 exposes as the camera meters.
+    public var logETTR = 0.7
+    public static let logETTRChoices: [Double] = [0, 0.3, 0.7, 1.0, 1.5]
     public var revision = AppSettings.currentRevision
 
     public static let currentRevision = 2
@@ -193,9 +210,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case selectedPresetID, lastCaptureMode, aspect, flash, timer
         case isGridEnabled, isLevelEnabled, mirrorFrontCamera, capturesRAW, rawFormat, savesLocation, digitalZoomStop
         case grainLevel, halationLevel, frame, volumeShutter, photoResolution
-        case videoResolution, videoFPS, videoStabilization, appleLogVideo, instantGrade, autoMotion, separateCameras, autoMacro, revision
-        case zebra, focusPeaking, falseColor, histogram, waveform, lockExposureWhileRecording, lockWhiteBalanceWhileRecording
-        case whiteBalanceKelvin, whiteBalanceTint
+        case videoResolution, videoFPS, videoStabilization, appleLogVideo, appleLog2, instantGrade, autoMotion, separateCameras, autoMacro, revision
+        case zebra, focusPeaking, falseColor, histogram, waveform, lockExposureWhileRecording
+        case logETTR, videoBitrate
     }
 
     /// Keys older settings files used.
@@ -231,11 +248,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         }
         frame = (try? c.decode(FrameStyle.self, forKey: .frame)) ?? frame
         volumeShutter = (try? c.decode(Bool.self, forKey: .volumeShutter)) ?? volumeShutter
-        // 48 MP was taken out of the camera screen; a stored choice falls back to 12 MP.
         photoResolution = .mp12
         videoResolution = (try? c.decode(VideoResolution.self, forKey: .videoResolution)) ?? videoResolution
         videoFPS = (try? c.decode(Int.self, forKey: .videoFPS)) ?? videoFPS
+        if ![24, 25, 30, 50, 60, 120, 240].contains(videoFPS) { videoFPS = 30 }
+        videoBitrate = (try? c.decode(VideoBitrate.self, forKey: .videoBitrate)) ?? videoBitrate
         appleLogVideo = (try? c.decode(Bool.self, forKey: .appleLogVideo)) ?? appleLogVideo
+        appleLog2 = (try? c.decode(Bool.self, forKey: .appleLog2)) ?? appleLog2
         instantGrade = (try? c.decode(Bool.self, forKey: .instantGrade)) ?? instantGrade
         // The earlier cine exposure switch is not carried over: AutoMotion replaces it and starts on.
         autoMotion = (try? c.decode(Bool.self, forKey: .autoMotion)) ?? autoMotion
@@ -247,9 +266,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         histogram = (try? c.decode(Bool.self, forKey: .histogram)) ?? histogram
         waveform = (try? c.decode(Bool.self, forKey: .waveform)) ?? waveform
         lockExposureWhileRecording = (try? c.decode(Bool.self, forKey: .lockExposureWhileRecording)) ?? lockExposureWhileRecording
-        lockWhiteBalanceWhileRecording = (try? c.decode(Bool.self, forKey: .lockWhiteBalanceWhileRecording)) ?? lockWhiteBalanceWhileRecording
-        whiteBalanceKelvin = (try? c.decode(Int?.self, forKey: .whiteBalanceKelvin)) ?? nil
-        whiteBalanceTint = (try? c.decode(Int.self, forKey: .whiteBalanceTint)) ?? whiteBalanceTint
+        logETTR = min(max((try? c.decode(Double.self, forKey: .logETTR)) ?? logETTR, 0), 1.5)
         revision = (try? c.decode(Int.self, forKey: .revision)) ?? 0
         if let stabilization = try? c.decode(VideoStabilization.self, forKey: .videoStabilization) {
             videoStabilization = stabilization

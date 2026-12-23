@@ -85,7 +85,6 @@ final class LookAdjustmentsTests: XCTestCase {
         look.postExposure = 1
         look.contrast = 1.5
         look.saturation = 2
-        look.temp = 1
         look.hue = 30
         look.shadows = 1
         look.highlights = 1
