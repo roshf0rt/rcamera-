@@ -19,9 +19,9 @@ struct RedevelopView: View {
     @State private var cropTool = CropTool.format
     @State private var histogram: Histogram?
     @State private var source: PhotoPipeline.Source?
-    @State private var base: CVPixelBuffer?
-    @State private var referenceBase: CVPixelBuffer?
-    @State private var thumbnailBase: CVPixelBuffer?
+    @State private var base: PreviewFrame?
+    @State private var referenceBase: PreviewFrame?
+    @State private var thumbnailBase: PreviewFrame?
     @State private var worker = PreviewWorker()
     @State private var baseEV: Double?
     @State private var thumbnails: [String: UIImage] = [:]
@@ -174,12 +174,14 @@ struct RedevelopView: View {
             for step in 0...64 {
                 let x = Double(step) / 64
                 let y = edit.grade.lightness(x)
-                let point = CGPoint(x: x * size.width, y: (1 - y) * size.height)
+                let point = CGPoint(x: CGFloat(x) * size.width, y: CGFloat(1 - y) * size.height)
                 if step == 0 { curve.move(to: point) } else { curve.addLine(to: point) }
             }
             context.stroke(curve, with: .color(Theme.accent), lineWidth: 1.5)
             let pivot = edit.grade.pivot
-            let dot = CGRect(x: pivot * size.width - 3, y: (1 - edit.grade.lightness(pivot)) * size.height - 3, width: 6, height: 6)
+            let px = CGFloat(pivot) * size.width
+            let py = CGFloat(1 - edit.grade.lightness(pivot)) * size.height
+            let dot = CGRect(x: px - 3, y: py - 3, width: 6, height: 6)
             context.fill(Path(ellipseIn: dot), with: .color(.white))
         }
     }
@@ -298,6 +300,7 @@ struct RedevelopView: View {
         switch color {
         case .variance:
             slider("Color Variance", $edit.grade.variance, percent: true)
+                .disabled(edit.grade.monochrome || edit.grade.saturation == 0)
             HStack { Text("Unify hues"); Spacer(); Text("Separate hues") }
                 .font(.caption).foregroundStyle(Theme.secondaryText)
         case .saturation:
@@ -409,7 +412,7 @@ struct RedevelopView: View {
             guard !Task.isCancelled else { return }
             let decoded = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.previewBase(source: source, pushPull: snapshot.exposure, aspect: record.photoEditingAspect,
-                                          mirror: record.mirrored, scale: scale)
+                                          mirror: record.mirrored, scale: scale).map(PreviewFrame.init)
             }.value
             guard !Task.isCancelled else { return }
             guard let decoded else { failure = "Could not decode the photo."; return }
@@ -438,24 +441,24 @@ struct RedevelopView: View {
         if referenceBase == nil {
             let buffer = await Task.detached(priority: .utility) {
                 PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
-                                          mirror: record.mirrored, scale: 0.35)
+                                          mirror: record.mirrored, scale: 0.35).map(PreviewFrame.init)
             }.value
             guard !Task.isCancelled else { return }
             referenceBase = buffer
         }
         guard let referenceBase else { return }
         let result = await Task.detached(priority: .utility) {
-            PhotoPipeline.gradePreview(referenceBase, look: .identity, orientation: record.orientation, crop: crop)
+            PhotoPipeline.gradePreview(referenceBase.buffer, look: .identity, orientation: record.orientation, crop: crop)
         }.value
         if !Task.isCancelled { reference = result }
     }
 
     /// Avoid overlapping full-size GPU renders when a slider produces changes faster than Metal finishes.
     private actor PreviewWorker {
-        func draw(_ base: CVPixelBuffer, look: FilmLook, orientation: DeviceOrientation,
+        func draw(_ base: PreviewFrame, look: FilmLook, orientation: DeviceOrientation,
                   crop: PhotoCrop) -> (UIImage, Histogram?)? {
             guard !Task.isCancelled,
-                  let image = PhotoPipeline.gradePreview(base, look: look, orientation: orientation, crop: crop),
+                  let image = PhotoPipeline.gradePreview(base.buffer, look: look, orientation: orientation, crop: crop),
                   !Task.isCancelled else { return nil }
             return (image, RedevelopView.measure(image))
         }
@@ -495,7 +498,7 @@ struct RedevelopView: View {
         guard tab == .looks, thumbnailBase == nil, let source, let record else { return }
         let small = await Task.detached(priority: .utility) {
             PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
-                                      mirror: record.mirrored, scale: 0.08)
+                                      mirror: record.mirrored, scale: 0.08).map(PreviewFrame.init)
         }.value
         if !Task.isCancelled { thumbnailBase = small }
     }
@@ -505,7 +508,7 @@ struct RedevelopView: View {
         let look = await model.baseLook(for: item).with(grain: false, halation: true)
         guard !Task.isCancelled else { return }
         let image = await Task.detached(priority: .utility) {
-            PhotoPipeline.gradePreview(small, look: look, orientation: record.orientation)
+            PhotoPipeline.gradePreview(small.buffer, look: look, orientation: record.orientation)
         }.value
         if !Task.isCancelled { thumbnails[item.id] = image }
     }

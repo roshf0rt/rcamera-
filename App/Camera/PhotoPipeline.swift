@@ -5,6 +5,12 @@ import ImageIO
 import UniformTypeIdentifiers
 import UIKit
 
+/// The decoder has finished writing this buffer. Grading tasks only read it and use separate outputs.
+final class PreviewFrame: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+    init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+}
+
 /// Turns captured photo data into the final image: choose a source, crop, apply the preset look, encode.
 ///
 /// The saved photo is built from the camera's own processed image, the same source the viewfinder shows,

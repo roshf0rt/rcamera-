@@ -29,7 +29,7 @@ struct PresetEditorView: View {
 
     @State private var look: FilmLook?
     @State private var source: PreviewSource = .lastPhoto
-    @State private var base: PreviewBase?
+    @State private var base: PreviewFrame?
     @State private var graded: UIImage?
     @State private var original: UIImage?
     @State private var showOriginal = false
@@ -71,7 +71,7 @@ struct PresetEditorView: View {
             guard let item else { return }
             Task {
                 guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-                let buffer = await Task.detached(priority: .userInitiated) { PhotoPipeline.previewBase(data: data) }.value
+                let buffer = await Task.detached(priority: .userInitiated) { PhotoPipeline.previewBase(data: data).map(PreviewFrame.init) }.value
                 if let buffer {
                     source = .picked
                     setBase(buffer)
@@ -175,12 +175,6 @@ struct PresetEditorView: View {
     }
 
     // MARK: Preview
-
-    /// A decoded preview picture, wrapped so a new one is a new identity for `renderKey`.
-    final class PreviewBase: @unchecked Sendable {
-        let buffer: CVPixelBuffer
-        init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
-    }
 
     private struct RenderKey: Equatable {
         var adjustments: LookAdjustments
@@ -291,23 +285,22 @@ struct PresetEditorView: View {
         case .picked:
             return
         case .scene:
-            let buffer = await Task.detached(priority: .userInitiated) { PhotoPipeline.sampleScene() }.value
+            let buffer = await Task.detached(priority: .userInitiated) { PhotoPipeline.sampleScene().map(PreviewFrame.init) }.value
             if let buffer { setBase(buffer) }
         case .lastPhoto:
             let record = model.captures.first { $0.kind == .photo }
             let url = record.map { model.fileExists(.original, for: $0) ? model.url(.original, for: $0) : model.url(.processed, for: $0) }
-            let buffer = await Task.detached(priority: .userInitiated) { () -> CVPixelBuffer? in
+            let buffer = await Task.detached(priority: .userInitiated) { () -> PreviewFrame? in
                 if let url, let data = try? Data(contentsOf: url), let buffer = PhotoPipeline.previewBase(data: data) {
-                    return buffer
+                    return PreviewFrame(buffer)
                 }
-                return PhotoPipeline.sampleScene()
+                return PhotoPipeline.sampleScene().map(PreviewFrame.init)
             }.value
             if let buffer { setBase(buffer) }
         }
     }
 
-    private func setBase(_ buffer: CVPixelBuffer) {
-        let wrapped = PreviewBase(buffer)
+    private func setBase(_ wrapped: PreviewFrame) {
         base = wrapped
         Task {
             original = await Task.detached(priority: .userInitiated) { PhotoPipeline.gradePreview(wrapped.buffer, look: .identity) }.value
@@ -451,10 +444,11 @@ struct PresetEditorView: View {
                     }
                 }
                 HStack(spacing: 16) {
+                    let hasCover = model.cover(for: presetID) != nil
                     PhotosPicker(selection: $coverItem, matching: .images) {
-                        Label(model.cover(for: presetID) == nil ? "Use a photo" : "Change photo", systemImage: "photo")
+                        Label(!hasCover ? "Use a photo" : "Change photo", systemImage: "photo")
                     }
-                    if model.cover(for: presetID) != nil {
+                    if hasCover {
                         Button("Remove photo", role: .destructive) { model.setCover(nil, for: presetID) }
                     }
                     Spacer()
