@@ -662,14 +662,17 @@ struct CameraView: View {
 
     private var presetButton: some View {
         let preset = model.selectedPreset
-        let style = PresetCardStyle.of(preset)
         return Button { withAnimation(Self.panelSpring) { showPresets.toggle(); showOptions = false; showPro = false } } label: {
             ZStack(alignment: .bottomLeading) {
                 PresetSwatch(preset: preset, corner: 14)
                     .followsDevice()
+                    .overlay {
+                        LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .center, endPoint: .bottom)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
                 Text(preset.name)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(style.light ? Color.black : Color.white)
+                    .foregroundStyle(Color.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
                     .padding(.horizontal, 6)

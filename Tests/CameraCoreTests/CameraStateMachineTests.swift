@@ -184,6 +184,16 @@ final class CameraStateMachineTests: XCTestCase {
         XCTAssertEqual(m.phase, .finishingRecording)
     }
 
+    func testStopDuringLensSwitchHonoursTapAndIgnoresLateCameraCallback() throws {
+        var m = try machine(after: toLensInRecording)
+        XCTAssertEqual(try m.handle(.stopRecordingTap), [.stopVideoRecording])
+        XCTAssertEqual(m.phase, .finishingRecording)
+        _ = try m.handle(.reconfigurationSessionDidFinish)
+        XCTAssertEqual(m.phase, .finishingRecording)
+        _ = try m.handle(.videoRecordingDidFinish)
+        XCTAssertEqual(m.phase, .idle)
+    }
+
     func testStopRecordingFromIdleThrows() throws {
         var m = makeMachine()
         XCTAssertThrowsError(try m.handle(.stopRecordingTap))

@@ -73,7 +73,7 @@ public struct CameraStateMachine: Sendable {
             phase = .startingRecording
             return [.startVideoRecording]
         case .stopRecordingTap:
-            guard phase == .videoRecording else {
+            guard phase == .videoRecording || phase == .reconfiguringLensInRecording else {
                 throw CameraStateMachineError.insufficientTransition(from: phase, event: event)
             }
             phase = .finishingRecording

@@ -160,6 +160,8 @@ final class CameraEngine {
         settings = new
         var previous = old
         previous.selectedPresetID = new.selectedPresetID
+        // changeMode already scheduled the session update before persisting this field.
+        previous.lastCaptureMode = new.lastCaptureMode
         if new == previous { return }
         if new.videoFormat != old.videoFormat, !isRecording {
             send(.updateVideoConfiguration(new.videoFormat))
@@ -226,7 +228,7 @@ final class CameraEngine {
     }
 
     private func changeMode(_ new: CaptureMode) {
-        guard new != mode else { return }
+        guard !isRecording, new != mode else { return }
         let previousZoom = digitalZoom
         digitalZoom = 1
         if send(.switchMode(new)) {
@@ -343,6 +345,7 @@ final class CameraEngine {
     }
 
     func flipCamera() {
+        guard !isRecording, phase == .idle else { return }
         let target: LensID = lens == .front ? .wide : .front
         let previousZoom = digitalZoom
         digitalZoom = 1
@@ -392,7 +395,9 @@ final class CameraEngine {
                 performCapture()
             }
         case .video:
-            if phase == .videoRecording {
+            if phase == .videoRecording || phase == .reconfiguringLensInRecording {
+                queuedPinch = nil
+                queuedZoom = nil
                 send(.stopRecordingTap)
             } else if phase == .idle {
                 guard lookSource == source else { showNotice("Preparing filter…"); return }

@@ -83,7 +83,7 @@ struct SettingsView: View {
                             .textCase(nil)
                     }
                 } footer: {
-                    Text("Hold a preset and drag it to change the order on the camera. Swipe right to hide a preset from the camera or show it again; swipe your own presets left to delete them. Built-in presets change only film speed, contrast curve, dynamic range and their card; make your own to change everything.")
+                    Text("Hold a preset and drag it to change the order on the camera. Swipe right to hide or show a preset. Swipe left to delete a custom preset. Choose a highlight curve for any preset. Create a custom preset for more controls.")
                 }
 
                 Section {
