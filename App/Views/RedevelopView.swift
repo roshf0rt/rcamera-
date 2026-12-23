@@ -20,6 +20,9 @@ struct RedevelopView: View {
     @State private var histogram: Histogram?
     @State private var source: PhotoPipeline.Source?
     @State private var base: CVPixelBuffer?
+    @State private var referenceBase: CVPixelBuffer?
+    @State private var thumbnailBase: CVPixelBuffer?
+    @State private var worker = PreviewWorker()
     @State private var baseEV: Double?
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var preview: UIImage?
@@ -70,7 +73,7 @@ struct RedevelopView: View {
         .interactiveDismissDisabled(edit != initial || isSaving)
         .task { await load() }
         .task(id: RenderKey(edit: edit, ready: source != nil, zoom: zoomed)) { await renderPreview() }
-        .task(id: source != nil) { await renderThumbnails() }
+        .task(id: tab == .looks && source != nil) { await prepareThumbnails() }
         .task(id: ReferenceKey(crop: edit.crop, ready: source != nil)) {
             reference = nil
             try? await Task.sleep(for: .milliseconds(120))
@@ -366,7 +369,9 @@ struct RedevelopView: View {
                         PresetCard(preset: item, isSelected: item.id == edit.presetID, thumbnail: thumbnails[item.id]) {
                             guard let preset, item.id != preset.id else { return }
                             change { $0.select(item, replacing: preset) }
-                        }.id(item.id)
+                        }
+                        .id(item.id)
+                        .task(id: thumbnailBase != nil) { await renderThumbnail(item) }
                     }
                 }
             }
@@ -413,12 +418,10 @@ struct RedevelopView: View {
             baseScale = scale
         }
         guard let base, !Task.isCancelled else { return }
+        if snapshot.exposure == 0, scale == 0.35 { referenceBase = base }
         let look = await model.photoLook(for: preset, edit: snapshot)
         guard !Task.isCancelled else { return }
-        let rendered = await Task.detached(priority: .userInitiated) { () -> (UIImage, Histogram?)? in
-            guard let image = PhotoPipeline.gradePreview(base, look: look, orientation: orientation, crop: snapshot.crop) else { return nil }
-            return (image, RedevelopView.measure(image))
-        }.value
+        let rendered = await worker.draw(base, look: look, orientation: orientation, crop: snapshot.crop)
         guard !Task.isCancelled else { return }
         if let rendered {
             preview = rendered.0
@@ -432,12 +435,30 @@ struct RedevelopView: View {
     private func loadReference() async {
         guard let source, let record else { return }
         let crop = edit.crop
-        let result = await Task.detached(priority: .utility) { () -> UIImage? in
-            guard let base = PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
-                                                       mirror: record.mirrored, scale: 0.35) else { return nil }
-            return PhotoPipeline.gradePreview(base, look: .identity, orientation: record.orientation, crop: crop)
+        if referenceBase == nil {
+            let buffer = await Task.detached(priority: .utility) {
+                PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
+                                          mirror: record.mirrored, scale: 0.35)
+            }.value
+            guard !Task.isCancelled else { return }
+            referenceBase = buffer
+        }
+        guard let referenceBase else { return }
+        let result = await Task.detached(priority: .utility) {
+            PhotoPipeline.gradePreview(referenceBase, look: .identity, orientation: record.orientation, crop: crop)
         }.value
         if !Task.isCancelled { reference = result }
+    }
+
+    /// Avoid overlapping full-size GPU renders when a slider produces changes faster than Metal finishes.
+    private actor PreviewWorker {
+        func draw(_ base: CVPixelBuffer, look: FilmLook, orientation: DeviceOrientation,
+                  crop: PhotoCrop) -> (UIImage, Histogram?)? {
+            guard !Task.isCancelled,
+                  let image = PhotoPipeline.gradePreview(base, look: look, orientation: orientation, crop: crop),
+                  !Task.isCancelled else { return nil }
+            return (image, RedevelopView.measure(image))
+        }
     }
 
     /// The histogram of a rendered preview, from its pixels.
@@ -469,21 +490,24 @@ struct RedevelopView: View {
         return Float(min(1, max(0.35, 4000 / max(longSide, 1))))
     }
 
-    /// This photo, small, in every preset: the most honest way to compare looks.
-    private func renderThumbnails() async {
-        guard let source, let record, thumbnails.isEmpty else { return }
-        let aspect = record.photoEditingAspect, mirror = record.mirrored
+    /// Decode once on opening Looks. Only visible cards ask for a grade.
+    private func prepareThumbnails() async {
+        guard tab == .looks, thumbnailBase == nil, let source, let record else { return }
         let small = await Task.detached(priority: .utility) {
-            PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: aspect, mirror: mirror, scale: 0.08)
+            PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
+                                      mirror: record.mirrored, scale: 0.08)
         }.value
-        guard let small else { return }
-        for preset in editingPresets {
-            if Task.isCancelled { return }
-            let look = await model.baseLook(for: preset).with(grain: false, halation: true)
-            if let image = await Task.detached(priority: .utility, operation: { PhotoPipeline.gradePreview(small, look: look, orientation: record.orientation) }).value {
-                thumbnails[preset.id] = image
-            }
-        }
+        if !Task.isCancelled { thumbnailBase = small }
+    }
+
+    private func renderThumbnail(_ item: Preset) async {
+        guard let small = thumbnailBase, let record, thumbnails[item.id] == nil else { return }
+        let look = await model.baseLook(for: item).with(grain: false, halation: true)
+        guard !Task.isCancelled else { return }
+        let image = await Task.detached(priority: .utility) {
+            PhotoPipeline.gradePreview(small, look: look, orientation: record.orientation)
+        }.value
+        if !Task.isCancelled { thumbnails[item.id] = image }
     }
 
     private func saveLook() {

@@ -211,6 +211,7 @@ final class MetalGrader: @unchecked Sendable {
         params.mirror = mirror ? 1 : 0
 
         var lut = look.texture(on: device)
+        if look.hasLUT && lut == nil { return false }
         if let lut {
             let size = Float(lut.width)
             params.hasLUT = 1

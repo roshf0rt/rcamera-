@@ -63,7 +63,7 @@ enum PhotoPipeline {
         return min(max(log2(processedLuma / rawLuma), -3), 2)
     }
 
-    static func finish(_ image: CIImage, look: FilmLook, aspect: AspectOption?, mirror: Bool) -> CIImage {
+    private static func finish(_ image: CIImage, look: FilmLook, aspect: AspectOption?, mirror: Bool, requireGrade: Bool = false) -> CIImage? {
         let extent = image.extent.integral
         let crop = aspect?.cropRect(sourceWidth: Int(extent.width), sourceHeight: Int(extent.height))
             ?? CropRect(x: 0, y: 0, width: Int(extent.width), height: Int(extent.height))
@@ -79,6 +79,8 @@ enum PhotoPipeline {
         // The same GPU grade as the viewfinder, so the photo matches what was on screen.
         if let graded = MetalGrader.shared?.grade(image: result, look: look, context: context) {
             result = graded
+        } else if requireGrade {
+            return nil
         }
         if mirror {
             result = result.transformed(by: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -rect.width, y: 0))
@@ -127,7 +129,8 @@ enum PhotoPipeline {
             base = nil
         }
         guard let base else { return nil }
-        let finished = turned(finish(base, look: look, aspect: aspect, mirror: mirror), orientation)
+        guard let processedImage = finish(base, look: look, aspect: aspect, mirror: mirror) else { return nil }
+        let finished = turned(processedImage, orientation)
         return encode(framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex), rawExposureOffset: offset)
     }
 
@@ -220,7 +223,8 @@ enum PhotoPipeline {
         guard let base = baseImage(source, pushPull: pushPull, scale: 1) else { return nil }
         let offset: Double
         if case let .raw(_, value) = source { offset = value } else { offset = 0 }
-        let finished = editedGeometry(turned(finish(base, look: look, aspect: aspect, mirror: mirror), orientation), crop: crop)
+        guard let graded = finish(base, look: look, aspect: aspect, mirror: mirror, requireGrade: true) else { return nil }
+        let finished = editedGeometry(turned(graded, orientation), crop: crop)
         var framed = framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex)
         if aspect == nil { framed = framed.settingProperties(normalizedProperties(base)) }
         return encode(framed, rawExposureOffset: offset)

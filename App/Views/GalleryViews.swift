@@ -9,6 +9,7 @@ extension CaptureRecord {
     /// new grain, halation or shadows setting shows at once, not only a new preset or push/pull.
     var lookKey: String {
         "\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)"
+            + "|\(String(describing: editorGrade))|\(crop)|\(lutStrength ?? -1)|\(glow ?? -1)"
     }
 }
 
