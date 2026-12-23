@@ -140,6 +140,7 @@ public struct LUT3D: Equatable, Sendable {
             var exponent = 0
             var exponentDigits = 0
             while probe < end, bytes[probe] >= 48, bytes[probe] <= 57 {
+                guard exponent < 1000 else { return nil }
                 exponent = exponent * 10 + Int(bytes[probe] - 48)
                 probe += 1
                 exponentDigits += 1
@@ -149,7 +150,8 @@ public struct LUT3D: Equatable, Sendable {
                 cursor = probe
             }
         }
-        return Float(negative ? -value : value)
+        let result = Float(negative ? -value : value)
+        return result.isFinite ? result : nil
     }
 
     static func parseBinary(_ data: Data) throws -> LUT3D {

@@ -140,11 +140,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let tenBit = [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
                       kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange].contains(format)
         let eightBit = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange].contains(format)
-        guard tenBit || eightBit, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        let bgra = format == kCVPixelFormatType_32BGRA
+        guard tenBit || eightBit || bgra, CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
-        let width = CVPixelBufferGetWidthOfPlane(buffer, 0), height = CVPixelBufferGetHeightOfPlane(buffer, 0)
-        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        guard let base = bgra ? CVPixelBufferGetBaseAddress(buffer) : CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let rowBytes = bgra ? CVPixelBufferGetBytesPerRow(buffer) : CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         guard width > 0, height > 0 else { return nil }
         let videoRange = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
             || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -156,7 +157,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             for column in 0 ..< columns {
                 let x = (column * width + width / 2) / columns
                 let code: Double
-                if tenBit {
+                if bgra {
+                    let p = line.assumingMemoryBound(to: UInt8.self).advanced(by: 4 * x)
+                    code = (0.299 * Double(p[2]) + 0.587 * Double(p[1]) + 0.114 * Double(p[0])) / 255
+                } else if tenBit {
                     let value = Double(line.assumingMemoryBound(to: UInt16.self)[x] >> 6)
                     code = videoRange ? (value - 64) / 876 : value / 1023
                 } else {

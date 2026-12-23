@@ -1,5 +1,6 @@
 import AVFoundation
 import CameraCore
+import VideoToolbox
 
 enum RecorderError: LocalizedError {
     case cannotAddInput
@@ -41,11 +42,23 @@ final class VideoRecorder {
 
         // High frame rates get fewer bits per pixel, so the encoder keeps up.
         let bitRate = bitrate.bitsPerSecond(width: width, height: height, fps: fps)
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: bitRate,
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+        ]
+        if keepsLog {
+            guard pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                  pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange else {
+                throw RecorderError.cannotAddInput
+            }
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel
+        }
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitRate, AVVideoExpectedSourceFrameRateKey: fps, AVVideoMaxKeyFrameIntervalKey: fps * 2],
+            AVVideoCompressionPropertiesKey: compression,
         ]
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
@@ -90,7 +103,8 @@ final class VideoRecorder {
             startTime = time
             sessionStarted = true
         }
-        fillGap(before: time)
+        guard !lastTime.isValid || time > lastTime else { return false }
+        try fillGap(before: time)
         guard videoInput.isReadyForMoreMediaData else { return false }
         guard adaptor.append(buffer, withPresentationTime: time) else { throw writer.error ?? RecorderError.encodingFailed }
         let started = !frameWritten
@@ -106,7 +120,7 @@ final class VideoRecorder {
     }
 
     /// When the camera dropped frames, repeats the previous frame so the video does not stall.
-    private func fillGap(before time: CMTime) {
+    private func fillGap(before time: CMTime) throws {
         guard let lastBuffer, lastTime.isValid, time.timescale == lastTime.timescale else { return }
         let times = VideoGapFiller.fillTimes(
             last: lastTime.value,
@@ -115,7 +129,12 @@ final class VideoRecorder {
             fps: fps
         )
         for ticks in times where videoInput.isReadyForMoreMediaData {
-            adaptor.append(lastBuffer, withPresentationTime: CMTime(value: ticks, timescale: time.timescale))
+            let timestamp = CMTime(value: ticks, timescale: time.timescale)
+            guard adaptor.append(lastBuffer, withPresentationTime: timestamp) else {
+                throw writer.error ?? RecorderError.encodingFailed
+            }
+            // Backpressure may drop the next real frame. Never repeat an inserted timestamp.
+            lastTime = timestamp
         }
     }
 

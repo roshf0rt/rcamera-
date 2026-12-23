@@ -292,7 +292,7 @@ struct CameraView: View {
                         .foregroundStyle(Theme.secondaryText)
                 }
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .accessibilityLabel("Active recording profile")
+                .accessibilityElement(children: .combine)
             }
             if engine.isRecording {
                 recordingBadge(engine: engine)

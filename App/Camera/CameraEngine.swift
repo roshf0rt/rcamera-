@@ -158,7 +158,9 @@ final class CameraEngine {
     func update(settings new: AppSettings) {
         let old = settings
         settings = new
-        if new.selectedPresetID != old.selectedPresetID && new.videoFormat == old.videoFormat { return }
+        var previous = old
+        previous.selectedPresetID = new.selectedPresetID
+        if new == previous { return }
         if new.videoFormat != old.videoFormat, !isRecording {
             send(.updateVideoConfiguration(new.videoFormat))
         } else if new.autoMotion != old.autoMotion, mode == .video, lens != .front, !isRecording {
@@ -249,7 +251,7 @@ final class CameraEngine {
 
     func selectZoom(_ stop: ZoomStop) {
         // Past 60 fps only the main camera runs, so the other lenses are out of reach until the rate comes down.
-        if mode == .video, lens != .front, machine.configuration.format.fps > FormatChooser.highFrameRate, stop.lens != .wide {
+        if mode == .video, lens != .front, activeVideoFormat.fps > FormatChooser.highFrameRate, stop.lens != .wide {
             showNotice("\(Self.describe(machine.configuration.format)) runs on the main camera only. Lower the frame rate to switch lenses.")
             return
         }
@@ -431,7 +433,7 @@ final class CameraEngine {
     private func reconfigure() {
         send(.reconfigurationSessionDidStart)
         Task {
-            if mode == .video { _ = await controller.requestMicrophoneAccess() }
+            if phase == .reconfiguringMode, mode == .video { _ = await controller.requestMicrophoneAccess() }
             // Only blur when the switch is slow enough to notice.
             let blur = Task {
                 try? await Task.sleep(for: .milliseconds(90))
@@ -512,6 +514,9 @@ final class CameraEngine {
             lastLogNote = note
         } else {
             lastLogNote = nil
+        }
+        if mode == .video, config.format.fps != activeVideoFormat.fps, info.budgetFallback == nil {
+            showNotice("This camera supports \(Self.describe(activeVideoFormat)).")
         }
         if let fallback = info.budgetFallback {
             let load = info.budgetCost.map { " (load \(String(format: "%.2f", $0)), the limit is 1)" } ?? ""
@@ -594,7 +599,7 @@ final class CameraEngine {
             crossfade: crossfade
         )
         // 4K at 120 fps cannot be graded twice per frame, so the viewfinder runs at 30 while recording is whole.
-        controller.hub.setPreviewRate(mode == .video && settings.videoFPS > FormatChooser.highFrameRate ? 30 : 0)
+        controller.hub.setPreviewRate(mode == .video && activeVideoFormat.fps > FormatChooser.highFrameRate ? 30 : 0)
     }
 
     // MARK: Photo

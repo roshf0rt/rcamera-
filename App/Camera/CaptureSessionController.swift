@@ -33,7 +33,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         var separateCameras: Bool = false
         /// The setting: the combined camera may switch to the ultra wide by itself for close subjects.
         var autoMacro: Bool = false
-        var singleVideoOutput = false
     }
 
     struct DeviceInfo: Sendable {
@@ -232,6 +231,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         return FormatPlan(index: choice?.format.index, appleLog: choice?.appleLog ?? false, fallbackPreset: fallback)
     }
 
+    private static func isLog2(_ device: AVCaptureDevice) -> Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return device.activeColorSpace == .appleLog2 }
+        #endif
+        return false
+    }
+
     private static func supportsLog2(_ format: AVCaptureDevice.Format) -> Bool {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) { return format.supportedColorSpaces.contains(.appleLog2) }
@@ -268,7 +274,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     }
 
     private func applyOnQueue(_ requested: Config) -> DeviceInfo {
-        let config = requested
+        var config = requested
         let position: AVCaptureDevice.Position = config.lens == .front ? .front : .back
         // The multi-camera virtual device offers no formats above 60 fps; the main camera alone does.
         let highFrameRate = config.mode == .video && config.format.fps > FormatChooser.highFrameRate && position == .back
@@ -293,8 +299,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             return DeviceInfo(focalLengths: ZoomStop.defaultFocalLengths, rawAvailable: false, appleLogActive: false, didReconfigure: false, frameRates: [:])
         }
 
-        let leanPhotoOutput = config.mode == .video && (config.format.fps > FormatChooser.highFrameRate)
-        let separateStream = config.mode == .photo || (config.format.fps <= FormatChooser.highFrameRate && !config.singleVideoOutput)
+        let candidates = [24, 25, 30, 50, 60, 120, 240]
+        if config.mode == .video {
+            let rates = FormatChooser.frameRates(describedFormats(of: device), width: config.format.width, candidates: candidates)
+            config.format.fps = FormatChooser.supportedFPS(config.format.fps, available: rates)
+        }
+        let leanPhotoOutput = config.mode == .video && config.format.fps > FormatChooser.highFrameRate
+        let separateStream = !leanPhotoOutput
         let formatPlan = self.plan(for: config, device: device)
         let needsFormat = needsInput
             || formatPlan.index != currentFormatIndex
@@ -339,7 +350,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             if #available(iOS 18.0, *) { installControls(device: device) }
             session.commitConfiguration()
             // 10-bit Y'CbCr keeps Apple Log precise. The list of pixel formats is only valid after the commit.
-            setPixelFormat(tenBit: formatPlan.appleLog)
+            activeAppleLog2 = Self.isLog2(device)
+            currentAppleLog = activeAppleLog2 || device.activeColorSpace == .appleLog
+            setPixelFormat(tenBit: currentAppleLog)
 
             // A configuration over the camera's hardware budget stalls or stops the session; as Kino does,
             // step down to the next lighter format and say which one runs.
@@ -382,7 +395,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         if position == .back, let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), wide != device {
             described += describedFormats(of: wide)
         }
-        let candidates = [24, 25, 30, 50, 60, 120, 240]
         let focals = focalLengths()
         let lensFactor = ZoomStop(lens: config.lens, label: "").factor(focalLengths: focals)
         let zoomScale = device.isVirtualDevice ? 1 / (lensZoomFactors[.wide] ?? 1) : (position == .front ? 1 : lensFactor)
@@ -394,7 +406,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             for lens in focals.keys {
                 guard let other = self.device(for: .back, physicalLens: lens), !other.isVirtualDevice else { continue }
                 let candidate = plan(for: config, device: other)
-                guard let index = candidate.index, candidate.appleLog == formatPlan.appleLog else { continue }
+                guard let index = candidate.index, candidate.appleLog == currentAppleLog else { continue }
                 let otherLog2 = candidate.appleLog && config.appleLog2 && Self.supportsLog2(other.formats[index])
                 if otherLog2 == activeAppleLog2 { compatibleLenses.insert(lens) }
             }
@@ -402,8 +414,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         return DeviceInfo(
             focalLengths: focals,
             rawAvailable: !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty,
-            appleLogActive: formatPlan.appleLog,
-            appleLog2Active: formatPlan.appleLog && activeAppleLog2,
+            appleLogActive: currentAppleLog,
+            appleLog2Active: activeAppleLog2,
             didReconfigure: structural && wasRunning,
             frameRates: [1920: FormatChooser.frameRates(described, width: 1920, candidates: candidates), 3840: FormatChooser.frameRates(described, width: 3840, candidates: candidates)],
             deviceID: device.uniqueID,
@@ -1011,10 +1023,10 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         for output in hasRecordOutput ? [previewOutput, recordOutput] : [previewOutput] {
             let available = output.availableVideoPixelFormatTypes
             let wanted: OSType
-            if tenBit, available.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
-                wanted = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-            } else if tenBit, available.contains(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
+            if tenBit, available.contains(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
                 wanted = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else if tenBit, available.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
+                wanted = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
             } else {
                 wanted = kCVPixelFormatType_32BGRA
             }

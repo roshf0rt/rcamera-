@@ -23,7 +23,7 @@ enum VideoRedeveloper {
     }
 
     /// `progress` gets 0 to 1 as frames are written.
-    static func develop(source: URL, output: URL, look: FilmLook, sourceIsLog: Bool = true, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
+    static func develop(source: URL, output: URL, look: FilmLook, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
         try? FileManager.default.removeItem(at: output)
         guard let grader = MetalGrader.makeForBackground() else { throw Failure.grading }
 
@@ -35,25 +35,24 @@ enum VideoRedeveloper {
         let fps = max(1, Int((try await video.load(.nominalFrameRate)).rounded()))
         let audio = try await asset.loadTracks(withMediaType: .audio).first
         let width = Int(size.width), height = Int(size.height)
-        let audioHint: CMFormatDescription? = nil
 
         let reader = try AVAssetReader(asset: asset)
         // Log frames come out as 10-bit 4:2:0, the format the grader reads.
         let videoOutput = AVAssetReaderTrackOutput(track: video, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: sourceIsLog ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
         ])
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw Failure.cannotRead }
         reader.add(videoOutput)
         var audioOutput: AVAssetReaderTrackOutput?
         if let audio {
-            let output = AVAssetReaderTrackOutput(track: audio, outputSettings: audioHint == nil ? [
+            let output = AVAssetReaderTrackOutput(track: audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatLinearPCM,
                 AVLinearPCMBitDepthKey: 16,
                 AVLinearPCMIsFloatKey: false,
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false,
-            ] : nil)
+            ])
             if reader.canAdd(output) {
                 reader.add(output)
                 audioOutput = output
@@ -80,12 +79,12 @@ enum VideoRedeveloper {
         writer.add(videoInput)
         var audioInput: AVAssetWriterInput?
         if audioOutput != nil {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioHint == nil ? [
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVNumberOfChannelsKey: 2,
                 AVSampleRateKey: 44_100,
                 AVEncoderBitRateKey: 128_000,
-            ] : nil, sourceFormatHint: audioHint)
+            ])
             if writer.canAdd(input) {
                 writer.add(input)
                 audioInput = input

@@ -109,6 +109,11 @@ public enum FormatChooser {
     /// Above this many frames per second the back camera runs alone, without the multi-camera device.
     public static let highFrameRate = 60
 
+    /// Choose a supported rate without silently exceeding the requested rate.
+    public static func supportedFPS(_ requested: Int, available: [Int]) -> Int {
+        available.filter { $0 <= requested }.max() ?? available.min() ?? requested
+    }
+
     /// The next lighter video format when the camera says a configuration is over its hardware budget
     /// (`AVCaptureSession.hardwareCost` above 1), as Kino falls back: the frame rate steps down to 60, then
     /// 30, and only then 4K drops to 1080p. Nil when there is nothing lighter to try.

@@ -129,10 +129,15 @@ final class AppModel {
 
     /// Card pictures of custom presets, loaded on demand.
     private(set) var covers: [String: UIImage] = [:]
+    @ObservationIgnored private var missingCovers: Set<String> = []
 
     func cover(for presetID: String) -> UIImage? {
         if let cached = covers[presetID] { return cached }
-        guard let url = presetLibrary.coverURL(for: presetID), let image = UIImage(contentsOfFile: url.path) else { return nil }
+        guard !missingCovers.contains(presetID) else { return nil }
+        guard let url = presetLibrary.coverURL(for: presetID), let image = UIImage(contentsOfFile: url.path) else {
+            missingCovers.insert(presetID)
+            return nil
+        }
         // Loaded lazily from a view's body, so the cache is filled outside the update.
         Task { @MainActor in self.covers[presetID] = image }
         return image
@@ -143,6 +148,7 @@ final class AppModel {
         let jpeg = data.flatMap { UIImage(data: $0) }.flatMap { Self.coverJPEG($0) }
         do {
             try presetLibrary.setCover(jpeg, for: presetID)
+            missingCovers.remove(presetID)
             covers[presetID] = jpeg.flatMap { UIImage(data: $0) }
         } catch {
             alert = error.localizedDescription
@@ -223,8 +229,7 @@ final class AppModel {
         } else if updated.videoResolution != settings.videoResolution,
                   let rates = engine.frameRates[updated.videoResolution.size.width], !rates.isEmpty,
                   !rates.contains(updated.videoFPS) {
-            let requested = updated.videoFPS
-            updated.videoFPS = rates.last { $0 <= requested } ?? rates[0]
+            updated.videoFPS = FormatChooser.supportedFPS(updated.videoFPS, available: rates)
         }
         guard updated != settings else { return }
         let togglesChanged = updated.grainLevel != settings.grainLevel
