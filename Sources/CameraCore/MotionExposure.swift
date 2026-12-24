@@ -56,11 +56,11 @@ public enum MotionExposure {
 
         /// +1 when a brighter picture reads as a higher offset, -1 when it reads lower, 0 when the meter hardly moved.
         public static func sign(before: Double, after: Double, stops: Double) -> Double {
-            guard stops != 0 else { return 0 }
+            guard stops.isFinite, abs(stops) >= 0.3 else { return 0 }
             let moved = (after - before) / stops
-            if moved > 0.3 { return 1 }
-            if moved < -0.3 { return -1 }
-            return 0
+            // A response much larger than the probe is usually a scene or format change.
+            guard (0.5 ... 1.5).contains(abs(moved)) else { return 0 }
+            return moved > 0 ? 1 : -1
         }
 
         /// The test change from `current`: brighter when the ISO range has room above, otherwise darker, with
@@ -218,8 +218,9 @@ public enum MotionExposure {
         var speed = 0.0
         switch mode {
         case .native:
-            // The camera was exposing right, so the loop starts from its brightness at once and glides to the bias.
-            exposure = current.iso * current.duration * pow(2, -offset)
+            // Native AE already applied its correction. Keep its brightness on handoff:
+            // a delayed offset must never produce a multi-stop jump on the first frame.
+            exposure = current.iso * current.duration
         case .motion:
             let quiet = abs(error) <= glideQuiet ? 0 : error - glideQuiet * (error > 0 ? 1 : -1)
             let wanted = min(max(-quiet * glideGain, -glideSpeed), glideSpeed)
@@ -247,11 +248,13 @@ public enum MotionExposure {
     }
 }
 
-/// Catches a loop that runs on a meter read the wrong way. Such a loop drives the picture to black while the meter
-/// says it is far too bright (or to white while it says far too dark). A scene that is really dark reads dark on
-/// the meter and in the picture alike and is never touched, nor is any change of light: only the meter and the
-/// picture contradicting each other for `stuckSteps` steps in a row counts.
+/// Cross-check the camera meter against ungraded frames and the response to actual ISO/shutter changes.
 public struct MeterWatch: Equatable, Sendable {
+    private struct Sample: Equatable, Sendable {
+        var exposureEV: Double
+        var offset: Double
+        var luma: Double?
+    }
     /// Steps in a row the contradiction must last (half a second with the loop on every frame).
     public static let stuckSteps = 15
     /// The meter reading, in stops, that counts as far off.
@@ -261,12 +264,39 @@ public struct MeterWatch: Equatable, Sendable {
     public static let white = 0.75
 
     private var stuck = 0
+    private var anchor: Sample?
 
     public init() {}
 
     /// `offset` is the meter as the loop reads it (positive: too bright); `pictureLuma` the picture's mean
-    /// brightness, nil when unknown (then nothing is judged). True when the meter should be tested again.
-    public mutating func check(offset: Double, pictureLuma: Double?) -> Bool {
+    /// brightness, nil when unknown (then rely only on a worsening response). True when the meter should be tested again.
+    public mutating func check(offset: Double, pictureLuma: Double?, current: CineExposure.Setting? = nil) -> Bool {
+        // Apple Log compresses highlights, so the mean may never reach 0.75 even when
+        // the graded preview is white. A stop of applied correction should reduce the
+        // meter error. If it grows instead, check that the scene did not get darker
+        // (or brighter for a negative correction) before handing back to native AE.
+        if let current {
+            let sample = Sample(exposureEV: log2(current.iso * current.duration), offset: offset, luma: pictureLuma)
+            if let start = anchor {
+                let delta = sample.exposureEV - start.exposureEV
+                if abs(delta) >= 0.8 {
+                    anchor = sample
+                    let direction = delta > 0 ? 1.0 : -1.0
+                    let response = (offset - start.offset) * direction
+                    let inconsistent = pictureLuma.map { luma in
+                        let moved = (luma - (start.luma ?? luma)) * direction
+                        let extreme = direction > 0 ? luma > 0.65 : luma < 0.18
+                        return moved > 0.025 || extreme
+                    }
+                    if -offset * direction > 0.5, response < 0.15, inconsistent ?? (response < -0.35) {
+                        reset()
+                        return true
+                    }
+                }
+            } else {
+                anchor = sample
+            }
+        }
         let contradicts: Bool
         if let luma = pictureLuma {
             contradicts = (offset >= Self.pinned && luma < Self.black) || (offset <= -Self.pinned && luma > Self.white)
@@ -275,11 +305,12 @@ public struct MeterWatch: Equatable, Sendable {
         }
         stuck = contradicts ? stuck + 1 : 0
         guard stuck >= Self.stuckSteps else { return false }
-        stuck = 0
+        reset()
         return true
     }
 
     public mutating func reset() {
+        anchor = nil
         stuck = 0
     }
 }

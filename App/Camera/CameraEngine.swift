@@ -165,8 +165,10 @@ final class CameraEngine {
         if new == previous { return }
         if new.videoFormat != old.videoFormat, !isRecording {
             send(.updateVideoConfiguration(new.videoFormat))
-        } else if new.autoMotion != old.autoMotion, mode == .video, lens != .front, !isRecording {
-            // AutoMotion needs one camera; the combined one returns when it is off.
+        } else if new.autoMotion != old.autoMotion, mode == .video, lens != .front, !isRecording,
+                  !wantsAppleLog, !new.separateCameras, activeVideoFormat.fps <= FormatChooser.highFrameRate {
+            // Only ordinary SDR needs an input swap. Log, separate and high-speed capture
+            // already use a physical camera. Leave their running session alone.
             refreshConfiguration()
         } else if (new.videoStabilization != old.videoStabilization || new.capturesRAW != old.capturesRAW || new.rawFormat != old.rawFormat || new.photoResolution != old.photoResolution || new.separateCameras != old.separateCameras || new.autoMacro != old.autoMacro || new.appleLog2 != old.appleLog2), !isRecording {
             refreshConfiguration()

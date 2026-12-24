@@ -322,7 +322,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             clippedShare = nil
             highlightGuard = HighlightGuard()
             guardReadingTime = nil
-            if needsInput { meterSign = nil }
+            meterSign = nil
             session.beginConfiguration()
             session.automaticallyConfiguresCaptureDeviceForWideColor = false
             installOutputsIfNeeded()
@@ -471,7 +471,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// not answer, nil before the test. Kept for the session: it is a property of the device.
     private var meterSign: Double?
     /// The test change in flight: the offset before it, its size in stops, and the steps waited since.
-    private var meterProbe: (before: Double, stops: Double, steps: Int)?
+    private var meterProbe: (before: Double, exposure: Double, stops: Double, steps: Int)?
+    private var stableMeterTicks = 0
     /// A meter that did not answer is tried again after this time.
     private var meterRetryAt = Date.distantPast
     /// Catches a meter read the wrong way while the loop runs (see `MeterWatch`).
@@ -576,7 +577,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             if wasOn, !self.motionEnabled, !self.userLocked, !self.recordingExposureLock, let device = self.videoInput?.device,
                device.isExposureModeSupported(.continuousAutoExposure) {
                 guard (try? device.lockForConfiguration()) != nil else { return }
-                if device.activeFormat.isVideoHDRSupported { device.automaticallyAdjustsVideoHDREnabled = true }
+                if !self.currentAppleLog, device.activeFormat.isVideoHDRSupported, !device.automaticallyAdjustsVideoHDREnabled {
+                    device.automaticallyAdjustsVideoHDREnabled = true
+                }
                 self.releaseCap(on: device)
                 device.exposureMode = .continuousAutoExposure
                 device.unlockForConfiguration()
@@ -591,6 +594,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         motionStrikes = 0
         resetGlide()
         meterProbe = nil
+        stableMeterTicks = 0
         ettrInForce = nil
     }
 
@@ -605,7 +609,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private func meterTick() {
         guard let device = videoInput?.device else { return }
         let current = CineExposure.Setting(iso: Double(device.iso), duration: device.exposureDuration.seconds)
-        guard current.duration > 0, current.iso > 0 else { return }
+        guard current.duration.isFinite, current.duration > 0, current.iso.isFinite, current.iso > 0 else { return }
         var status: MotionExposure.Status?
         if motionEnabled {
             if !userLocked, !recordingExposureLock, device.isExposureModeSupported(.custom) {
@@ -711,8 +715,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         )
         // The camera's meter: in custom exposure it still reports how far the picture is from its target,
         // with the EV wheel's bias added, as Kino's AutoMotion reads it.
-        let raw = min(max(Double(device.exposureTargetOffset), -4), 4)
-        let offset = raw.isFinite ? raw : 0
+        let raw = Double(device.exposureTargetOffset)
+        guard raw.isFinite, limits.minISO > 0, limits.maxISO.isFinite, limits.maxISO >= limits.minISO,
+              limits.minDuration > 0, limits.maxDuration.isFinite, limits.maxDuration >= limits.minDuration
+        else { return .settling }
+        let offset = min(max(raw, -4), 4)
         guard (try? device.lockForConfiguration()) != nil else {
             meterDetail = "device busy"
             return lastCineState?.status ?? .settling
@@ -720,7 +727,17 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         defer { device.unlockForConfiguration() }
         releaseCap(on: device)
 
-        // Which way the meter reads is found out first, by changing the exposure a little and watching it.
+        // Never calibrate during a format transition or while native AE is still
+        // undoing the probe. Its response can otherwise reverse the measured sign.
+        if motionMode == .native, meterProbe == nil, meterSign != 0 {
+            if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+                stableMeterTicks = 0
+                return .settling
+            }
+            stableMeterTicks = !device.isAdjustingExposure && abs(offset) < 0.25 ? stableMeterTicks + 1 : 0
+            guard stableMeterTicks >= 3 else { return .settling }
+        }
         guard let sign = meterSign else {
             ettrInForce = nil
             return testMeter(device: device, current: current, offset: offset, limits: limits)
@@ -731,7 +748,10 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
             }
-            if Date() > meterRetryAt { meterSign = nil }
+            if Date() > meterRetryAt {
+                meterSign = nil
+                stableMeterTicks = 0
+            }
             meterDetail = String(format: "no meter %+.2f", raw)
             return .noMeter
         }
@@ -753,12 +773,15 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // white while it says too dark). The picture itself tells: then the camera's exposure takes over and the
         // meter is tested again. A dark scene that is simply dark reads dark on both and is left alone.
         let luma = pictureLuma.flatMap { Date().timeIntervalSince($0.at) < 1 ? $0.value : nil }
-        if motionMode == .motion, meterWatch.check(offset: offset * sign, pictureLuma: luma) {
-            meterSign = nil
+        if motionMode == .motion, meterWatch.check(offset: offset * sign, pictureLuma: luma, current: current) {
             resetMotion()
+            meterSign = 0
+            meterRetryAt = Date().addingTimeInterval(3)
+            highlightGuard = HighlightGuard()
+            guardReadingTime = nil
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             meterDetail = "meter read the wrong way: testing again"
-            return .settling
+            return .noMeter
         }
         if motionMode != .motion { meterWatch.reset() }
         ettrInForce = bias
@@ -795,16 +818,24 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let changed = abs(next.iso - current.iso) / current.iso > threshold || abs(next.duration - current.duration) / current.duration > threshold
             lastCommanded = next
             if changed || device.exposureMode != .custom {
-                device.setExposureModeCustom(
-                    duration: CMTime(seconds: next.duration, preferredTimescale: 1_000_000),
-                    iso: Float(min(max(next.iso, limits.minISO), limits.maxISO)),
-                    completionHandler: nil
-                )
+                setCustomExposure(next, on: device)
             }
         } else if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
             device.exposureMode = .continuousAutoExposure
         }
         return decision.status
+    }
+
+    /// Called under the configuration lock. Clamp *after* converting to CMTime:
+    /// rounding below the sensor minimum can raise an Objective-C exception.
+    private func setCustomExposure(_ setting: CineExposure.Setting, on device: AVCaptureDevice) {
+        let format = device.activeFormat
+        guard device.isExposureModeSupported(.custom), setting.duration.isFinite, setting.duration > 0,
+              setting.iso.isFinite, setting.iso > 0 else { return }
+        let requested = CMTime(seconds: setting.duration, preferredTimescale: 1_000_000_000)
+        let duration = min(max(requested, format.minExposureDuration), format.maxExposureDuration)
+        let iso = min(max(Float(setting.iso), format.minISO), format.maxISO)
+        device.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
     }
 
     /// The test of the meter (`MotionExposure.Meter`): one change of exposure, a few steps of waiting, one reading.
@@ -816,21 +847,20 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 meterRetryAt = Date().addingTimeInterval(10)
                 return .noMeter
             }
-            meterProbe = (before: offset, stops: change.stops, steps: 0)
+            meterProbe = (before: offset, exposure: current.iso * current.duration, stops: change.stops, steps: 0)
             meterDetail = "testing the meter"
-            device.setExposureModeCustom(
-                duration: CMTime(seconds: change.setting.duration, preferredTimescale: 1_000_000),
-                iso: Float(change.setting.iso),
-                completionHandler: nil
-            )
+            setCustomExposure(change.setting, on: device)
             return .settling
         }
         probe.steps += 1
         meterProbe = probe
         meterDetail = String(format: "testing the meter %+.2f → %+.2f", probe.before, offset)
         guard probe.steps >= MotionExposure.Meter.settleSteps else { return .settling }
-        let sign = MotionExposure.Meter.sign(before: probe.before, after: offset, stops: probe.stops)
+        let applied = log2(current.iso * current.duration / probe.exposure)
+        let sign = abs(applied - probe.stops) < 0.15
+            ? MotionExposure.Meter.sign(before: probe.before, after: offset, stops: applied) : 0
         meterProbe = nil
+        stableMeterTicks = 0
         meterSign = sign
         if sign == 0 { meterRetryAt = Date().addingTimeInterval(10) }
         // Back to the camera's own exposure: the loop takes it from there once the light has stood within reach.
@@ -870,10 +900,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 self.installControls(device: device, force: true)
                 self.session.commitConfiguration()
             } else {
-                let selections = pickers.map { ($0.title, $0.selected) }
-                DispatchQueue.main.async {
-                    for (title, index) in selections {
-                        (self.indexPickers[title] as? AVCaptureIndexPicker)?.selectedIndex = index
+                // indexPickers is replaced on this queue during input changes. Do not
+                // read the dictionary from the main queue while it is being rebuilt.
+                for item in pickers where item.titles.indices.contains(item.selected) {
+                    if let picker = self.indexPickers[item.title] as? AVCaptureIndexPicker,
+                       picker.selectedIndex != item.selected {
+                        picker.selectedIndex = item.selected
                     }
                 }
             }
@@ -899,9 +931,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         ]
         for item in controlPickers where !item.titles.isEmpty {
             let picker = AVCaptureIndexPicker(item.title, symbolName: item.symbol, localizedIndexTitles: item.titles)
-            picker.selectedIndex = min(max(item.selected, 0), item.titles.count - 1)
             let pick = item.pick
-            picker.setActionQueue(.main) { index in pick(index) }
+            picker.setActionQueue(sessionQueue) { index in
+                DispatchQueue.main.async { pick(index) }
+            }
+            picker.selectedIndex = min(max(item.selected, 0), item.titles.count - 1)
             indexPickers[item.title] = picker
             controls.append(picker)
         }

@@ -56,6 +56,10 @@ jobs:
           name: RCamera-unsigned-ipa
           path: RCamera-unsigned.ipa
       - uses: actions/upload-artifact@v4
+        with:
+          name: RCamera-dSYM
+          path: build/Build/Products/Release-iphoneos/RCamera.app.dSYM
+      - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: xcodebuild-log
