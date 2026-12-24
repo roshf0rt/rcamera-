@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 187",
-      "localizedDescription": "RCamera 0.2.1, сборка 187. Фоторедактор с S-кривой, Pivot и Color Variance, импорт RAW, AutoMotion и выбор профиля Apple Log или Log 2 на совместимых устройствах. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.1",
-      "versionDate": "2026-12-24T01:04:27Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/c9239ead7d7be53a3bf1b6df899b54619aaa244c/dist/RCamera-latest.ipa",
-      "size": 19292366,
+      "subtitle": "Фото и видео с LUT · сборка 189",
+      "localizedDescription": "RCamera 0.2.2, сборка 189. Защита от пересвета в AutoMotion и изменения при переходе из Apple Log в фото. Фоторедактор с S-кривой, Pivot и Color Variance. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.2",
+      "versionDate": "2026-12-24T01:38:37Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/a75bc083955e7c5a4e14c1eee5f6dca44aabeccf/dist/RCamera-latest.ipa",
+      "size": 19296867,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "187"
+      "buildVersion": "189"
     }
   ],
   "news": []
