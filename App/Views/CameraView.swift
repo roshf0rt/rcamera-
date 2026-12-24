@@ -297,11 +297,11 @@ struct CameraView: View {
             if engine.isRecording {
                 recordingBadge(engine: engine)
             } else {
-                LevelToggle(title: "GRAIN", level: model.settings.grainLevel) {
-                    model.updateSettings { $0.grainLevel = $0.grainLevel.next }
+                LevelToggle(title: "GRAIN", level: model.settings.grainLevel) { level in
+                    model.updateSettings { $0.grainLevel = level }
                 }
-                LevelToggle(title: "HALATION", level: model.settings.halationLevel) {
-                    model.updateSettings { $0.halationLevel = $0.halationLevel.next }
+                LevelToggle(title: "HALATION", level: model.settings.halationLevel) { level in
+                    model.updateSettings { $0.halationLevel = level }
                 }
             }
             Spacer(minLength: 0)
@@ -371,6 +371,8 @@ struct CameraView: View {
     private func viewfinder(engine: CameraEngine, size: CGSize) -> some View {
         ZStack {
             ViewfinderLayerView(layer: engine.displayLayer)
+                .scaleEffect(CGFloat(engine.photoCrop.scale))
+                .clipped()
                 .background {
                     if #available(iOS 18.0, *) {
                         CameraControlHost { engine.shutterTapped() }
@@ -881,10 +883,14 @@ struct ExposureHUD: View {
 struct LevelToggle: View {
     let title: String
     let level: EffectLevel
-    let action: () -> Void
+    let action: (EffectLevel) -> Void
+    @State private var lastActive = EffectLevel.medium
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            if level != .off { lastActive = level }
+            action(level == .off ? lastActive : .off)
+        } label: {
             HStack(spacing: 7) {
                 HStack(alignment: .bottom, spacing: 2) {
                     ForEach(1 ... 3, id: \.self) { bar in
@@ -905,6 +911,14 @@ struct LevelToggle: View {
             .animation(.spring(response: 0.25, dampingFraction: 0.8), value: level)
         }
         .buttonStyle(PressableStyle())
+        .contextMenu {
+            ForEach(EffectLevel.allCases, id: \.self) { option in
+                Button { action(option) } label: {
+                    if option == level { Label(option.label, systemImage: "checkmark") }
+                    else { Text(option.label) }
+                }
+            }
+        }
         .haptic(.selection, trigger: level)
         .accessibilityLabel("\(title.capitalized), \(level.label.lowercased())")
     }

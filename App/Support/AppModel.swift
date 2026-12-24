@@ -572,11 +572,24 @@ final class AppModel {
         }
     }
 
+    private actor PhotoWorker {
+        func develop(_ photo: CameraEngine.PhotoResult, look: FilmLook, frame: FrameStyle, preset: Preset) -> PhotoPipeline.Developed? {
+            autoreleasepool {
+                PhotoPipeline.develop(raw: photo.raw, processed: photo.processed, look: look,
+                                      aspect: photo.aspect, mirror: photo.mirror, frame: frame,
+                                      label: preset.name, accentIndex: preset.accentIndex,
+                                      orientation: photo.orientation, crop: photo.crop, useCompanion: photo.proRAW)
+            }
+        }
+    }
+
+    private let photoWorker = PhotoWorker()
+
     private func ingest(photo: CameraEngine.PhotoResult) {
         processingCount += 1
         let preset = selectedPreset
         let saveLocation = settings.savesLocation
-        let keepRAW = settings.capturesRAW
+        let keepRAW = photo.raw != nil
         let grainLevel = settings.grainLevel
         let halationLevel = settings.halationLevel
         let frame = settings.frame
@@ -584,27 +597,15 @@ final class AppModel {
         Task {
             let place = saveLocation ? await location.currentPlaceName() : nil
             let look = await cameraLook(for: preset, slot: .photo)
-            let developed = await Task.detached(priority: .userInitiated) {
-                PhotoPipeline.develop(
-                    raw: photo.raw,
-                    processed: photo.processed,
-                    look: look,
-                    aspect: photo.aspect,
-                    mirror: photo.mirror,
-                    frame: frame,
-                    label: preset.name,
-                    accentIndex: preset.accentIndex,
-                    orientation: photo.orientation
-                )
-            }.value
-            processingCount -= 1
+            defer { processingCount -= 1 }
+            let developed = await photoWorker.develop(photo, look: look, frame: frame, preset: preset)
             guard let developed else {
                 alert = "The photo could not be processed."
                 return
             }
 
             let hasRAW = keepRAW && photo.raw != nil
-            let record = CaptureRecord(
+            var record = CaptureRecord(
                 date: photo.date,
                 kind: .photo,
                 presetID: preset.id,
@@ -619,12 +620,18 @@ final class AppModel {
                 orientation: photo.orientation,
                 crossover: preset.id == ArriLook.presetID ? preset.adjustments.crossover : nil
             )
+            record.crop = photo.crop
+            record.pendingRAWCalibration = hasRAW && photo.proRAW && photo.processed != nil
             do {
-                try captureStore.write(developed.heic, as: .processed, for: record.id)
-                try captureStore.write(developed.thumbnail, as: .thumbnail, for: record.id)
-                if hasRAW, let raw = photo.raw { try captureStore.write(raw, as: .rawDNG, for: record.id) }
-                // The camera's image before the preset: lets the photo be redeveloped without RAW, or after it expires.
-                if let original = photo.processed { try captureStore.write(original, as: .original, for: record.id) }
+                let folder = captureStore.folder(for: record.id)
+                let files: [(CaptureFile, Data?)] = [(.processed, developed.heic), (.thumbnail, developed.thumbnail),
+                                                     (.rawDNG, hasRAW ? photo.raw : nil), (.original, photo.processed)]
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    for (file, data) in files {
+                        try data?.write(to: folder.appendingPathComponent(file.rawValue), options: .atomic)
+                    }
+                }.value
                 try captureStore.add(record)
                 captures = captureStore.records
                 // The photo is developed and kept.
@@ -691,53 +698,78 @@ final class AppModel {
         captureStore.fileExists(.processedVideo, for: record.id)
     }
 
-    /// The look a Log video is graded with: the preset's Apple Log look, with grain and halation at the given levels.
-    func videoDevelopLook(presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil, log2: Bool = false) async -> FilmLook? {
-        guard var preset = preset(id: presetID) else { return nil }
-        if presetID == ArriLook.presetID, let crossover { preset.adjustments.crossover = crossover }
-        let base = log2 ? await appleLog2Look(for: preset) : await baseLook(for: preset, slot: .appleLog)
-        return base.with(
-            grain: min(1, base.grain * grain.multiplier),
-            halation: base.halation * halation.multiplier,
-            adjustments: base.adjustments
-        )
+    /// SDR recordings already include the camera look. Start without a second
+    /// creative LUT. Flat Log recordings start with their capture look.
+    func videoEdit(for record: CaptureRecord) -> PhotoEdit {
+        let freshSDR = !record.logVideo && record.editorGrade == nil
+        let fallback = Preset(id: PresetCatalog.neutralID, name: "Neutral", accentIndex: 11)
+        let chosen = freshSDR ? fallback : preset(id: record.presetID) ?? fallback
+        var edit = PhotoEdit(record: record, preset: chosen)
+        edit.presetID = chosen.id
+        if freshSDR {
+            edit.texture = PhotoTexture(grain: .medium, halation: .medium)
+            edit.crossover = 0
+        }
+        return edit
     }
 
-    /// Grades a recorded Log video with a preset and the given grain and halation, into `processedVideo`.
-    /// Frame by frame, so it takes about as long as the clip; the gallery card shows its progress.
-    @discardableResult
-    func redevelopVideo(_ record: CaptureRecord, presetID: String, grain: GrainLevel, halation: EffectLevel, crossover: Double? = nil) async -> Bool {
-        let crossover = presetID == ArriLook.presetID ? crossover : nil
-        guard let look = await videoDevelopLook(presetID: presetID, grain: grain, halation: halation, crossover: crossover, log2: record.logVersion2) else { return false }
+    private static let cleanLog = FilmLook(lut: neutralAppleLog, grain: 0)
+    private static let cleanLog2 = FilmLook(lut: AppleLog.forLog2(neutralAppleLog), grain: 0)
+
+    func videoDevelopLook(_ record: CaptureRecord, edit: PhotoEdit) async -> FilmLook? {
+        guard var preset = preset(id: edit.presetID) else { return nil }
+        if preset.hasCrossover { preset.adjustments.crossover = edit.crossover }
+        let base: FilmLook
+        if record.logVideo && record.logVersion2 { base = await appleLog2Look(for: preset) }
+        else { base = await baseLook(for: preset, slot: record.logVideo ? .appleLog : .video) }
+        let resolved = edit.applying(to: preset)
+        var a = resolved.adjustments
+        a.postExposure += edit.exposure
+        let neutral: FilmLook? = record.logVideo && a.filmStrength < 1
+            ? (record.logVersion2 ? Self.cleanLog2 : Self.cleanLog) : nil
+        return base.with(grain: resolved.grain, halation: resolved.halation, adjustments: a, logBase: neutral)
+    }
+
+    /// Export from the immutable capture, never from a previous render.
+    func redevelopVideo(_ record: CaptureRecord, edit: PhotoEdit) async -> Bool {
+        guard videoProgress[record.id] == nil, let preset = preset(id: edit.presetID),
+              let look = await videoDevelopLook(record, edit: edit) else { return false }
         let id = record.id
         let source = captureStore.url(.video, for: id)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("redevelop-\(UUID().uuidString).mov")
         videoProgress[id] = 0
         defer { videoProgress[id] = nil }
         do {
-            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, bitrate: settings.videoBitrate) { [weak self] value in
-                Task { @MainActor in self?.videoProgress[id] = value }
+            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, log: record.logVideo, crop: edit.crop, trim: edit.trim, bitrate: settings.videoBitrate) { [weak self] value in
+                Task { @MainActor in
+                    if self?.videoProgress[id] != nil { self?.videoProgress[id] = value }
+                }
             }
             let output = captureStore.url(.processedVideo, for: id)
-            try? FileManager.default.removeItem(at: output)
-            try FileManager.default.moveItem(at: temporary, to: output)
+            if FileManager.default.fileExists(atPath: output.path) {
+                _ = try FileManager.default.replaceItemAt(output, withItemAt: temporary)
+            } else {
+                try FileManager.default.moveItem(at: temporary, to: output)
+            }
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             alert = error.localizedDescription
             return false
         }
-        var updated = record
-        updated.presetID = presetID
-        updated.grainLevel = grain
-        updated.halationLevel = halation
-        updated.crossover = crossover
-        try? captureStore.update(updated)
-        captures = captureStore.records
-        if let thumbnail = await Self.videoThumbnail(url: captureStore.url(.processedVideo, for: id)) {
+        var updated = captureStore.record(id: id) ?? record
+        edit.write(to: &updated, using: preset)
+        let output = captureStore.url(.processedVideo, for: id)
+        if let thumbnail = await Self.videoThumbnail(url: output) {
             try? captureStore.write(thumbnail, as: .thumbnail, for: id)
         }
-        // The render always goes to Photos as well, with no sheet to choose from.
-        try? await PhotoLibrarySaver.saveVideo(url: captureStore.url(.processedVideo, for: id))
+        do {
+            try captureStore.update(updated)
+            captures = captureStore.records
+            try await PhotoLibrarySaver.saveVideo(url: output)
+        } catch {
+            alert = error.localizedDescription
+            return false
+        }
         return true
     }
 
@@ -753,7 +785,7 @@ final class AppModel {
 
     /// A photo can be redeveloped from its RAW, or from the camera's original image.
     func canRedevelop(_ record: CaptureRecord) -> Bool {
-        if record.kind == .video { return record.logVideo }
+        if record.kind == .video { return captureStore.fileExists(.video, for: record.id) }
         return record.kind == .photo && (record.hasRAW || captureStore.fileExists(.original, for: record.id))
     }
 
@@ -772,9 +804,21 @@ final class AppModel {
         let hasRAW = record.hasRAW
         let offset = record.rawExposureOffset
         let imported = record.importedRAWExtension != nil
-        return await Task.detached(priority: .userInitiated) {
-            Self.redevelopSource(raw: rawURL, original: originalURL, hasRAW: hasRAW, exposureOffset: offset, imported: imported)
+        let source = await Task.detached(priority: .userInitiated) { () -> PhotoPipeline.Source? in
+            if record.pendingRAWCalibration == true, hasRAW, let data = try? Data(contentsOf: rawURL),
+               let companion = try? Data(contentsOf: originalURL) {
+                return .raw(data, exposureOffset: PhotoPipeline.rawExposureOffset(raw: data, processed: companion))
+            }
+            return Self.redevelopSource(raw: rawURL, original: originalURL, hasRAW: hasRAW, exposureOffset: offset, imported: imported)
         }.value
+        if record.pendingRAWCalibration == true, case let .raw(_, value)? = source,
+           var latest = captureStore.record(id: record.id) {
+            latest.pendingRAWCalibration = nil
+            latest.rawExposureOffset = value
+            try? captureStore.update(latest)
+            captures = captureStore.records
+        }
+        return source
     }
 
     /// Re-renders a stored photo with a different preset and push/pull, replacing the processed image.
@@ -806,7 +850,7 @@ final class AppModel {
         do {
             try captureStore.write(developed.heic, as: .processed, for: record.id)
             try captureStore.write(developed.thumbnail, as: .thumbnail, for: record.id)
-            var updated = record
+            var updated = captureStore.record(id: record.id) ?? record
             edit.write(to: &updated, using: preset)
             try captureStore.update(updated)
             captures = captureStore.records

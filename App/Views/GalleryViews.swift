@@ -9,7 +9,7 @@ extension CaptureRecord {
     /// new grain, halation or shadows setting shows at once, not only a new preset or push/pull.
     var lookKey: String {
         "\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)"
-            + "|\(String(describing: editorGrade))|\(crop)|\(lutStrength ?? -1)|\(glow ?? -1)"
+            + "|\(String(describing: editorGrade))|\(crop)|\(lutStrength ?? -1)|\(glow ?? -1)|\(String(describing: videoTrim))"
     }
 }
 
@@ -367,8 +367,6 @@ struct CaptureViewer: View {
     @State private var closingDrag: Bool?
     @State private var zoomed = false
     @State private var showRedevelop = false
-    /// Set while a Log video is redeveloped: the viewer's own player then plays the look, and the panel takes the bottom bar's place.
-    @State private var grade: VideoGrade?
     /// Clips whose picture is wider than tall as it is shown, found by their pages.
     @State private var wideClips: Set<UUID> = []
     /// The full-screen landscape view was dismissed; it comes back when the phone is turned again.
@@ -397,7 +395,7 @@ struct CaptureViewer: View {
                         CapturePage(
                             record: item,
                             isCurrent: item.id == (current ?? startID),
-                            grade: item.kind == .video && item.id == (current ?? startID) ? grade : nil,
+                            editing: showRedevelop,
                             turn: item.id == (current ?? startID) ? landscapeTurn : 0,
                             reportShape: { wide in
                                 if wide { wideClips.insert(item.id) } else { wideClips.remove(item.id) }
@@ -414,7 +412,7 @@ struct CaptureViewer: View {
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $current)
             .scrollIndicators(.hidden)
-            .scrollDisabled(zoomed || dragY > 0 || grade != nil || landscapeTurn != 0)
+            .scrollDisabled(zoomed || dragY > 0 || landscapeTurn != 0)
             .ignoresSafeArea()
             .offset(y: dragY)
             .scaleEffect(1 - 0.25 * progress)
@@ -428,7 +426,7 @@ struct CaptureViewer: View {
         }
         .onAppear { current = startID }
         .onChange(of: model.orientation.current) { landscapeDismissed = false }
-        .onChange(of: current) { grade = nil }
+
         .onChange(of: model.captures.map(\.id)) { _, ids in
             if ids.isEmpty { close() }
         }
@@ -519,15 +517,7 @@ struct CaptureViewer: View {
             .padding(.horizontal, 14)
             .padding(.top, 4)
             Spacer(minLength: 0)
-            if record.kind == .video, grade != nil {
-                VideoGradePanel(
-                    record: record,
-                    grade: Binding(get: { grade ?? VideoGrade(record) }, set: { grade = $0 }),
-                    close: { grade = nil }
-                )
-            } else {
-                bottomBar(record)
-            }
+            bottomBar(record)
         }
     }
 
@@ -570,7 +560,7 @@ struct CaptureViewer: View {
             Spacer()
             if model.canRedevelop(record) {
                 Button {
-                    if record.kind == .video { grade = VideoGrade(record) } else { showRedevelop = true }
+                    showRedevelop = true
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "square.stack.3d.up.fill")
@@ -613,8 +603,7 @@ private struct CapturePage: View {
     @Environment(AppModel.self) private var model
     let record: CaptureRecord
     let isCurrent: Bool
-    /// The look the clip plays with while it is redeveloped; nil plays it as it is.
-    let grade: VideoGrade?
+    let editing: Bool
     /// Degrees the clip is turned to fill the screen while the phone is held sideways; 0 for the portrait layout.
     let turn: Double
     /// Tells the viewer whether the clip is wider than tall as shown.
@@ -626,10 +615,6 @@ private struct CapturePage: View {
     @State private var player: AVPlayer?
     @State private var localZoom = false
 
-    private var gradeKey: String {
-        grade.map { "\($0.presetID)|\($0.grain)|\($0.halation)|\($0.crossover)" } ?? "plain"
-    }
-
     var body: some View {
         ZStack {
             if record.kind == .video {
@@ -640,14 +625,14 @@ private struct CapturePage: View {
                     GeometryReader { geo in
                         let turned = turn != 0
                         let top: CGFloat = 52
-                        let bottom: CGFloat = grade.map(VideoGradePanel.height(for:)) ?? 72
+                        let bottom: CGFloat = 72
                         let fitted = CGSize(width: geo.size.width, height: max(geo.size.height - top - bottom, 0))
                         VideoPlayer(player: player)
                             .frame(width: turned ? geo.size.height : fitted.width, height: turned ? geo.size.width : fitted.height)
                             .rotationEffect(.degrees(turn))
                             .position(x: geo.size.width / 2, y: turned ? geo.size.height / 2 : top + fitted.height / 2)
                             .animation(.smooth(duration: 0.35), value: turned)
-                            .animation(.smooth(duration: 0.25), value: grade == nil)
+
                     }
                 } else {
                     ProgressView().tint(.white)
@@ -664,7 +649,7 @@ private struct CapturePage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: "\(record.id)-\(record.lookKey)-\(gradeKey)") {
+        .task(id: "\(record.id)-\(record.lookKey)") {
             if record.kind == .video {
                 await loadVideo()
             } else {
@@ -675,6 +660,7 @@ private struct CapturePage: View {
                 withAnimation(.easeOut(duration: 0.2)) { image = loaded }
             }
         }
+        .onChange(of: editing) { _, editing in if editing { player?.pause() } }
         .onChange(of: isCurrent) { _, shown in
             if !shown { player?.pause() }
         }
@@ -683,20 +669,8 @@ private struct CapturePage: View {
         }
     }
 
-    /// Puts the clip on the player: as recorded, or, while redeveloping, graded frame by frame from the Log original.
-    /// A change of look swaps the item and carries on from the same moment.
     private func loadVideo() async {
-        var graded: AVPlayerItem?
-        if let grade, record.logVideo {
-            // A quick run of changes only builds the last one.
-            try? await Task.sleep(for: .milliseconds(200))
-            if Task.isCancelled { return }
-            if let look = await model.videoDevelopLook(presetID: grade.presetID, grain: grade.grain, halation: grade.halation, crossover: grade.crossover, log2: record.logVersion2) {
-                graded = try? await LogGradePreview.playerItem(url: model.url(.video, for: record), look: look)
-            }
-        }
-        if Task.isCancelled { return }
-        let item = graded ?? AVPlayerItem(url: model.videoURL(for: record))
+        let item = AVPlayerItem(url: model.videoURL(for: record))
         if let track = try? await item.asset.loadTracks(withMediaType: .video).first,
            let size = try? await track.load(.naturalSize),
            let transform = try? await track.load(.preferredTransform) {
@@ -709,10 +683,10 @@ private struct CapturePage: View {
         let now = player.currentTime()
         let resume = player.currentItem != nil && now.isValid && now.seconds.isFinite ? now : .zero
         let wasPlaying = player.timeControlStatus != .paused
-        let startsGrade = graded != nil && player.currentItem?.videoComposition == nil
+        guard !Task.isCancelled else { return }
         player.replaceCurrentItem(with: item)
         if resume.seconds > 0 { await player.seek(to: resume) }
-        if wasPlaying || startsGrade { player.play() }
+        if wasPlaying && !editing { player.play() }
         self.player = player
     }
 }

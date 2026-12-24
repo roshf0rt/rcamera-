@@ -78,7 +78,8 @@ public enum LUTSlot: String, CaseIterable, Codable, Sendable {
 
 public enum PresetCatalog {
     /// JaneSu, the Roshfort collection and ARRI: `preset-1` ... `preset-11`.
-    public static let classicCount = 11
+    public static let classicCount = 12
+    public static let neutralID = "preset-12"
     /// The classic presets, then the video looks (`VideoCollection`).
     public static var defaultCount: Int { classicCount + VideoCollection.entries.count }
     /// Presets the user adds start with this, so they can be told apart from the built-in ten.
@@ -86,7 +87,7 @@ public enum PresetCatalog {
     /// Bumped whenever default names or looks change, so older installs can adopt them.
     /// Revision 4 locked the built-in presets; earlier edits to them move into custom copies.
     /// Revision 5 put the presets in `displayOrder` and hid every other one.
-    public static let revision = 6
+    public static let revision = 7
     static let lockRevision = 4
     static let orderRevision = 5
 
@@ -94,17 +95,17 @@ public enum PresetCatalog {
     /// Clear, Mosaic, Silver, Sienna, Drift.
     /// ARRI comes second, next to JaneSu.
     /// The video looks follow them (`visibleOrder`).
-    public static let displayOrder = ["preset-1", ArriLook.presetID, "preset-9", "preset-10", "preset-6", "preset-2", "preset-3", "preset-5", "preset-8", "preset-7", "preset-4"]
+    public static let displayOrder = ["preset-1", ArriLook.presetID, neutralID, "preset-9", "preset-10", "preset-6", "preset-2", "preset-3", "preset-5", "preset-8", "preset-7", "preset-4"]
 
     /// Every built-in preset shown on the camera: the classic order, then the video looks.
     public static var visibleOrder: [String] { displayOrder + VideoCollection.ids }
 
     /// JaneSu first, then the Roshfort collection, then ARRI (`ArriLook`).
-    static let names = ["JaneSu", "Carbon", "Clear", "Drift", "Mosaic", "Rise", "Sienna", "Silver", "Solstice", "Velvet", "ARRI"]
+    static let names = ["JaneSu", "Carbon", "Clear", "Drift", "Mosaic", "Rise", "Sienna", "Silver", "Solstice", "Velvet", "ARRI", "Neutral"]
     /// Film grain amount each preset starts with (see `FilmMath.grainIntensity`).
-    static let grain = [0.5, 0.45, 0.35, 0.45, 0.55, 0.45, 0.45, 0.5, 0.45, 0.45, 0.3]
+    static let grain = [0.5, 0.45, 0.35, 0.45, 0.55, 0.45, 0.45, 0.5, 0.45, 0.45, 0.3, 0]
     /// Halation strength each preset starts with (see `FilmMath.halationStrength`).
-    static let halation = [0.6, 0.55, 0.5, 0.6, 0.6, 0.6, 0.65, 0.55, 0.65, 0.6, 0.35]
+    static let halation = [0.6, 0.55, 0.5, 0.6, 0.6, 0.6, 0.65, 0.55, 0.65, 0.6, 0.35, 0]
     /// Revision 3 changed how grain and halation are rendered, so earlier amounts are replaced.
     static let filmRevision = 3
 
@@ -198,11 +199,13 @@ public final class PresetLibrary {
                 for index in saved.indices {
                     guard let fresh = defaults.first(where: { $0.id == saved[index].id }) else { continue }
                     if PresetCatalog.isOldPlaceholder(saved[index].name, index: index + 1) { saved[index].name = fresh.name }
-                    if VideoCollection.isVideo(fresh.id), saved[index].accentIndex == fresh.accentIndex - PresetCatalog.classicCount {
+                    if VideoCollection.isVideo(fresh.id),
+                       saved[index].accentIndex == fresh.accentIndex - PresetCatalog.classicCount ||
+                       saved[index].accentIndex == fresh.accentIndex + (fresh.id.hasPrefix("video-ivakin-") ? 1 : -1) {
                         saved[index].accentIndex = fresh.accentIndex
                     }
                     let untouched = saved[index].grain == 0 && saved[index].halation == 0
-                    if untouched || savedRevision < PresetCatalog.filmRevision {
+                    if (untouched && savedRevision < 6) || savedRevision < PresetCatalog.filmRevision {
                         saved[index].grain = fresh.grain
                         saved[index].halation = fresh.halation
                     }
@@ -215,7 +218,8 @@ public final class PresetLibrary {
             if !missing.isEmpty {
                 let classic = missing.filter { !VideoCollection.isVideo($0.id) }
                 let video = missing.filter { VideoCollection.isVideo($0.id) }
-                let after = (saved.firstIndex { $0.id == "preset-1" } ?? -1) + 1
+                let anchor = saved.contains { $0.id == ArriLook.presetID } ? ArriLook.presetID : "preset-1"
+                let after = (saved.firstIndex { $0.id == anchor } ?? -1) + 1
                 saved.insert(contentsOf: classic, at: after)
                 // After the last classic or video preset already there, so new video looks follow older ones.
                 let classicIDs = Set(PresetCatalog.classics().map(\.id))
@@ -293,6 +297,7 @@ public final class PresetLibrary {
         look.curve = wanted.curve
         look.highlightCurve = wanted.highlightCurve
         look.editor = wanted.editor
+        look.bloom = wanted.bloom
         look.dynamicRange = wanted.dynamicRange
         look.crossover = wanted.crossover
         result.adjustments = look

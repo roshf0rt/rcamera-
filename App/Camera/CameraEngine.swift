@@ -25,6 +25,8 @@ final class CameraEngine {
     struct PhotoResult {
         var raw: Data?
         var processed: Data?
+        var proRAW: Bool
+        var crop: PhotoCrop
         var aspect: AspectOption
         var mirror: Bool
         var date: Date
@@ -279,7 +281,7 @@ final class CameraEngine {
             }
         }
         // An input swap applies its own zoom. Never ramp the outgoing lens.
-        if !changesInput { controller.setZoom(lens: stop.lens, digital: digitalZoom, move: .glide) }
+        if !changesInput && !usesBayerCrop { controller.setZoom(lens: stop.lens, digital: digitalZoom, move: .glide) }
         zoomFactor = digitalZoom
         updateZoomReading()
     }
@@ -320,9 +322,10 @@ final class CameraEngine {
         }
         let factor = zoomValue(ZoomStop(lens: lens, label: ""))
         digitalZoom = target / factor
-        if physical { digitalZoom = min(max(1, digitalZoom), maximumDigitalZoom) }
+        if usesBayerCrop { digitalZoom = min(max(1, digitalZoom), 4) }
+        else if physical { digitalZoom = min(max(1, digitalZoom), maximumDigitalZoom) }
         zoomFactor = digitalZoom
-        controller.setZoom(lens: lens, digital: digitalZoom, move: .follow)
+        if !usesBayerCrop { controller.setZoom(lens: lens, digital: digitalZoom, move: .follow) }
         updateZoomReading()
     }
 
@@ -369,8 +372,11 @@ final class CameraEngine {
         guard let geometry = controller.hub.currentGeometry else { return }
         var x = point.x
         if mirrorsOutput { x = 1 - x }
+        let scale = CGFloat(photoCrop.scale)
+        x = 0.5 + (x - 0.5) / scale
+        let y = 0.5 + (point.y - 0.5) / scale
         let frameX = (CGFloat(geometry.crop.x) + x * CGFloat(geometry.crop.width)) / geometry.source.width
-        let frameY = (CGFloat(geometry.crop.y) + point.y * CGFloat(geometry.crop.height)) / geometry.source.height
+        let frameY = (CGFloat(geometry.crop.y) + y * CGFloat(geometry.crop.height)) / geometry.source.height
         // The frame is the sensor turned clockwise by the rotation angle; focus points are in sensor space.
         let sensor: CGPoint = switch Int(rotationAngle) {
         case 0: CGPoint(x: frameX, y: frameY)
@@ -491,7 +497,7 @@ final class CameraEngine {
             stabilization: settings.videoStabilization,
             appleLog: appleLogRequested,
             appleLog2: settings.appleLog2,
-            digitalZoom: digitalZoom,
+            digitalZoom: usesBayerCrop ? 1 : digitalZoom,
             exposureBias: evBias,
             wantsRAW: settings.capturesRAW,
             rawFormat: settings.rawFormat,
@@ -593,6 +599,18 @@ final class CameraEngine {
         updateZoomReading()
     }
 
+    // Bayer capture must use the physical sensor at native zoom. Digital zoom is
+    // reversible framing metadata, applied to the preview and the developed image.
+    private var usesBayerCrop: Bool {
+        mode == .photo && settings.capturesRAW && settings.rawFormat == .bayer && lens != .front
+    }
+
+    var photoCrop: PhotoCrop {
+        var crop = PhotoCrop()
+        if usesBayerCrop { crop.scale = min(4, max(1, zoomFactor)) }
+        return crop
+    }
+
     private var mirrorsOutput: Bool { lens == .front && settings.mirrorFrontCamera }
 
     private func updateHub(crossfade: Bool = false) {
@@ -636,6 +654,7 @@ final class CameraEngine {
         let mirror = mirrorsOutput
         let aspect = settings.aspect
         let heldAs = deviceOrientation
+        let crop = photoCrop
         controller.capturePhoto(flash: settings.flash, wantsRAW: settings.capturesRAW, rawFormat: settings.rawFormat) { [weak self] outcome in
             Task { @MainActor in
                 guard let self else { return }
@@ -647,6 +666,8 @@ final class CameraEngine {
                 self.onPhoto?(PhotoResult(
                     raw: outcome.raw,
                     processed: outcome.processed,
+                    proRAW: outcome.proRAW,
+                    crop: crop,
                     aspect: aspect,
                     mirror: mirror,
                     date: Date(),

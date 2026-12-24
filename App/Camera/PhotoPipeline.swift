@@ -123,8 +123,17 @@ enum PhotoPipeline {
         frame: FrameStyle = .off,
         label: String = "",
         accentIndex: Int = 0,
-        orientation: DeviceOrientation = .portrait
+        orientation: DeviceOrientation = .portrait,
+        crop: PhotoCrop = PhotoCrop(),
+        useCompanion: Bool = false
     ) -> Developed? {
+        // ProRAW includes a processed companion. Keep the full DNG for the editor,
+        // avoiding two RAW decodes for every press of the shutter.
+        if useCompanion, let processed, let image = processedImage(processed),
+           let graded = finish(image, look: look, aspect: aspect, mirror: mirror, requireGrade: true) {
+            let finished = editedGeometry(turned(graded, orientation), crop: crop)
+            return encode(framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex), rawExposureOffset: 0)
+        }
         let offset = (raw != nil && processed != nil) ? rawExposureOffset(raw: raw!, processed: processed!) : 0
         let base: CIImage?
         if let raw, let developed = rawImage(raw, exposure: offset) {
@@ -136,7 +145,7 @@ enum PhotoPipeline {
         }
         guard let base else { return nil }
         guard let processedImage = finish(base, look: look, aspect: aspect, mirror: mirror) else { return nil }
-        let finished = turned(processedImage, orientation)
+        let finished = editedGeometry(turned(processedImage, orientation), crop: crop)
         return encode(framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex), rawExposureOffset: offset)
     }
 

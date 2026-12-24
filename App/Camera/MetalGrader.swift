@@ -268,7 +268,7 @@ final class MetalGrader: @unchecked Sendable {
         var built: MTLTexture?
         let edit = look.adjustments.editor
         params.monochrome = edit.monochrome || edit.saturation == 0 ? 1 : 0
-        if !edit.isNeutral {
+        if !edit.isNeutral || look.logBase != nil {
             if let cached = cachedEditorLUT(look) {
                 lut = cached
             } else {
@@ -287,7 +287,7 @@ final class MetalGrader: @unchecked Sendable {
 
         var glow = emptyMask
         if needsGlow,
-           let masks = masks(width: crop.width, height: crop.height, cached: cachedMasks),
+           let masks = masks(width: crop.width, height: crop.height, bloom: params.bloom > 0, cached: cachedMasks),
            let encoder = commandBuffer.makeComputeCommandEncoder() {
             encoder.setComputePipelineState(maskState)
             encoder.setTexture(luma, index: 0)
@@ -380,7 +380,7 @@ final class MetalGrader: @unchecked Sendable {
     private func cachedEditorLUT(_ look: FilmLook) -> MTLTexture? {
         lock.lock()
         defer { lock.unlock() }
-        guard let baked, baked.look.lutIdentity == look.lutIdentity else { return nil }
+        guard let baked, baked.look.lutIdentity == look.lutIdentity, baked.look.logBase === look.logBase else { return nil }
         let a = baked.look.adjustments, b = look.adjustments
         guard a.editor == b.editor, a.highlightCurve == b.highlightCurve, a.filmStrength == b.filmStrength else { return nil }
         return baked.texture
@@ -389,6 +389,8 @@ final class MetalGrader: @unchecked Sendable {
     /// Build on the same command buffer as the frame. Never publish an unfinished texture.
     private func bake(_ look: FilmLook, lut: MTLTexture?, params: inout GradeParams,
                       commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        let neutral = look.logBase?.texture(on: device)
+        if look.logBase != nil && neutral == nil { return nil }
         let d = MTLTextureDescriptor()
         d.textureType = .type3D
         d.pixelFormat = .rgba16Float
@@ -402,10 +404,12 @@ final class MetalGrader: @unchecked Sendable {
         let edit = look.adjustments.editor
         let values: [Float] = [Float(exp2(1.7 * edit.contrast)), Float(edit.pivot),
                                Float(edit.shadows), Float(edit.highlights), Float(edit.blackPoint),
-                               Float(edit.variance), edit.monochrome ? 0 : Float(edit.saturation)]
+                               Float(edit.variance), edit.monochrome ? 0 : Float(edit.saturation),
+                               Float(neutral?.width ?? 0)]
         encoder.setComputePipelineState(editorState)
         encoder.setTexture(lut ?? emptyLUT, index: 0)
         encoder.setTexture(result, index: 1)
+        encoder.setTexture(neutral ?? emptyLUT, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<GradeParams>.stride, index: 0)
         values.withUnsafeBytes { bytes in
             encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 1)
@@ -484,16 +488,16 @@ final class MetalGrader: @unchecked Sendable {
         return texture
     }
 
-    private func masks(width: Int, height: Int, cached: Bool) -> (raw: MTLTexture, blurred: MTLTexture)? {
+    private func masks(width: Int, height: Int, bloom: Bool, cached: Bool) -> (raw: MTLTexture, blurred: MTLTexture)? {
         let maskWidth = max(8, width / Self.maskDownscale)
         let maskHeight = max(8, height / Self.maskDownscale)
-        let key = maskWidth << 16 | maskHeight
+        let key = (maskWidth << 16 | maskHeight) * 2 + (bloom ? 1 : 0)
         if cached {
             lock.lock()
             defer { lock.unlock() }
             if let existing = maskCache[key] { return existing }
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: maskWidth, height: maskHeight, mipmapped: false)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: bloom ? .rgba16Float : .r16Float, width: maskWidth, height: maskHeight, mipmapped: false)
         descriptor.usage = [.shaderRead, .shaderWrite]
         descriptor.storageMode = .private
         guard let raw = device.makeTexture(descriptor: descriptor),

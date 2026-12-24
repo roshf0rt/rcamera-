@@ -21,7 +21,7 @@ final class VideoCollectionTests: XCTestCase {
         }
         let pairs = Set(VideoCollection.entries.filter { $0.hasVideo && $0.hasAppleLog }.map(\.key))
         XCTAssertTrue(pairs.isSuperset(of: ["glost", "kodiac", "lectar", "sanda", "ivakin-cabinet", "ivakin-vision3"]))
-        XCTAssertEqual(VideoCollection.entries.count, 28)
+        XCTAssertEqual(VideoCollection.entries.count, 26)
     }
 
     func testNewVideoLooksJoinAfterTheOnesAlreadyInstalled() throws {

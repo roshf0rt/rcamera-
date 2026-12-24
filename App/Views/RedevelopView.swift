@@ -8,6 +8,10 @@ struct RedevelopView: View {
     @Environment(\.dismiss) private var dismiss
     let recordID: UUID
 
+    @State private var duration = 0.0
+    @State private var previews = PreviewQueue()
+    @State private var lastGrain = 0.35
+    @State private var lastBloom = 0.5
     @State private var edit = PhotoEdit()
     @State private var initial = PhotoEdit()
     @State private var history = EditHistory<PhotoEdit>()
@@ -40,6 +44,7 @@ struct RedevelopView: View {
     @GestureState private var comparing = false
 
     private var record: CaptureRecord? { model.captures.first { $0.id == recordID } }
+    private var isVideo: Bool { record?.kind == .video }
     private var preset: Preset? { model.preset(id: edit.presetID) }
     private var hasPair: Bool { preset?.hasCrossover == true && !model.hasAnyLUT(edit.presetID) }
     private var editingPresets: [Preset] {
@@ -60,7 +65,13 @@ struct RedevelopView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-            previewArea
+            if isVideo, let record {
+                if loaded {
+                    VideoEditPreview(record: record, edit: edit, duration: $duration)
+                } else { ProgressView().frame(maxHeight: .infinity) }
+            } else {
+                previewArea
+            }
             panel
                 .frame(height: 154, alignment: .top)
                 .padding(.horizontal, 18)
@@ -72,7 +83,10 @@ struct RedevelopView: View {
         .disabled(isSaving)
         .interactiveDismissDisabled(edit != initial || isSaving)
         .task { await load() }
-        .task(id: RenderKey(edit: edit, ready: source != nil, zoom: zoomed)) { await renderPreview() }
+        .onChange(of: RenderKey(edit: edit, ready: source != nil, zoom: zoomed), initial: true) { _, _ in
+            if source != nil { previews.submit { await renderPreview() } }
+        }
+        .onDisappear { previews.cancel() }
         .task(id: tab == .looks && source != nil) { await prepareThumbnails() }
         .task(id: ReferenceKey(crop: edit.crop, ready: source != nil)) {
             reference = nil
@@ -91,7 +105,7 @@ struct RedevelopView: View {
         } message: {
             Text("Includes the look, light, colour and texture. Exposure and crop stay with this photo.")
         }
-        .alert("Photo editor", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        .alert(isVideo ? "Video editor" : "Photo editor", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
     }
@@ -122,7 +136,7 @@ struct RedevelopView: View {
                 Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.black).frame(width: 42, height: 42).background(Circle().fill(Theme.accent))
             }
-            .disabled(source == nil)
+            .disabled(isVideo ? duration <= 0 : source == nil)
             .accessibilityLabel("Done")
         }
         .buttonStyle(.plain)
@@ -187,7 +201,7 @@ struct RedevelopView: View {
     }
 
     enum Tab: String, CaseIterable {
-        case light = "Light", color = "Color", texture = "Texture", crop = "Crop", looks = "Looks"
+        case light = "Light", color = "Color", texture = "Texture", crop = "Crop", looks = "Looks", trim = "Trim"
         var symbol: String {
             switch self {
             case .light: "chart.xyaxis.line"
@@ -195,6 +209,7 @@ struct RedevelopView: View {
             case .texture: "circle.hexagongrid"
             case .crop: "crop"
             case .looks: "camera.filters"
+            case .trim: "scissors"
             }
         }
     }
@@ -205,7 +220,7 @@ struct RedevelopView: View {
 
     private var tabBar: some View {
         HStack(spacing: 0) {
-            ForEach(Tab.allCases, id: \.self) { item in
+            ForEach(Tab.allCases.filter { $0 != .trim || isVideo }, id: \.self) { item in
                 Button {
                     if item == .color && color == .crossover && !hasPair { color = .variance }
                     tab = item
@@ -248,8 +263,25 @@ struct RedevelopView: View {
             case .texture: textureControls
             case .crop: cropControls
             case .looks: lookControls
+            case .trim: trimControls
             }
         }.tint(Theme.accent)
+    }
+
+    @ViewBuilder private var trimControls: some View {
+        let minimum = min(1.0, 0.1 / max(0.1, duration))
+        HStack {
+            Text(String(format: "%.2f s of %.2f s", duration * (edit.trim.end - edit.trim.start), duration))
+                .font(.subheadline.monospacedDigit())
+            Spacer()
+            Button("Reset") { change { $0.trim = VideoTrim() } }
+        }.frame(height: 32)
+        slider("In · seconds", Binding(get: { edit.trim.start * duration }, set: {
+            edit.trim.start = max(0, min(edit.trim.end - minimum, $0 / max(duration, 0.001)))
+        }), range: 0...max(duration, 0.001))
+        slider("Out · seconds", Binding(get: { edit.trim.end * duration }, set: {
+            edit.trim.end = min(1, max(edit.trim.start + minimum, $0 / max(duration, 0.001)))
+        }), range: 0...max(duration, 0.001), reset: duration)
     }
 
     private func change(_ update: (inout PhotoEdit) -> Void) {
@@ -312,8 +344,49 @@ struct RedevelopView: View {
         }
     }
 
+    private var grainValue: Double {
+        edit.texture.grainOverride ?? min(1, (preset?.grain ?? 0) * edit.texture.grainAmount)
+    }
+
+    private var haloValue: Double {
+        edit.texture.halationOverride ?? min(1, (preset?.halation ?? 0) * edit.texture.halationAmount)
+    }
+
+    private var textureEnabled: Bool {
+        switch texture {
+        case .grain: grainValue > 0
+        case .halation: edit.texture.halationOn && haloValue > 0
+        case .bloom: edit.bloom > 0
+        }
+    }
+
+    private func toggleTexture() {
+        let enabled = textureEnabled
+        switch texture {
+        case .grain:
+            if enabled { lastGrain = grainValue }
+            change { $0.texture.grainOverride = enabled ? 0 : lastGrain }
+        case .halation:
+            change {
+                $0.texture.halationOn = !enabled
+                if !enabled && haloValue == 0 { $0.texture.halationOverride = 0.4 }
+            }
+        case .bloom:
+            if enabled { lastBloom = edit.bloom }
+            change { $0.bloom = enabled ? 0 : lastBloom }
+        }
+    }
+
     @ViewBuilder private var textureControls: some View {
-        chips(Texture.allCases, $texture)
+        HStack {
+            chips(Texture.allCases, $texture)
+            let enabled = textureEnabled
+            Button { toggleTexture() } label: {
+                Image(systemName: "power").font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(enabled ? Theme.accent : Theme.secondaryText)
+                    .frame(width: 42, height: 32).background(Theme.chrome, in: Capsule())
+            }.accessibilityLabel("\(texture.rawValue) \(enabled ? "on" : "off")")
+        }
         switch texture {
         case .grain:
             let size = preset?.adjustments.grainSize ?? 1
@@ -325,8 +398,6 @@ struct RedevelopView: View {
                                          set: { edit.texture.grainSize = $0 }), range: PhotoTexture.sizeRange, reset: size)
         case .halation:
             HStack(spacing: 10) {
-                Toggle("Halation", isOn: Binding(get: { edit.texture.halationOn },
-                                                 set: { on in change { $0.texture.halationOn = on } })).labelsHidden()
                 Picker("Kind", selection: Binding(get: { edit.texture.halation },
                                                   set: { kind in change { $0.texture.halation = kind } })) {
                     ForEach(PhotoTexture.Halation.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -335,8 +406,9 @@ struct RedevelopView: View {
             let amount = preset?.halation ?? 0
             slider("Halation Amount", Binding(get: {
                 edit.texture.halationOverride ?? min(1, amount * edit.texture.halationAmount)
-            }, set: { edit.texture.halationOverride = $0 }), range: 0...1, reset: amount, percent: true)
-                .disabled(!edit.texture.halationOn)
+            }, set: { edit.texture.halationOverride = $0; edit.texture.halationOn = true }),
+                   range: 0...1, reset: amount, percent: true)
+                .opacity(edit.texture.halationOn ? 1 : 0.5)
         case .bloom:
             slider("Bloom", $edit.bloom, range: 0...1, percent: true)
         }
@@ -387,6 +459,12 @@ struct RedevelopView: View {
 
     private func load() async {
         guard !loaded, let record else { return }
+        if isVideo {
+            initial = model.videoEdit(for: record)
+            edit = initial
+            loaded = true
+            return
+        }
         let current = model.preset(id: record.presetID) ?? editingPresets.first ?? AppModel.importedOriginalPreset
         initial = PhotoEdit(record: record, preset: current)
         edit = initial
@@ -524,12 +602,14 @@ struct RedevelopView: View {
     }
 
     private func save() async {
-        guard edit != initial else { dismiss(); return }
+        guard isVideo || edit != initial else { dismiss(); return }
         guard let record, !isSaving else { return }
         isSaving = true
-        let ok = await model.redevelop(record, edit: edit)
+        let ok: Bool
+        if isVideo { ok = await model.redevelopVideo(record, edit: edit) }
+        else { ok = await model.redevelop(record, edit: edit) }
         isSaving = false
         if ok { dismiss() }
-        else { failure = model.alert ?? "Could not render the full-size image." }
+        else { failure = model.alert ?? "Could not render the edit." }
     }
 }

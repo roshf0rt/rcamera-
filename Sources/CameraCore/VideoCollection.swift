@@ -52,8 +52,6 @@ public enum VideoCollection {
         Entry(key: "monobw", name: "Mono BW", hasVideo: true, hasAppleLog: false),
         Entry(key: "tamaris", name: "Tamaris", hasVideo: true, hasAppleLog: false),
         Entry(key: "wallis", name: "Wallis", hasVideo: true, hasAppleLog: false),
-        Entry(key: "base-sdr", name: "Base SDR", hasVideo: true, hasAppleLog: false),
-        Entry(key: "base-hdr", name: "Base HDR", hasVideo: true, hasAppleLog: false),
         // IvakinColor pack: the REC709 file is the video LUT, the LOG file (Apple Log 1, what the camera records) the Apple Log one.
         Entry(key: "ivakin-cabinet", name: "Cabinet", hasVideo: true, hasAppleLog: true),
         Entry(key: "ivakin-film2", name: "Film 2", hasVideo: true, hasAppleLog: true),

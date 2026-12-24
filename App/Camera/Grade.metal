@@ -190,6 +190,7 @@ struct EditorParams {
     float blackPoint;
     float variance;
     float saturation;
+    float neutralSize;
 };
 
 static float3 editorLab(float3 c) {
@@ -222,10 +223,12 @@ static float3 editorRGB(float3 rgb, constant EditorParams &e) {
     float l = saturate(y - 0.12 * e.blackPoint * (1.0 - y) * (1.0 - y));
     float2 ab = lab.yz * e.saturation;
     float c = length(lab.yz);
-    if (e.variance != 0.0 && c > 0.015 && e.saturation > 0.0) {
+    if (e.variance != 0.0 && c > 0.005 && e.saturation > 0.0) {
         float h = atan2(lab.z, lab.y);
-        float weight = smoothstep(0.015f, 0.055f, c) * (1.0 - 0.9 * smoothstep(0.70f, 0.96f, cos(h - 0.70f)));
-        h += e.variance * weight * 0.15 * sin(6.0 * (h - 0.436332313));
+        float weight = smoothstep(0.005f, 0.03f, c) * (1.0f - 0.95f * smoothstep(0.70f, 0.96f, cos(h - 0.70f)));
+        float k = 0.82f * clamp(e.variance, -1.0f, 1.0f) * weight;
+        float phase = 6.0f * (h - 0.436332313f);
+        h += atan2(k * sin(phase), 1.0f - k * cos(phase)) / 3.0f;
         ab = c * e.saturation * float2(cos(h), sin(h));
     }
     float3 outRGB = editorLinear(l, ab);
@@ -246,11 +249,16 @@ static float3 editorRGB(float3 rgb, constant EditorParams &e) {
 kernel void buildEditorLUT(texture3d<float> lut [[texture(0)]],
                            texture3d<float, access::write> result [[texture(1)]],
                            constant GradeParams &p [[buffer(0)]],
+                           texture3d<float> neutral [[texture(2)]],
                            constant EditorParams &e [[buffer(1)]],
                            uint3 gid [[thread_position_in_grid]]) {
     if (any(gid >= uint3(result.get_width()))) return;
     float3 inputRGB = float3(gid) / float(result.get_width() - 1);
-    float3 mapped = mix(inputRGB, applyLUT(inputRGB, lut, p), p.filmStrength);
+    float3 base = inputRGB;
+    if (e.neutralSize > 0.0f) {
+        base = neutral.sample(linearClamp, (inputRGB * (e.neutralSize - 1.0f) + 0.5f) / e.neutralSize).rgb;
+    }
+    float3 mapped = mix(base, applyLUT(inputRGB, lut, p), p.filmStrength);
     result.write(float4(editorRGB(applyHighlights(mapped, p.highlightStrength), e), 1.0), gid);
 }
 
@@ -279,7 +287,10 @@ kernel void halationMask(texture2d<float, access::read> luma [[texture(0)]],
     float t = saturate((dot(color, kLuma) - 0.55) / 0.45);
     float k = saturate(7.5 * t);
     float m = k * k * (3.0 - 2.0 * k) * t * t;
-    mask.write(float4(m, m, m, 1.0), gid);
+    // Bloom has a softer knee than the red halo, including compressed highlights.
+    float bright = max(color.r, max(color.g, color.b));
+    float glow = smoothstep(0.35f, 0.9f, mix(dot(color, kLuma), bright, 0.25f));
+    mask.write(float4(m, glow, 0.0, 1.0), gid);
 }
 
 /// `ExposureAssist.falseColor`: exposure bands in colour, everything else in grey.
@@ -361,9 +372,8 @@ kernel void grade(texture2d<float, access::read> luma [[texture(0)]],
     }
 
     if (p.bloom > 0.0) {
-        // Screen-style glow from the same highlight mask, so bright areas bleed a little.
-        float g = glow.sample(linearClamp, uv).r;
-        color = saturate(color + p.bloom * 0.35 * g * (1.0 - color));
+        float amount = p.bloom * glow.sample(linearClamp, uv).g;
+        color = saturate(color + (1.0f - color) * (1.0f - exp2(-1.6f * amount)));
     }
 
     if (p.grain > 0.0) {

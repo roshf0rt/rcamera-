@@ -1,119 +1,98 @@
+import AVKit
 import CameraCore
 import SwiftUI
 
-/// The look a Log video is shown with while it is redeveloped. The viewer's own player plays it graded.
-struct VideoGrade: Equatable {
-    var presetID: String
-    var grain: GrainLevel
-    var halation: EffectLevel
-    /// ARRI only: the mix of its two LUTs (`ArriLook`).
-    var crossover: Double
-
-    init(_ record: CaptureRecord) {
-        presetID = record.presetID
-        grain = record.grainLevel
-        halation = record.halationLevel
-        crossover = record.crossover ?? 0
-    }
-}
-
-/// Redevelop for a Log video: the controls only. The clip itself plays in the viewer, full size, so it can be
-/// watched and taken to full screen as any video; this panel takes the place of the viewer's bottom bar and
-/// changes the look it plays with. Render appears once the look differs from the clip's, and writes the file.
-struct VideoGradePanel: View {
+/// The player always reads the original. Colour changes replace the look shared with
+/// the compositor. Only a framing change needs a different composition size.
+struct VideoEditPreview: View {
     @Environment(AppModel.self) private var model
     let record: CaptureRecord
-    @Binding var grade: VideoGrade
-    let close: () -> Void
-
-    @State private var isRendering = false
-
-    /// Room the viewer leaves for the panel under the clip; ARRI's Crossover row takes a little more.
-    static func height(for grade: VideoGrade) -> CGFloat {
-        grade.presetID == ArriLook.presetID ? 322 : 276
-    }
-
-    private var progress: Double? { model.videoProgress[record.id] }
-
-    private var hasChanges: Bool { grade != VideoGrade(record) }
+    let edit: PhotoEdit
+    @Binding var duration: Double
+    @State private var player = AVPlayer()
+    @State private var playback = PlaybackLook(.identity)
+    @State private var previews = PreviewQueue()
+    @State private var framing: PhotoCrop?
+    @State private var previousTrim: VideoTrim?
+    @State private var fps = 30.0
+    @State private var failed = false
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles").font(.system(size: 15))
-                Text("Look").font(.system(size: 15, weight: .semibold))
-                Spacer()
-                LevelToggle(title: "GRAIN", level: grade.grain) { grade.grain = grade.grain.next }
-                LevelToggle(title: "HALATION", level: grade.halation) { grade.halation = grade.halation.next }
+        ZStack {
+            Color.black
+            VideoPlayer(player: player)
+            if failed {
+                Text("Could not preview this clip.").padding().background(.ultraThinMaterial, in: Capsule())
+            } else if framing == nil {
+                ProgressView()
             }
-            .foregroundStyle(.white)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    ForEach(model.visiblePresets) { preset in
-                        PresetCard(preset: preset, isSelected: preset.id == grade.presetID, thumbnail: nil) {
-                            grade.presetID = preset.id
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-            .frame(height: 96)
-
-            if grade.presetID == ArriLook.presetID {
-                LabeledSlider(title: "Crossover", value: $grade.crossover, range: ArriLook.crossoverRange, reset: 0, format: { String(format: "%+.2f", $0) })
-                    .transition(.opacity)
-            }
-
-            if let progress {
-                VStack(spacing: 4) {
+            if let progress = model.videoProgress[record.id] {
+                VStack(spacing: 8) {
                     ProgressView(value: progress).tint(Theme.accent)
-                    Text("Rendering \(Int(progress * 100))% · keep the app open")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(Theme.secondaryText)
+                    Text("Rendering \(Int(progress * 100))%").monospacedDigit()
                 }
-            }
-
-            HStack(spacing: 12) {
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(width: 50, height: 50)
-                        .background(Circle().fill(Theme.chrome))
-                }
-                .disabled(isRendering)
-                if hasChanges {
-                    Button(action: render) {
-                        Text(isRendering ? "Rendering…" : "Render")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(.black)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                            .background(Capsule().fill(Theme.accent))
-                    }
-                    .disabled(isRendering || grade.presetID.isEmpty)
-                } else {
-                    Spacer()
-                }
+                .padding().frame(width: 210).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 8)
-        .background(Color.black.opacity(0.88).ignoresSafeArea(edges: .bottom))
-        .animation(.smooth(duration: 0.2), value: hasChanges)
-        .animation(.smooth(duration: 0.2), value: grade.presetID == ArriLook.presetID)
+        .onChange(of: edit, initial: true) { _, snapshot in
+            previews.submit { await update(snapshot) }
+        }
+        .onChange(of: model.videoProgress[record.id] != nil) { _, saving in
+            if saving { player.pause() }
+        }
+        .onDisappear {
+            previews.cancel()
+            player.pause()
+        }
     }
 
-    private func render() {
-        guard !grade.presetID.isEmpty else { return }
-        isRendering = true
-        let chosen = grade
-        Task {
-            let ok = await model.redevelopVideo(record, presetID: chosen.presetID, grain: chosen.grain, halation: chosen.halation, crossover: chosen.crossover)
-            isRendering = false
-            if ok { close() }
+    private func update(_ snapshot: PhotoEdit) async {
+        guard let look = await model.videoDevelopLook(record, edit: snapshot), !Task.isCancelled else { return }
+        playback.update(look)
+        let reload = framing != snapshot.crop
+        let now = player.currentTime().seconds
+        let wasPlaying = player.rate != 0
+        let first = framing == nil
+        if reload {
+            do {
+                let item = try await LogGradePreview.playerItem(url: model.url(.video, for: record),
+                                                               look: playback, log: record.logVideo, crop: snapshot.crop)
+                let seconds = try await item.asset.load(.duration).seconds
+                guard !Task.isCancelled else { return }
+                guard seconds.isFinite, seconds > 0 else { throw LogGradePreviewError.noFrame }
+                duration = seconds
+                fps = 1 / max(item.videoComposition?.frameDuration.seconds ?? 1 / 30, 0.001)
+                player.replaceCurrentItem(with: item)
+                framing = snapshot.crop
+                failed = false
+            } catch {
+                if !Task.isCancelled { failed = true }
+                return
+            }
+        }
+        guard let item = player.currentItem else { return }
+        let bounds = snapshot.trim.bounds(seconds: duration, fps: fps)
+        let trimChanged = previousTrim != snapshot.trim
+        var position = now.isFinite ? now : bounds.lowerBound
+        if trimChanged || reload {
+            item.reversePlaybackEndTime = CMTime(seconds: bounds.lowerBound, preferredTimescale: 60000)
+            item.forwardPlaybackEndTime = CMTime(seconds: bounds.upperBound, preferredTimescale: 60000)
+            if previousTrim?.start != snapshot.trim.start {
+                position = bounds.lowerBound
+            } else if previousTrim?.end != snapshot.trim.end {
+                position = max(bounds.lowerBound, bounds.upperBound - 1 / fps)
+            }
+            if !bounds.contains(position) { position = bounds.lowerBound }
+            previousTrim = snapshot.trim
+        } else if !wasPlaying, let composition = item.videoComposition {
+            // Invalidate the player's cached frame even if the playhead has not moved.
+            item.videoComposition = composition.mutableCopy() as? AVVideoComposition
+        }
+        if reload || trimChanged || !wasPlaying {
+            await player.seek(to: CMTime(seconds: position, preferredTimescale: 60000),
+                              toleranceBefore: .zero, toleranceAfter: .zero)
+            guard !Task.isCancelled else { return }
+            if first || wasPlaying { player.play() }
         }
     }
 }

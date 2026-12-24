@@ -46,16 +46,16 @@ final class RecordingAndGradeTests: XCTestCase {
         let custom = Preset(id: "custom-mine", name: "Mine", grain: 0.25, accentIndex: 2)
         var old = [custom] + PresetCatalog.defaults()
         old[1].isHidden = true
-        for id in ["video-ivakin-skin", "video-ivakin-j200", "film-vs2"] {
+        for id in ["video-ivakin-skin", "video-ivakin-j200", "film-vs2", "video-base-sdr", "video-base-hdr"] {
             old.append(Preset(id: id, name: "Retired", accentIndex: 7))
         }
         try JSONEncoder().encode(old).write(to: dir.appendingPathComponent("presets.json"))
         try Data("5".utf8).write(to: dir.appendingPathComponent("catalog-revision"))
         let library = try PresetLibrary(storageDirectory: dir)
-        XCTAssertEqual(library.presets.count, 40)
+        XCTAssertEqual(library.presets.count, 39)
         XCTAssertEqual(library.presets.first, custom)
         XCTAssertTrue(library.presets[1].isHidden)
-        XCTAssertEqual(Set(library.presets.dropFirst().map(\.accentIndex)).count, 39)
+        XCTAssertEqual(Set(library.presets.dropFirst().map(\.accentIndex)).count, 38)
         var preset = try XCTUnwrap(library.preset(id: "video-anji"))
         preset.adjustments.highlightCurve = .bright
         try library.update(preset)

@@ -19,6 +19,7 @@ struct PresetEditorView: View {
     @State private var name = ""
     @State private var grain = 0.0
     @State private var halation = 0.0
+    @State private var previews = PreviewQueue()
     @State private var adjustments = LookAdjustments.neutral
     @State private var loaded = false
     @State private var lut: LUT3D?
@@ -65,7 +66,8 @@ struct PresetEditorView: View {
         .onAppear(perform: loadState)
         .task(id: presetID) { await reloadLUT() }
         .task(id: source) { await loadBase() }
-        .task(id: renderKey) { await render() }
+        .onChange(of: renderKey, initial: true) { _, _ in previews.submit { await render() } }
+        .onDisappear { previews.cancel() }
         .task(id: adjustments.crossover) { await reloadCrossover() }
         .onChange(of: picked) { _, item in
             guard let item else { return }
@@ -310,7 +312,6 @@ struct PresetEditorView: View {
     /// Re-grades the preview. Slider moves restart this task, so only the latest values are drawn.
     private func render() async {
         guard let base, let look else { return }
-        try? await Task.sleep(for: .milliseconds(12))
         guard !Task.isCancelled else { return }
         let live = look.with(grain: grain, halation: halation, adjustments: adjustments)
         let image = await Task.detached(priority: .userInitiated) { PhotoPipeline.gradePreview(base.buffer, look: live) }.value
@@ -373,6 +374,8 @@ struct PresetEditorView: View {
                 continuousTile("Highlights", value: $adjustments.editor.highlights, range: -1...1, reset: 0) { String(format: "%+.2f", $0) }
                 continuousTile("Black Point", value: $adjustments.editor.blackPoint, range: -1...1, reset: 0) { String(format: "%+.2f", $0) }
                 continuousTile("Color Variance", value: $adjustments.editor.variance, range: -1...1, reset: 0) { String(format: "%+.0f", $0 * 100) }
+                    .disabled(adjustments.editor.monochrome || adjustments.editor.saturation == 0)
+                continuousTile("Bloom", value: $adjustments.bloom, range: 0...1, reset: 0) { String(format: "%.0f%%", $0 * 100) }
                 continuousTile("Output chroma", value: $adjustments.editor.saturation, range: 0...2, reset: 1) { String(format: "%.0f%%", $0 * 100) }
                 if current.hasCrossover && !model.hasAnyLUT(presetID) { crossoverTile }
             }

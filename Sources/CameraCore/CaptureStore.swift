@@ -24,6 +24,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     public var presetID: String
     /// Push/pull applied when the RAW was last developed.
     public var evPushPull: Double
+    public var pendingRAWCalibration: Bool?
+    public var videoTrim: VideoTrim?
     public var editorGrade: EditorGrade?
     public var crop = PhotoCrop()
     public var lutStrength: Double?
@@ -107,7 +109,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case editorGrade, crop, lutStrength, glow
+        case pendingRAWCalibration, videoTrim, editorGrade, crop, lutStrength, glow
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
         case texture, crossover, importedRAWExtension, logVersion2
@@ -119,6 +121,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(date, forKey: .date)
         try c.encode(kind, forKey: .kind)
         try c.encode(presetID, forKey: .presetID)
+        try c.encodeIfPresent(pendingRAWCalibration, forKey: .pendingRAWCalibration)
+        try c.encodeIfPresent(videoTrim, forKey: .videoTrim)
         try c.encodeIfPresent(editorGrade, forKey: .editorGrade)
         try c.encodeIfPresent(lutStrength, forKey: .lutStrength)
         try c.encodeIfPresent(glow, forKey: .glow)
@@ -149,6 +153,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         date = try c.decode(Date.self, forKey: .date)
         kind = try c.decode(CaptureKind.self, forKey: .kind)
         presetID = try c.decode(String.self, forKey: .presetID)
+        pendingRAWCalibration = try? c.decode(Bool.self, forKey: .pendingRAWCalibration)
+        videoTrim = try? c.decode(VideoTrim.self, forKey: .videoTrim)
         editorGrade = try? c.decode(EditorGrade.self, forKey: .editorGrade)
         editorGrade?.clamp()
         crop = (try? c.decode(PhotoCrop.self, forKey: .crop)) ?? PhotoCrop()

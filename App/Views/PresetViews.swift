@@ -24,6 +24,7 @@ struct PresetCardStyle {
         PresetCardStyle(subtitle: "Grain • Halation", colors: hex(0x1E5C61, 0x2D5256, 0xEBB0AE)),
         PresetCardStyle(subtitle: "Grain • Cool green", colors: hex(0x008873, 0x85A764, 0xEDBD53)),
         PresetCardStyle(subtitle: "Cine • Crossover", colors: hex(0x1B4F5C, 0x2F8F9D, 0xE3A257)),
+        PresetCardStyle(subtitle: "Neutral · No LUT", colors: hex(0x34383D, 0x888C8D, 0xD5D4D0, 0xFAFAFA)),
         // VideoCollection order. Sampled with luttool profile at packaging time:
         // shadow, foliage, sky, skin, warm light and highlight.
         PresetCardStyle(subtitle: "Warm", colors: hex(0x39312C, 0x4C7420, 0x728EB9, 0xCD7D53, 0xE2983A, 0xD3BDAD)), // video-anji
@@ -44,8 +45,6 @@ struct PresetCardStyle {
         PresetCardStyle(subtitle: "Black & White", colors: hex(0x2D2D2D, 0x7B7B7B, 0xB9B9B9, 0xB7B7B7, 0xD8D8D8, 0xFEFEFE)), // video-monobw
         PresetCardStyle(subtitle: "Warm", colors: hex(0x483C33, 0x687547, 0x808FA2, 0xCC9166, 0xEEB676, 0xF5DDC7)), // video-tamaris
         PresetCardStyle(subtitle: "Cool", colors: hex(0x2E3237, 0x486C45, 0x7B9FC9, 0xB7917D, 0xEEB273, 0xD5E3ED)), // video-wallis
-        PresetCardStyle(subtitle: "Vivid · Punchy", colors: hex(0x171717, 0x008F00, 0x00E3FF, 0xFFAF65, 0xFFF100, 0xFFFFFF)), // video-base-sdr
-        PresetCardStyle(subtitle: "Matte", colors: hex(0x1C1C1C, 0x386425, 0x5D91AB, 0xA88262, 0xAFA04B, 0xA9A9A9)), // video-base-hdr
         PresetCardStyle(subtitle: "Cool · Teal greens", colors: hex(0x0F2026, 0x184331, 0x207192, 0x876335, 0xCD8D26, 0xCCECBA)), // video-ivakin-cabinet
         PresetCardStyle(subtitle: "Vivid · Soft", colors: hex(0x444D56, 0x438344, 0x149CD5, 0xD89874, 0xEEA21C, 0xE0E4DE)), // video-ivakin-film2
         PresetCardStyle(subtitle: "Warm shadows", colors: hex(0x473D34, 0x527B2C, 0x5B91DA, 0xCD916E, 0xECA844, 0xEEEFF1)), // video-ivakin-baby-day

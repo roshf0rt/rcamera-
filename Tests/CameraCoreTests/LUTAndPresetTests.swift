@@ -88,14 +88,14 @@ final class PresetLibraryTests: XCTestCase {
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    func testDefaultsHaveElevenNamedPresets() throws {
+    func testDefaultsHaveTwelveNamedPresets() throws {
         let library = try PresetLibrary(storageDirectory: makeTempDirectory())
         XCTAssertEqual(library.presets.count, PresetCatalog.defaultCount)
         let classics = Array(library.presets.prefix(PresetCatalog.classicCount))
-        XCTAssertEqual(classics.map(\.name), ["JaneSu", "ARRI", "Solstice", "Velvet", "Rise", "Carbon", "Clear", "Mosaic", "Silver", "Sienna", "Drift"])
+        XCTAssertEqual(classics.map(\.name), ["JaneSu", "ARRI", "Neutral", "Solstice", "Velvet", "Rise", "Carbon", "Clear", "Mosaic", "Silver", "Sienna", "Drift"])
         XCTAssertEqual(classics.last?.id, "preset-4")
         XCTAssertFalse(library.presets.contains(where: \.isHidden))
-        XCTAssertTrue(classics.allSatisfy { $0.grain > 0 }, "presets start with film grain")
+        XCTAssertTrue(classics.allSatisfy { $0.id == PresetCatalog.neutralID || $0.grain > 0 }, "presets start with film grain")
         XCTAssertFalse(library.hasLUT(for: "preset-1"))
     }
 
@@ -405,7 +405,7 @@ final class CustomPresetTests: XCTestCase {
         let stored = try XCTUnwrap(library.preset(id: original.id))
         XCTAssertEqual(stored.name, original.name)
         XCTAssertEqual(stored.halation, original.halation)
-        XCTAssertEqual(stored.adjustments.bloom, 0)
+        XCTAssertEqual(stored.adjustments.bloom, 0.8)
         XCTAssertEqual(stored.adjustments.hue, 0)
         XCTAssertEqual(stored.adjustments.curve, .crush)
         XCTAssertEqual(stored.adjustments.contrast, edited.adjustments.contrast)
@@ -429,7 +429,7 @@ final class CustomPresetTests: XCTestCase {
         let ids = library.presets.map(\.id)
         XCTAssertEqual(Array(ids.prefix(3)), [added.id, "preset-3", "preset-1"])
         XCTAssertEqual(ids[3], ArriLook.presetID, "unlisted presets follow in their old order")
-        XCTAssertEqual(ids[4], "preset-9")
+        XCTAssertEqual(ids[4], PresetCatalog.neutralID)
         XCTAssertEqual(Set(ids).count, PresetCatalog.defaultCount + 1)
         let reopened = try PresetLibrary(storageDirectory: directory)
         XCTAssertEqual(reopened.presets.map(\.id), ids)
@@ -447,7 +447,7 @@ final class CustomPresetTests: XCTestCase {
         try "4".write(to: directory.appendingPathComponent("catalog-revision"), atomically: true, encoding: .utf8)
 
         let reopened = try PresetLibrary(storageDirectory: directory)
-        XCTAssertEqual(Array(reopened.presets.map(\.id).prefix(11)), PresetCatalog.displayOrder)
+        XCTAssertEqual(Array(reopened.presets.map(\.id).prefix(PresetCatalog.classicCount)), PresetCatalog.displayOrder)
         XCTAssertEqual(reopened.preset(id: mine.id)?.isHidden, true)
         XCTAssertEqual(reopened.presets.filter { !$0.isHidden }.count, PresetCatalog.visibleOrder.count)
 

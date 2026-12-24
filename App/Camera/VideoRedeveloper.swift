@@ -23,7 +23,7 @@ enum VideoRedeveloper {
     }
 
     /// `progress` gets 0 to 1 as frames are written.
-    static func develop(source: URL, output: URL, look: FilmLook, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
+    static func develop(source: URL, output: URL, look: FilmLook, log: Bool, crop: PhotoCrop, trim: VideoTrim, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
         try? FileManager.default.removeItem(at: output)
         guard let grader = MetalGrader.makeForBackground() else { throw Failure.grading }
 
@@ -34,12 +34,21 @@ enum VideoRedeveloper {
         let duration = try await asset.load(.duration).seconds
         let fps = max(1, Int((try await video.load(.nominalFrameRate)).rounded()))
         let audio = try await asset.loadTracks(withMediaType: .audio).first
-        let width = Int(size.width), height = Int(size.height)
+        let framing = VideoFraming(size: size, transform: transform, crop: crop)
+        let width = framing.rect.width, height = framing.rect.height
+        guard duration.isFinite, duration > 0 else { throw Failure.cannotRead }
+        let bounds = trim.bounds(seconds: duration, fps: Double(fps))
+        let length = bounds.upperBound - bounds.lowerBound
 
         let reader = try AVAssetReader(asset: asset)
+        if trim != VideoTrim() {
+            reader.timeRange = CMTimeRange(start: CMTime(seconds: bounds.lowerBound, preferredTimescale: 60000),
+                                           duration: CMTime(seconds: length, preferredTimescale: 60000))
+        }
         // Log frames come out as 10-bit 4:2:0, the format the grader reads.
         let videoOutput = AVAssetReaderTrackOutput(track: video, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
         ])
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw Failure.cannotRead }
@@ -53,10 +62,9 @@ enum VideoRedeveloper {
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false,
             ])
-            if reader.canAdd(output) {
-                reader.add(output)
-                audioOutput = output
-            }
+            guard reader.canAdd(output) else { throw Failure.cannotRead }
+            reader.add(output)
+            audioOutput = output
         }
 
         let writer = try AVAssetWriter(outputURL: output, fileType: .mov)
@@ -66,11 +74,13 @@ enum VideoRedeveloper {
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bitrate.bitsPerSecond(width: width, height: height, fps: fps)],
         ])
-        videoInput.transform = transform
+        videoInput.transform = framing.transform
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput,
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
                 kCVPixelBufferWidthKey as String: width,
                 kCVPixelBufferHeightKey as String: height,
             ]
@@ -85,10 +95,9 @@ enum VideoRedeveloper {
                 AVSampleRateKey: 44_100,
                 AVEncoderBitRateKey: 128_000,
             ])
-            if writer.canAdd(input) {
-                writer.add(input)
-                audioInput = input
-            }
+            guard writer.canAdd(input) else { throw Failure.cannotWrite }
+            writer.add(input)
+            audioInput = input
         }
 
         guard reader.startReading() else { throw Failure.cannotRead }
@@ -142,7 +151,7 @@ enum VideoRedeveloper {
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
                 guard let target, grader.grade(
                     source: source,
-                    crop: CropRect(x: 0, y: 0, width: width, height: height),
+                    crop: framing.rect,
                     mirror: false,
                     look: look,
                     into: target
@@ -154,8 +163,8 @@ enum VideoRedeveloper {
                     fail(writer.error ?? Failure.cannotWrite)
                     return
                 }
-                if duration > 0 {
-                    progress(min(1, max(0, (time.seconds - start.seconds) / duration)))
+                if length > 0 {
+                    progress(min(1, max(0, (time.seconds - start.seconds) / length)))
                 }
             }
         }

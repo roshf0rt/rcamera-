@@ -9,6 +9,7 @@ public struct PhotoEdit: Equatable, Sendable {
     public var grade = EditorGrade()
     public var strength = 1.0
     public var bloom = 0.0
+    public var trim = VideoTrim()
     public var crop = PhotoCrop()
     public var legacyShadows = 0.0
 
@@ -22,6 +23,7 @@ public struct PhotoEdit: Equatable, Sendable {
         grade = record.editorGrade ?? preset.adjustments.editor
         strength = record.lutStrength ?? preset.adjustments.filmStrength
         bloom = record.glow ?? preset.adjustments.bloom
+        trim = record.videoTrim ?? VideoTrim()
         crop = record.crop
         legacyShadows = record.shadowLift
     }
@@ -62,6 +64,7 @@ public struct PhotoEdit: Equatable, Sendable {
         record.editorGrade = grade
         record.lutStrength = strength
         record.glow = bloom
+        if record.kind == .video { record.videoTrim = trim }
         record.crop = crop
     }
 }

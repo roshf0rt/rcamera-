@@ -60,6 +60,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     }
 
     struct PhotoOutcome: @unchecked Sendable {
+        var proRAW = false
         var raw: Data?
         var processed: Data?
         var error: Error?
@@ -117,6 +118,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var controlPickers: [ControlPicker] = []
     /// The titles the installed pickers were built with; a change rebuilds them.
     private var installedPickerTitles: [[String]] = []
+    private var bayerControls = false
     private var installedControlsDevice: AVCaptureDevice?
     /// `AVCaptureIndexPicker`s by title, kept to move their selection when the app changes it.
     private var indexPickers: [String: AnyObject] = [:]
@@ -359,7 +361,12 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             currentAppleLog = formatPlan.appleLog
             currentAppleLog2Wanted = config.appleLog2
             configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput)
-            if #available(iOS 18.0, *) { installControls(device: device) }
+            if #available(iOS 18.0, *) {
+                let bayer = config.mode == .photo && config.wantsRAW && config.rawFormat == .bayer
+                let changed = bayer != self.bayerControls
+                self.bayerControls = bayer
+                installControls(device: device, force: changed)
+            }
             session.commitConfiguration()
             // 10-bit Y'CbCr keeps Apple Log precise. The list of pixel formats is only valid after the commit.
             activeAppleLog2 = Self.isLog2(device)
@@ -937,10 +944,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         for control in session.controls { session.removeControl(control) }
         indexPickers = [:]
 
-        var controls: [AVCaptureControl] = [
-            AVCaptureSystemZoomSlider(device: device),
-            AVCaptureSystemExposureBiasSlider(device: device),
-        ]
+        var controls: [AVCaptureControl] = []
+        if !bayerControls { controls.append(AVCaptureSystemZoomSlider(device: device)) }
+        controls.append(AVCaptureSystemExposureBiasSlider(device: device))
         for item in controlPickers where !item.titles.isEmpty {
             let picker = AVCaptureIndexPicker(item.title, symbolName: item.symbol, localizedIndexTitles: item.titles)
             let pick = item.pick
@@ -1276,7 +1282,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// Call with the device locked.
     private func moveZoom(to target: CGFloat, on device: AVCaptureDevice, move: ZoomMove) {
         // Ramps only make sense on a running virtual camera that switches lenses itself; a single camera just goes there.
-        guard move != .jump, session.isRunning else {
+        guard move != .jump, session.isRunning, !bayerControls else {
             if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
             if device.videoZoomFactor != target { device.videoZoomFactor = target }
             return
@@ -1380,7 +1386,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             // ProRAW carries Apple's merge and tone mapping; Bayer RAW is the plain sensor frame. Either falls back to the other.
             let proRAW = rawTypes.first { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }
             let bayer = rawTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }
-            let rawType = rawFormat == .bayer ? bayer ?? proRAW : proRAW ?? bayer
+            // Reject Bayer capture during a zoom ramp (including a pending control-wheel
+            // change). AVFoundation can raise an exception before a delegate is called.
+            let device = self.videoInput?.device
+            let native = device?.videoZoomFactor == 1 && device?.isRampingVideoZoom == false
+            let safeBayer = native ? bayer : nil
+            let rawType = rawFormat == .bayer ? safeBayer ?? proRAW : proRAW ?? safeBayer
+            let usesProRAW = wantsRAW && rawType != nil && rawType == proRAW
             var skipped: String?
             if wantsRAW, let rawType {
                 settings = AVCapturePhotoSettings(rawPixelFormatType: rawType, processedFormat: [AVVideoCodecKey: codec])
@@ -1408,6 +1420,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             let delegate = PhotoCaptureDelegate { outcome in
                 self.sessionQueue.async { self.photoDelegates[id] = nil }
                 var outcome = outcome
+                outcome.proRAW = usesProRAW && outcome.raw != nil
                 if wantsRAW, outcome.raw == nil, outcome.processed != nil {
                     outcome.rawNote = rawSkipped ?? "the camera returned no RAW file."
                 }
