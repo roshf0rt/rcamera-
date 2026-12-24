@@ -58,6 +58,42 @@ final class VideoCollectionTests: XCTestCase {
         }
     }
 
+    func testColourVarianceChangesEveryBundledColourLookIncludingNeutral() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("App/Resources/LUTs", isDirectory: true)
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = try PresetLibrary(storageDirectory: directory, bundledLUTDirectory: root)
+        let mono = ["preset-2", "video-chromadark", "video-monobw"]
+        let colors = ColourChart.patches.dropFirst().flatMap { $0 }
+        for preset in library.presets {
+            var lut = try library.loadLUT(for: preset.id, slot: .photo)
+                ?? library.loadLUT(for: preset.id, slot: .video)
+            if preset.hasCrossover {
+                func table(_ name: String) throws -> LUT3D {
+                    try LUT3D.parse(data: Data(contentsOf: root.appendingPathComponent(name)), fileExtension: "lut")
+                }
+                lut = try ArriLook.Pair(a: table("arri-a.lut"), b: table("arri-b.lut"), slot: .photo, size: 17)
+                    .mixed(crossover: 0)
+            }
+            XCTAssertEqual(lut == nil, preset.id == PresetCatalog.neutralID, preset.name)
+            var low = preset.adjustments
+            var high = low
+            low.editor.variance = -1
+            high.editor.variance = 1
+            let changed = colors.filter { rgb in
+                let delta = ColourChart.grade(rgb, look: high, lut: lut) - ColourChart.grade(rgb, look: low, lut: lut)
+                return max(abs(delta.x), abs(delta.y), abs(delta.z)) > 3.0 / 255
+            }
+            if mono.contains(preset.id) {
+                XCTAssertTrue(changed.isEmpty, preset.name)
+            } else {
+                XCTAssertGreaterThan(changed.count, colors.count / 3, preset.name)
+            }
+        }
+    }
+
     func testAppleLogOnlyLooksHaveNoRec709LUT() throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
