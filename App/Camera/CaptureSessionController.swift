@@ -156,6 +156,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     /// Brings the session in line with `config`. Safe to call repeatedly; the last call wins.
     func apply(_ config: Config) async -> DeviceInfo {
+        // Stop the video meter on the session queue *before* replacing its input.
+        // Otherwise a pending tick can send a video command to the new photo device.
+        if config.mode == .photo { setExposureMonitor(video: false, autoMotion: false, fps: 24) }
         setMicrophone(enabled: config.mode == .video)
         return await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -325,12 +328,21 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             meterSign = nil
             session.beginConfiguration()
             session.automaticallyConfiguresCaptureDeviceForWideColor = false
+            // The outgoing Log format can require 10-bit YUV that a photo input
+            // cannot deliver. Let AVFoundation negotiate the new output before
+            // pinning a pixel format from the new list after commit.
+            if currentAppleLog && !formatPlan.appleLog {
+                previewOutput.videoSettings = nil
+                recordOutput.videoSettings = nil
+            }
             installOutputsIfNeeded()
             setRecordStream(separate: separateStream)
             wantsSeparateRecordStream = separateStream
             if needsInput {
                 guard swapInput(to: device, position: position) else {
+                    if #available(iOS 18.0, *), let prior = videoInput?.device { installControls(device: prior) }
                     session.commitConfiguration()
+                    setPixelFormat(tenBit: currentAppleLog)
                     return DeviceInfo(focalLengths: focalLengths(), rawAvailable: false,
                                       appleLogActive: currentAppleLog, didReconfigure: false)
                 }
@@ -996,7 +1008,15 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     private func swapInput(to device: AVCaptureDevice, position: AVCaptureDevice.Position) -> Bool {
         guard let input = try? AVCaptureDeviceInput(device: device) else { return false }
-        if let old = videoInput { session.removeInput(old) }
+        if let old = videoInput {
+            // Zoom and EV controls belong to the outgoing physical/virtual camera.
+            if #available(iOS 18.0, *), installedControlsDevice != nil {
+                for control in session.controls { session.removeControl(control) }
+                installedControlsDevice = nil
+                indexPickers.removeAll()
+            }
+            session.removeInput(old)
+        }
         if session.canAddInput(input) {
             session.addInput(input)
             videoInput = input
@@ -1061,8 +1081,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 wanted = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             } else if tenBit, available.contains(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange) {
                 wanted = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-            } else {
+            } else if available.contains(kCVPixelFormatType_32BGRA) {
                 wanted = kCVPixelFormatType_32BGRA
+            } else {
+                output.videoSettings = nil
+                continue
             }
             let current = (output.videoSettings?[kCVPixelBufferPixelFormatTypeKey as String] as? NSNumber)?.uint32Value
             if current != wanted {
