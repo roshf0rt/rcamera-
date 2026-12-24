@@ -317,7 +317,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             || formatPlan.appleLog != currentAppleLog
             || (formatPlan.appleLog && config.appleLog2 != currentAppleLog2Wanted)
             || (formatPlan.index == nil && session.sessionPreset != formatPlan.fallbackPreset)
-        let structural = needsFormat || !outputsInstalled || wantsSeparateRecordStream != separateStream
+        let bayer = config.mode == .photo && config.wantsRAW && config.rawFormat == .bayer
+        let changedBayerMode = bayer != bayerControls
+        let structural = changedBayerMode || needsFormat || !outputsInstalled || wantsSeparateRecordStream != separateStream
         let wasRunning = session.isRunning
 
         if structural {
@@ -361,11 +363,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             currentAppleLog = formatPlan.appleLog
             currentAppleLog2Wanted = config.appleLog2
             configurePhotoOutput(device: device, resolution: config.photoResolution, rawFormat: config.rawFormat, wantsRAW: config.wantsRAW, lean: leanPhotoOutput)
+            bayerControls = bayer
             if #available(iOS 18.0, *) {
-                let bayer = config.mode == .photo && config.wantsRAW && config.rawFormat == .bayer
-                let changed = bayer != self.bayerControls
-                self.bayerControls = bayer
-                installControls(device: device, force: changed)
+                installControls(device: device, force: changedBayerMode)
             }
             session.commitConfiguration()
             // 10-bit Y'CbCr keeps Apple Log precise. The list of pixel formats is only valid after the commit.

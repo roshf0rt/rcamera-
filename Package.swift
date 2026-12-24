@@ -4,6 +4,7 @@ import PackageDescription
 
 let package = Package(
     name: "RCamera",
+    platforms: [.iOS(.v17), .macOS(.v11)],
     products: [
         .library(name: "CameraCore", targets: ["CameraCore"]),
         .executable(name: "luttool", targets: ["luttool"]),

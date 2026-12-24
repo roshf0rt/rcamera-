@@ -505,6 +505,7 @@ final class MetalGrader: @unchecked Sendable {
         else { return nil }
         if cached {
             lock.lock()
+            if maskCache.count >= 4 { maskCache.removeAll(keepingCapacity: true) }
             maskCache[key] = (raw, blurred)
             lock.unlock()
         }
@@ -530,6 +531,7 @@ final class MetalGrader: @unchecked Sendable {
         if let existing = blurCache[key] { return existing }
         let blur = MPSImageGaussianBlur(device: device, sigma: sigma)
         blur.edgeMode = .clamp
+        if blurCache.count >= 16 { blurCache.removeAll(keepingCapacity: true) }
         blurCache[key] = blur
         return blur
     }
