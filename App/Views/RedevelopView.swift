@@ -525,7 +525,6 @@ struct RedevelopView: View {
     @ViewBuilder private var cropControls: some View {
         HStack {
             chips(CropTool.allCases, $cropTool)
-            effectSwitch(.crop, "Crop")
             Button { change { $0.disabled.remove(.crop); $0.crop.clockwise = ($0.crop.clockwise + 1) % 4 } } label: {
                 Image(systemName: "rotate.right").frame(width: 38, height: 32)
             }.accessibilityLabel("Rotate clockwise")
@@ -562,8 +561,8 @@ struct RedevelopView: View {
             .onAppear { proxy.scrollTo(edit.presetID, anchor: .center) }
             .onChange(of: edit.presetID) { _, id in proxy.scrollTo(id, anchor: .center) }
         }.frame(height: 88)
-        slider("LUT Strength", $edit.strength, effect: .look, range: 0...1, reset: 1, percent: true)
-            .disabled(preset?.hasCrossover != true && !model.hasAnyLUT(edit.presetID))
+        slider("LUT Strength", $edit.strength, range: 0...1, reset: 1, percent: true)
+            .disabled(edit.disabled.contains(.look) || (preset?.hasCrossover != true && !model.hasAnyLUT(edit.presetID)))
     }
 
     private func load() async {

@@ -147,7 +147,7 @@ struct PresetEditorView: View {
                 highlightControls
                 gradeControls
                 grid {
-                    continuousTile("LUT strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength) { String(format: "%.0f%%", $0 * 100) }
+                    continuousTile("LUT strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength, canToggle: false) { String(format: "%.0f%%", $0 * 100) }
                     continuousTile("Saturation", value: $adjustments.saturation, range: 0 ... 2, reset: LookAdjustments.neutral.saturation) { String(format: "%.2f×", $0) }
 
                 }
@@ -412,7 +412,7 @@ struct PresetEditorView: View {
     private var emulation: some View {
         VStack(alignment: .leading, spacing: 18) {
             grid {
-                continuousTile("Strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength) { String(format: "%.0f%%", $0 * 100) }
+                continuousTile("Strength", value: $adjustments.filmStrength, range: 0 ... 1, reset: LookAdjustments.neutral.filmStrength, canToggle: false) { String(format: "%.0f%%", $0 * 100) }
                 continuousTile("Saturation", value: $adjustments.saturation, range: 0 ... 2, reset: LookAdjustments.neutral.saturation) { String(format: "%.2f×", $0) }
                 continuousTile("Hue", value: $adjustments.hue, range: -30 ... 30, reset: LookAdjustments.neutral.hue) { Regulator.hue.format($0) }
             }
@@ -528,16 +528,17 @@ struct PresetEditorView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         reset: Double,
+        canToggle: Bool = true,
         format: @escaping (Double) -> String
     ) -> some View {
-        DialTile(title: title, valueText: format(value.wrappedValue), enabled: muted[title] == nil, toggle: {
+        DialTile(title: title, valueText: format(value.wrappedValue), enabled: muted[title] == nil, toggle: canToggle ? {
             if let stored = muted.removeValue(forKey: title) { value.wrappedValue = stored }
             else {
                 muted[title] = value.wrappedValue
-                value.wrappedValue = (title == "LUT strength" || title == "Strength") ? 0 : reset
+                value.wrappedValue = reset
             }
             save()
-        }, reset: {
+        } : nil, reset: {
             muted[title] = nil
             value.wrappedValue = reset
             save()
