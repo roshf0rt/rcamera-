@@ -32,6 +32,7 @@ final class AppModel {
     @ObservationIgnored private var arriPairTasks: [LUTSlot: Task<ArriLook.Pair?, Never>] = [:]
 
     init() {
+        Diagnostics.log("launch version=\(SettingsView.version) iOS=\(UIDevice.current.systemVersion)")
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("RCamera", isDirectory: true)
         do {
@@ -598,15 +599,20 @@ final class AppModel {
             let id = UUID()
             let folder = captureStore.folder(for: id)
             // Persist originals while the GPU develops the companion image.
+            let start = Diagnostics.now
             let originals = Task.detached(priority: .userInitiated) {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try photo.raw?.write(to: folder.appendingPathComponent(CaptureFile.rawDNG.rawValue), options: .atomic)
                 try photo.processed?.write(to: folder.appendingPathComponent(CaptureFile.original.rawValue), options: .atomic)
+                Diagnostics.log("\(photo.trace) originals.written", since: start)
             }
             let placeTask = Task { saveLocation ? await location.currentPlaceName() : nil }
             let look = await cameraLook(for: preset, slot: .photo)
             defer { processingCount -= 1 }
+            Diagnostics.log("\(photo.trace) look.ready", since: start)
+            let developStart = Diagnostics.now
             let developed = await photoWorker.develop(photo, look: look, frame: frame, preset: preset)
+            Diagnostics.log("\(photo.trace) develop success=\(developed != nil)", since: developStart)
             guard let developed else {
                 _ = await originals.result
                 try? FileManager.default.removeItem(at: folder)
@@ -642,20 +648,24 @@ final class AppModel {
                 }.value
                 try captureStore.add(record)
                 captures = captureStore.records
-                // The photo is developed and kept.
+                Diagnostics.log("\(photo.trace) gallery.ready", since: photo.shutterTime)
                 Haptics.notify(.success)
             } catch {
                 try? FileManager.default.removeItem(at: folder)
+                Diagnostics.log("\(photo.trace) save.error code=\((error as NSError).code)", since: photo.shutterTime)
                 alert = error.localizedDescription
                 return
             }
 
             do {
+                let saveStart = Diagnostics.now
                 try await PhotoLibrarySaver.savePhoto(
                     heicURL: captureStore.url(.processed, for: record.id),
                     rawURL: hasRAW ? captureStore.url(.rawDNG, for: record.id) : nil
                 )
+                Diagnostics.log("\(photo.trace) library.saved", since: saveStart)
             } catch {
+                Diagnostics.log("\(photo.trace) save.error code=\((error as NSError).code)", since: photo.shutterTime)
                 alert = error.localizedDescription
             }
         }

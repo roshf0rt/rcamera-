@@ -294,6 +294,7 @@ struct RedevelopView: View {
 
     private func selectTab(_ item: Tab) {
         if item == .color && color == .crossover && !hasPair { color = .variance }
+        Diagnostics.log("editor.tab \(item.rawValue) toggle=\(tab == item)")
         if tab == item {
             change { $0.toggleGroup(item.effects) }
         } else {
@@ -716,9 +717,11 @@ struct RedevelopView: View {
         guard isVideo || edit != initial else { dismiss(); return }
         guard let record, !isSaving else { return }
         isSaving = true
+        let saveStart = Diagnostics.now
         let ok: Bool
         if isVideo { ok = await model.redevelopVideo(record, edit: edit) }
         else { ok = await model.redevelop(record, edit: edit) }
+        Diagnostics.log("editor.save video=\(isVideo) success=\(ok)", since: saveStart)
         isSaving = false
         if ok { dismiss() }
         else { failure = model.alert ?? "Could not render the edit." }

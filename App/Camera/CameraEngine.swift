@@ -23,6 +23,8 @@ final class CameraEngine {
     }
 
     struct PhotoResult {
+        let trace: String
+        let shutterTime: TimeInterval
         var raw: Data?
         var processed: Data?
         var proRAW: Bool
@@ -135,7 +137,9 @@ final class CameraEngine {
     // MARK: Lifecycle
 
     func start() async {
+        Diagnostics.log("camera.start")
         guard await controller.requestVideoAccess() else {
+            Diagnostics.log("camera.access_denied")
             access = .denied
             return
         }
@@ -145,6 +149,7 @@ final class CameraEngine {
     }
 
     func stop() {
+        Diagnostics.log("camera.stop")
         countdownTask?.cancel()
         controller.stop()
     }
@@ -649,6 +654,9 @@ final class CameraEngine {
     }
 
     private func performCapture() {
+        let shutterTime = Diagnostics.now
+        let trace = "photo." + String(UUID().uuidString.prefix(8))
+        Diagnostics.log("\(trace) shutter raw=\(settings.capturesRAW) format=\(settings.rawFormat)")
         isCapturing = true
         Haptics.impact(.medium)
         let mirror = mirrorsOutput
@@ -659,11 +667,13 @@ final class CameraEngine {
             Task { @MainActor in
                 guard let self else { return }
                 self.isCapturing = false
+                Diagnostics.log("\(trace) capture proRAW=\(outcome.proRAW) raw_bytes=\(outcome.raw?.count ?? 0) processed_bytes=\(outcome.processed?.count ?? 0) error=\(outcome.error.map { ($0 as NSError).code } ?? 0)", since: shutterTime)
                 if outcome.raw == nil, outcome.processed == nil {
                     self.message = outcome.error?.localizedDescription ?? "The photo could not be captured."
                     return
                 }
                 self.onPhoto?(PhotoResult(
+                    trace: trace, shutterTime: shutterTime,
                     raw: outcome.raw,
                     processed: outcome.processed,
                     proRAW: outcome.proRAW,
@@ -681,6 +691,7 @@ final class CameraEngine {
     // MARK: Video
 
     private func beginRecording() {
+        Diagnostics.log("camera.beginRecording")
         controller.setRecordingLock(exposure: settings.lockExposureWhileRecording)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rec-\(UUID().uuidString).mov")
         recordingKeepsLog = appleLogActive && !settings.instantGrade
@@ -694,6 +705,7 @@ final class CameraEngine {
     }
 
     private func recordingDidFail(_ error: Error) {
+        Diagnostics.log("camera.recordingDidFail")
         controller.setRecordingLock(exposure: false)
         recordingTimer?.invalidate()
         recordingTimer = nil
@@ -703,6 +715,7 @@ final class CameraEngine {
     }
 
     private func recordingDidStart() {
+        Diagnostics.log("camera.recordingDidStart")
         send(.videoRecordingDidStart)
         drainZoom()
         recordingSeconds = 0
@@ -718,6 +731,7 @@ final class CameraEngine {
     }
 
     private func endRecording() {
+        Diagnostics.log("camera.endRecording")
         controller.setRecordingLock(exposure: false)
         controller.stopRecording { [weak self] url, error in
             Task { @MainActor in
@@ -725,6 +739,7 @@ final class CameraEngine {
                 self.recordingTimer?.invalidate()
                 self.recordingTimer = nil
                 self.recordingStart = nil
+                Diagnostics.log("video.finished success=\(url != nil)")
                 self.send(.videoRecordingDidFinish)
                 if let url {
                     self.onVideo?(url, self.recordingKeepsLog, self.recordingIsLog2)

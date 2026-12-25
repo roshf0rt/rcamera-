@@ -156,6 +156,8 @@ struct SettingsView: View {
                 }
                 .disabled(model.engine.isRecording)
 
+                DiagnosticsSection()
+
                 Section {} footer: {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Camera RAW files are kept for \(CaptureStore.rawRetentionDays) days. Imported RAW files stay until you remove them.")
