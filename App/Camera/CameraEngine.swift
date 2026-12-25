@@ -25,6 +25,7 @@ final class CameraEngine {
     struct PhotoResult {
         let trace: String
         let shutterTime: TimeInterval
+        var pendingDNG: Task<Data?, Never>?
         var raw: Data?
         var processed: Data?
         var proRAW: Bool
@@ -449,6 +450,9 @@ final class CameraEngine {
 
 
     private func reconfigure() {
+        let switchingLens = phase == .reconfiguringLens
+        let started = Diagnostics.now
+        if switchingLens { showsSwitchBlur = true }
         send(.reconfigurationSessionDidStart)
         Task {
             if phase == .reconfiguringMode, mode == .video { _ = await controller.requestMicrophoneAccess() }
@@ -458,7 +462,11 @@ final class CameraEngine {
                 if !Task.isCancelled { showsSwitchBlur = true }
             }
             let info = await applyConfig()
-            if info.didReconfigure { await waitForFreshFrames() }
+            if info.didReconfigure {
+                Diagnostics.log("camera.configured front=\(lens == .front)", since: started)
+                let fresh = await waitForFreshFrames()
+                Diagnostics.log("camera.preview fresh=\(fresh)", since: started)
+            }
             blur.cancel()
             showsSwitchBlur = false
             send(.reconfigurationSessionDidFinish)
@@ -466,13 +474,15 @@ final class CameraEngine {
         }
     }
 
-    /// After a rebuild the first frames can still be dark or mid-exposure, so wait for a few.
-    private func waitForFreshFrames() async {
-        let start = controller.hub.frameCount
-        for _ in 0 ..< 60 {
-            if controller.hub.frameCount >= start + 3 { return }
-            try? await Task.sleep(for: .milliseconds(16))
+    /// Keep the transition over the old image until a new preview is queued.
+    private func waitForFreshFrames() async -> Bool {
+        let start = controller.hub.prepareFreshPreview()
+        let deadline = Diagnostics.now + 0.45
+        while !Task.isCancelled && Diagnostics.now < deadline {
+            if controller.hub.frameCount > start { return true }
+            try? await Task.sleep(for: .milliseconds(8))
         }
+        return false
     }
 
     /// Apple Log depends only on the setting, mode and camera, never on the preset, so switching presets
@@ -674,7 +684,7 @@ final class CameraEngine {
                 }
                 self.onPhoto?(PhotoResult(
                     trace: trace, shutterTime: shutterTime,
-                    raw: outcome.raw,
+                    pendingDNG: outcome.pendingDNG, raw: outcome.raw,
                     processed: outcome.processed,
                     proRAW: outcome.proRAW,
                     crop: crop,

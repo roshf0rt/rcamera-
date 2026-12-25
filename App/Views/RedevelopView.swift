@@ -112,10 +112,9 @@ struct RedevelopView: View {
         }
         .onDisappear { previews.cancel() }
         .task(id: tab == .looks && source != nil) { await prepareThumbnails() }
-        .task(id: ReferenceKey(crop: rendered.crop, ready: source != nil)) {
+        .task(id: ReferenceKey(crop: rendered.crop, ready: source != nil && (referenceBase != nil || comparing))) {
             reference = nil
-            try? await Task.sleep(for: .milliseconds(120))
-            if !Task.isCancelled { await loadReference() }
+            if referenceBase != nil || comparing { await loadReference() }
         }
         .task(id: savedName) {
             guard savedName != nil else { return }
@@ -585,7 +584,9 @@ struct RedevelopView: View {
         }.value
         original = decoded.0
         originalLongSide = decoded.1
+        let sourceStart = Diagnostics.now
         source = await model.redevelopSource(for: record)
+        Diagnostics.log("editor.source raw=\(record.hasRAW)", since: sourceStart)
         if source == nil { failure = "The original image could not be opened." }
     }
 
@@ -596,14 +597,21 @@ struct RedevelopView: View {
         let scale: Float = key.zoom ? detailScale : 0.35
         // While dragging, correct the cached frame. Re-decode RAW with the exact
         // exposure once on release so unclipped highlights are available again.
+        if !key.dragging, snapshot.exposure == 0, scale == 0.35, let referenceBase {
+            base = referenceBase
+            baseEV = 0
+            baseScale = scale
+        }
         if base == nil || (!key.dragging && baseEV != snapshot.exposure) || baseScale != scale {
             guard !Task.isCancelled else { return }
+            let decodeStart = Diagnostics.now
             let decoded = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.previewBase(source: source, pushPull: snapshot.exposure, aspect: record.photoEditingAspect,
                                           mirror: record.mirrored, scale: scale).map(PreviewFrame.init)
             }.value
             guard !Task.isCancelled else { return }
             guard let decoded else { failure = "Could not decode the photo."; return }
+            Diagnostics.log("editor.decode scale=\(scale)", since: decodeStart)
             base = decoded
             baseEV = snapshot.exposure
             baseScale = scale

@@ -134,6 +134,9 @@ enum PhotoPipeline {
             let finished = editedGeometry(turned(graded, orientation), crop: crop)
             return encode(framedIfNeeded(finished, frame: frame, label: label, accentIndex: accentIndex), rawExposureOffset: 0)
         }
+        // When the DNG is still encoding, let the caller retry with the full
+        // source instead of silently delivering an ungraded companion.
+        if useCompanion && raw == nil { return nil }
         let offset = (raw != nil && processed != nil) ? rawExposureOffset(raw: raw!, processed: processed!) : 0
         let base: CIImage?
         if let raw, let developed = rawImage(raw, exposure: offset) {

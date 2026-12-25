@@ -61,6 +61,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     struct PhotoOutcome: @unchecked Sendable {
         var proRAW = false
+        var pendingDNG: Task<Data?, Never>? = nil
         var raw: Data?
         var processed: Data?
         var error: Error?
@@ -310,7 +311,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             config.format.fps = FormatChooser.supportedFPS(config.format.fps, available: rates)
         }
         let leanPhotoOutput = config.mode == .video && config.format.fps > FormatChooser.highFrameRate
-        let separateStream = !leanPhotoOutput
+        let separateStream = config.mode == .video && !leanPhotoOutput
         let formatPlan = self.plan(for: config, device: device)
         let needsFormat = needsInput
             || formatPlan.index != currentFormatIndex
@@ -341,6 +342,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             }
             installOutputsIfNeeded()
             setRecordStream(separate: separateStream)
+            configureOutputDimensions(photo: config.mode == .photo)
             wantsSeparateRecordStream = separateStream
             if needsInput {
                 guard swapInput(to: device, position: position) else {
@@ -975,15 +977,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
         if session.canAddOutput(previewOutput) { session.addOutput(previewOutput) }
         if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
-        // A second video output needs iOS 16 and a capable device. Without it the viewfinder stream is recorded.
-        if session.canAddOutput(recordOutput) {
-            session.addOutput(recordOutput)
-            hasRecordOutput = true
-            // Writing is slower than showing; let the recording queue up frames rather than drop them.
-            recordOutput.alwaysDiscardsLateVideoFrames = false
-        }
-        hub.setRecordOutput(hasRecordOutput ? recordOutput : nil)
-        configureOutputDimensions()
+        // Only install the full-resolution recording stream in video mode.
     }
 
     /// Whether the recording has a video output of its own. Past 60 fps it does not: two outputs at 4K 120 fps are
@@ -1000,20 +994,24 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
         hasRecordOutput = separate
         hub.setRecordOutput(separate ? recordOutput : nil)
-        configureOutputDimensions()
     }
 
     /// The ISP scales only the viewfinder. The recording output always delivers the full chosen format;
     /// a single-output fallback also stays full resolution, since those frames become the recording.
-    private func configureOutputDimensions() {
-        for output in [previewOutput, recordOutput] {
+    private func configureOutputDimensions(photo: Bool) {
+        for output in hasRecordOutput ? [previewOutput, recordOutput] : [previewOutput] {
             output.automaticallyConfiguresOutputBufferDimensions = false
-            output.deliversPreviewSizedOutputBuffers = output === previewOutput && hasRecordOutput
+            output.deliversPreviewSizedOutputBuffers = output === previewOutput && (photo || hasRecordOutput)
         }
     }
 
+    // Detached inputs only, on the session queue. Keep one per built-in lens.
+    private var spareInputs: [String: AVCaptureDeviceInput] = [:]
+
     private func swapInput(to device: AVCaptureDevice, position: AVCaptureDevice.Position) -> Bool {
-        guard let input = try? AVCaptureDeviceInput(device: device) else { return false }
+        let cached = spareInputs.removeValue(forKey: device.uniqueID)
+        let reusable = cached.flatMap { $0.device.isConnected && $0.device === device ? $0 : nil }
+        guard let input = reusable ?? (try? AVCaptureDeviceInput(device: device)) else { return false }
         if let old = videoInput {
             // Zoom and EV controls belong to the outgoing physical/virtual camera.
             if #available(iOS 18.0, *), installedControlsDevice != nil {
@@ -1025,6 +1023,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         }
         if session.canAddInput(input) {
             session.addInput(input)
+            if let old = videoInput, old.device.uniqueID != device.uniqueID {
+                spareInputs[old.device.uniqueID] = old
+            }
             videoInput = input
             currentPosition = position
             lensZoomFactors = position == .back ? zoomFactors(of: device) : [.wide: 1]
@@ -1417,11 +1418,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
             let id = settings.uniqueID
             let rawSkipped = skipped
-            let delegate = PhotoCaptureDelegate { outcome in
+            let delegate = PhotoCaptureDelegate(deferDNG: usesProRAW) { outcome in
                 self.sessionQueue.async { self.photoDelegates[id] = nil }
                 var outcome = outcome
-                outcome.proRAW = usesProRAW && outcome.raw != nil
-                if wantsRAW, outcome.raw == nil, outcome.processed != nil {
+                outcome.proRAW = usesProRAW && (outcome.raw != nil || outcome.pendingDNG != nil)
+                if wantsRAW, outcome.raw == nil, outcome.pendingDNG == nil, outcome.processed != nil {
                     outcome.rawNote = rawSkipped ?? "the camera returned no RAW file."
                 }
                 completion(outcome)
@@ -1448,13 +1449,15 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
 private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     // AVFoundation delivers the two photos serially. Encode the DNG alongside
-    // the processed companion and join before reporting the completed capture.
+    // the processed companion. ProRAW can start grading before the DNG is ready.
+    private let deferDNG: Bool
     private var rawTask: Task<Data?, Never>?
     private var processed: Data?
     private var failure: Error?
     private let completion: (CaptureSessionController.PhotoOutcome) -> Void
 
-    init(completion: @escaping (CaptureSessionController.PhotoOutcome) -> Void) {
+    init(deferDNG: Bool, completion: @escaping (CaptureSessionController.PhotoOutcome) -> Void) {
+        self.deferDNG = deferDNG
         self.completion = completion
     }
 
@@ -1475,6 +1478,10 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let captureError = error ?? failure
+        if deferDNG, let processed, let rawTask {
+            completion(CaptureSessionController.PhotoOutcome(pendingDNG: rawTask, raw: nil, processed: processed, error: captureError))
+            return
+        }
         Task { [rawTask, processed, completion] in
             let raw = await rawTask?.value
             completion(CaptureSessionController.PhotoOutcome(raw: raw, processed: processed, error: captureError))

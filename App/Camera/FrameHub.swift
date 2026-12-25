@@ -221,6 +221,13 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         return geometry
     }
 
+    func prepareFreshPreview() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        lastPreviewTime = .invalid
+        return deliveredFrames
+    }
+
     /// Viewfinder frames shown so far. Used to keep the switch blur up until fresh frames arrive.
     var frameCount: Int {
         lock.lock()
@@ -357,7 +364,6 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let buffer = rendered.buffer, crop = rendered.crop
         lock.lock()
         geometry = Geometry(source: CGSize(width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source)), crop: crop)
-        deliveredFrames += 1
         lock.unlock()
 
         display(buffer, at: time)
@@ -517,7 +523,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
 
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed { renderer.flush() }
-        if renderer.isReadyForMoreMediaData { renderer.enqueue(sampleBuffer) }
+        if renderer.isReadyForMoreMediaData {
+            renderer.enqueue(sampleBuffer)
+            lock.lock()
+            deliveredFrames += 1
+            lock.unlock()
+        }
     }
 }
 

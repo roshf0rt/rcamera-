@@ -590,7 +590,6 @@ final class AppModel {
         processingCount += 1
         let preset = selectedPreset
         let saveLocation = settings.savesLocation
-        let keepRAW = photo.raw != nil
         let grainLevel = settings.grainLevel
         let halationLevel = settings.halationLevel
         let frame = settings.frame
@@ -602,7 +601,12 @@ final class AppModel {
             let start = Diagnostics.now
             let originals = Task.detached(priority: .userInitiated) {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try photo.raw?.write(to: folder.appendingPathComponent(CaptureFile.rawDNG.rawValue), options: .atomic)
+                let pending = await photo.pendingDNG?.value
+                let raw = photo.raw ?? pending
+                if photo.pendingDNG != nil {
+                    Diagnostics.log("\(photo.trace) dng.ready bytes=\(raw?.count ?? 0)", since: photo.shutterTime)
+                }
+                try raw?.write(to: folder.appendingPathComponent(CaptureFile.rawDNG.rawValue), options: .atomic)
                 try photo.processed?.write(to: folder.appendingPathComponent(CaptureFile.original.rawValue), options: .atomic)
                 Diagnostics.log("\(photo.trace) originals.written", since: start)
             }
@@ -611,7 +615,19 @@ final class AppModel {
             defer { processingCount -= 1 }
             Diagnostics.log("\(photo.trace) look.ready", since: start)
             let developStart = Diagnostics.now
-            let developed = await photoWorker.develop(photo, look: look, frame: frame, preset: preset)
+            var developed = await photoWorker.develop(photo, look: look, frame: frame, preset: preset)
+            Diagnostics.log("\(photo.trace) render.finished", since: developStart)
+            let pending = await photo.pendingDNG?.value
+            if photo.pendingDNG != nil && pending == nil {
+                alert = "RAW not saved: the camera returned no RAW file."
+            }
+            if developed == nil, photo.pendingDNG != nil {
+                var fallback = photo
+                fallback.raw = pending
+                fallback.pendingDNG = nil
+                fallback.proRAW = false
+                developed = await photoWorker.develop(fallback, look: look, frame: frame, preset: preset)
+            }
             Diagnostics.log("\(photo.trace) develop success=\(developed != nil)", since: developStart)
             guard let developed else {
                 _ = await originals.result
@@ -620,7 +636,7 @@ final class AppModel {
                 return
             }
 
-            let hasRAW = keepRAW && photo.raw != nil
+            let hasRAW = photo.raw != nil || pending != nil
             var record = CaptureRecord(
                 id: id, date: photo.date,
                 kind: .photo,
