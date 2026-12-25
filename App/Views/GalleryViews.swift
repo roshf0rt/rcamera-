@@ -89,6 +89,7 @@ struct GalleryView: View {
                     .opacity(1 - min(pullDown / geo.size.height, 1) * 0.9)
                     .ignoresSafeArea()
                 library
+                    .allowsHitTesting(selection == nil)
                     .clipShape(RoundedRectangle(cornerRadius: min(pullDown / 3, 38), style: .continuous))
                     .scaleEffect(1 - min(pullDown / geo.size.height, 1) * 0.12, anchor: .top)
                     .offset(y: pullDown)
@@ -376,14 +377,17 @@ struct GalleryView: View {
 /// fades the black behind it, and letting go past the threshold closes the viewer, like Photos.
 struct CaptureViewer: View {
     @Environment(AppModel.self) private var model
-    let startID: UUID
     let close: () -> Void
+    @State private var current: UUID
+    @State private var swipe = GallerySwipe()
+    @GestureState private var tracking = false
+    @State private var zoomedID: UUID?
 
-    @State private var current: UUID?
-    @State private var dragY: CGFloat = 0
-    /// Decided once per drag: true for a downward drag that should close, false for anything else.
-    @State private var closingDrag: Bool?
-    @State private var zoomed = false
+    init(startID: UUID, close: @escaping () -> Void) {
+        _current = State(initialValue: startID)
+        self.close = close
+    }
+
     @State private var showRedevelop = false
     /// Clips whose picture is wider than tall as it is shown, found by their pages.
     @State private var wideClips: Set<UUID> = []
@@ -391,7 +395,7 @@ struct CaptureViewer: View {
     @State private var landscapeDismissed = false
     @State private var confirmDelete = false
 
-    private var record: CaptureRecord? { model.captures.first { $0.id == (current ?? startID) } }
+    private var record: CaptureRecord? { model.captures.first { $0.id == current } }
 
     /// A wide clip shown while the phone is held sideways fills the screen turned to match, as in Kino, so the
     /// clip is seen the size the phone is held, graded as it is while redeveloping (the panel waits in the portrait
@@ -402,39 +406,19 @@ struct CaptureViewer: View {
     }
 
     var body: some View {
-        let progress: CGFloat = min(max(dragY / 320, 0), 1)
+        let progress = min(swipe.y / 320, 1)
         let chromeOpacity: Double = 1 - min(1, Double(progress) * 2.5)
         ZStack {
             Color.black.opacity(Double(1 - progress)).ignoresSafeArea()
 
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 0) {
-                    ForEach(model.captures) { item in
-                        CapturePage(
-                            record: item,
-                            isCurrent: item.id == (current ?? startID),
-                            editing: showRedevelop,
-                            turn: item.id == (current ?? startID) ? landscapeTurn : 0,
-                            reportShape: { wide in
-                                if wide { wideClips.insert(item.id) } else { wideClips.remove(item.id) }
-                            },
-                            zoomed: $zoomed,
-                            askDelete: { confirmDelete = true }
-                        )
-                        .containerRelativeFrame([.horizontal, .vertical])
-                        .id(item.id)
-                    }
+            GeometryReader { geo in
+                if let index = model.captures.firstIndex(where: { $0.id == current }) {
+                    pages(index: index, size: geo.size)
                 }
-                .scrollTargetLayout()
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $current)
-            .scrollIndicators(.hidden)
-            .scrollDisabled(zoomed || dragY > 0 || landscapeTurn != 0)
             .ignoresSafeArea()
-            .offset(y: dragY)
+            .offset(y: swipe.y)
             .scaleEffect(1 - 0.25 * progress)
-            .simultaneousGesture(dismissDrag)
 
             if let record, landscapeTurn == 0 {
                 chrome(record)
@@ -442,11 +426,21 @@ struct CaptureViewer: View {
             }
             if landscapeTurn != 0 { landscapeChrome }
         }
-        .onAppear { current = startID }
+        .onChange(of: tracking) { _, active in
+            // A system interruption or a competing pinch can cancel a drag without onEnded.
+            if !active && swipe.axis != nil { settleSwipe() }
+        }
+        .onChange(of: current) { _, _ in
+            zoomedID = nil
+            landscapeDismissed = false
+        }
         .onChange(of: model.orientation.current) { landscapeDismissed = false }
 
-        .onChange(of: model.captures.map(\.id)) { _, ids in
-            if ids.isEmpty { close() }
+        .onChange(of: model.captures.map(\.id)) { old, ids in
+            guard !ids.isEmpty else { close(); return }
+            if !ids.contains(current) {
+                current = ids[min(old.firstIndex(of: current) ?? 0, ids.count - 1)]
+            }
         }
         .haptic(.selection, trigger: current)
         .fullScreenCover(isPresented: $showRedevelop) {
@@ -484,27 +478,79 @@ struct CaptureViewer: View {
         .transition(.opacity)
     }
 
-    private var dismissDrag: some Gesture {
-        DragGesture(minimumDistance: 12)
+    /// One drag drives paging and dismissal. Only the neighbours need decoded images.
+    private func pages(index: Int, size: CGSize) -> some View {
+        let captures = model.captures
+        let range = max(0, index - 1)..<min(captures.count, index + 2)
+        return ZStack {
+            ForEach(Array(captures[range].enumerated()), id: \.element.id) { offset, item in
+                let selected = item.id == current
+                let step = range.lowerBound + offset - index
+                CapturePage(
+                    record: item,
+                    isCurrent: selected,
+                    editing: showRedevelop,
+                    turn: selected ? landscapeTurn : 0,
+                    reportShape: { wide in
+                        if wide { wideClips.insert(item.id) } else { wideClips.remove(item.id) }
+                    },
+                    zoomedID: $zoomedID,
+                    askDelete: { confirmDelete = true }
+                )
+                .frame(width: size.width, height: size.height)
+                .clipped()
+                .contentShape(Rectangle())
+                .allowsHitTesting(selected)
+                .accessibilityHidden(!selected)
+                .offset(x: CGFloat(step) * size.width + swipe.x)
+                .transition(.identity)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+        .contentShape(Rectangle())
+        .simultaneousGesture(pageDrag(size: size))
+        .accessibilityScrollAction { direction in
+            guard zoomedID != current, landscapeTurn == 0 else { return }
+            switch direction {
+            case .leading: settleSwipe(to: index + 1)
+            case .trailing: settleSwipe(to: index - 1)
+            default: break
+            }
+        }
+    }
+
+    private func pageDrag(size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .updating($tracking) { _, active, _ in active = true }
             .onChanged { value in
-                guard !zoomed, landscapeTurn == 0 else { return }
-                if closingDrag == nil {
-                    let dx = value.translation.width, dy = value.translation.height
-                    closingDrag = dy > 0 && dy > abs(dx) * 1.2
-                }
-                guard closingDrag == true else { return }
-                dragY = max(0, value.translation.height)
+                guard let index = model.captures.firstIndex(where: { $0.id == current }) else { return }
+                // Leave the player's transport bar free for scrubbing.
+                let transport = record?.kind == .video && value.startLocation.y > size.height - 155
+                swipe.update(translation: value.translation, width: size.width, index: index,
+                             count: model.captures.count,
+                             blocked: zoomedID == current || landscapeTurn != 0 || transport)
             }
             .onEnded { value in
-                defer { closingDrag = nil }
-                guard closingDrag == true else { return }
-                if value.translation.height > 110 || value.predictedEndTranslation.height > 420 {
+                guard zoomedID != current, landscapeTurn == 0,
+                      let index = model.captures.firstIndex(where: { $0.id == current })
+                else { settleSwipe(); return }
+                switch swipe.end(predicted: value.predictedEndTranslation, width: size.width,
+                                 index: index, count: model.captures.count) {
+                case .page(let next): settleSwipe(to: next)
+                case .stay: settleSwipe()
+                case .dismiss:
                     Haptics.impact(.light)
                     close()
-                } else {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) { dragY = 0 }
                 }
             }
+    }
+
+    private func settleSwipe(to index: Int? = nil) {
+        withAnimation(.snappy(duration: 0.26)) {
+            if let index, model.captures.indices.contains(index) { current = model.captures[index].id }
+            swipe = GallerySwipe()
+        }
     }
 
     /// Deletes the shown capture and moves to its neighbour, or closes when it was the last one.
@@ -515,7 +561,7 @@ struct CaptureViewer: View {
         let neighbour = all.indices.contains(index + 1) ? all[index + 1].id : (index > 0 ? all[index - 1].id : nil)
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             model.delete(record)
-            current = neighbour
+            if let neighbour { current = neighbour }
         }
         if neighbour == nil { close() }
     }
@@ -626,7 +672,7 @@ private struct CapturePage: View {
     let turn: Double
     /// Tells the viewer whether the clip is wider than tall as shown.
     let reportShape: (Bool) -> Void
-    @Binding var zoomed: Bool
+    @Binding var zoomedID: UUID?
     let askDelete: () -> Void
 
     @State private var image: UIImage?
@@ -675,15 +721,25 @@ private struct CapturePage: View {
                 let loaded = await Task.detached(priority: .userInitiated) {
                     ImageDecoding.image(at: url, maxPixels: ImageDecoding.viewerPixels)
                 }.value
+                guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: 0.2)) { image = loaded }
             }
         }
         .onChange(of: editing) { _, editing in if editing { player?.pause() } }
         .onChange(of: isCurrent) { _, shown in
-            if !shown { player?.pause() }
+            if !shown {
+                player?.pause()
+                localZoom = false
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            localZoom = false
+            if zoomedID == record.id { zoomedID = nil }
         }
         .onChange(of: localZoom) { _, value in
-            if isCurrent { zoomed = value }
+            if isCurrent && value { zoomedID = record.id }
+            else if zoomedID == record.id { zoomedID = nil }
         }
     }
 
@@ -716,6 +772,7 @@ struct ZoomableImage: View {
 
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
+    @GestureState private var pinching = false
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
 
@@ -727,6 +784,7 @@ struct ZoomableImage: View {
             .offset(offset)
             .gesture(
                 MagnifyGesture()
+                    .updating($pinching) { _, active, _ in active = true }
                     .onChanged { value in
                         scale = min(max(lastScale * value.magnification, 1), 5)
                         // Known as soon as the pinch begins, so a larger preview can start to be made.
@@ -746,8 +804,15 @@ struct ZoomableImage: View {
                             height: lastOffset.height + value.translation.height
                         )
                     }
-                    .onEnded { _ in lastOffset = offset }
+                    .onEnded { _ in lastOffset = offset },
+                including: isZoomed ? .all : .subviews
             )
+            .onChange(of: pinching) { _, active in
+                if !active && scale != lastScale { reset() }
+            }
+            .onChange(of: isZoomed) { _, zoomed in
+                if !zoomed && scale != 1 { reset() }
+            }
             .simultaneousGesture(
                 TapGesture(count: 2).onEnded {
                     withAnimation(.easeOut(duration: 0.2)) {
