@@ -228,9 +228,11 @@ static float3 editorRGB(float3 rgb, EditorParams e) {
     float c = length(lab.yz);
     if (e.variance != 0.0 && c > 0.002 && e.saturation > 0.0) {
         float h = atan2(lab.z, lab.y);
-        float weight = smoothstep(0.002f, 0.017f, c) * (1.0f - 0.95f * smoothstep(0.85f, 0.98f, cos(h - 0.70f)));
-        float k = 0.94f * e.variance * (1.55f - 0.55f * abs(e.variance)) * weight;
-        float phase = 6.0f * (h - 0.436332313f);
+        float vivid = smoothstep(0.10f, 0.18f, c);
+        float skin = (1.0f - vivid) * smoothstep(0.966f, 0.997f, cos(h - 0.70f));
+        float weight = smoothstep(0.002f, 0.017f, c) * (1.0f - 0.95f * skin);
+        float k = 0.84f * e.variance * (1.55f - 0.55f * abs(e.variance)) * weight;
+        float phase = 6.0f * (h - 0.436332313f + 0.13962634f * vivid);
         h += atan2(k * sin(phase), 1.0f - k * cos(phase)) / 3.0f;
         ab = c * e.saturation * float2(cos(h), sin(h));
     }

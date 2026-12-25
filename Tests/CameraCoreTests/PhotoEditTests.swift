@@ -79,6 +79,21 @@ final class PhotoEditTests: XCTestCase {
         XCTAssertEqual(shifted(155, 1, chroma: 0.001), 155, accuracy: 1e-8)
     }
 
+    func testVarianceChangesEachVividColourAfterGamutMapping() {
+        var low = EditorGrade()
+        low.variance = -1
+        var high = EditorGrade()
+        high.variance = 1
+        let patches: [SIMD3<Double>] = [
+            SIMD3(1, 0, 0), SIMD3(1, 0.5, 0), SIMD3(1, 1, 0), SIMD3(0, 1, 0),
+            SIMD3(0, 1, 1), SIMD3(0, 0, 1), SIMD3(0.6, 0, 1), SIMD3(1, 0, 1)
+        ]
+        for rgb in patches {
+            let diff = high.apply(rgb) - low.apply(rgb)
+            XCTAssertGreaterThan(max(abs(diff.x), abs(diff.y), abs(diff.z)), 5.0 / 255, String(describing: rgb))
+        }
+    }
+
     func testGamutAndMonochromeAfterLUT() throws {
         var look = LookAdjustments()
         look.editor.variance = -1

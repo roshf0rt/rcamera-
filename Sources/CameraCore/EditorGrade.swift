@@ -51,13 +51,17 @@ public struct EditorGrade: Equatable, Codable, Sendable {
         let c = hypot(lab.y, lab.z)
         guard variance != 0, c > 0.002 else { return SIMD3(l, lab.y * saturation, lab.z * saturation) }
         let h = atan2(lab.z, lab.y)
-        let protection = Self.smooth(0.002, 0.017, c) * (1 - 0.95 * Self.smooth(0.85, 0.98, cos(h - 0.70)))
+        // Fade skin protection for vivid reds and oranges. Vary the sector
+        // origin with chroma so a whole hue does not stay fixed at every intensity.
+        let vivid = Self.smooth(0.10, 0.18, c)
+        let skin = (1 - vivid) * Self.smooth(0.966, 0.997, cos(h - 0.70))
+        let protection = Self.smooth(0.002, 0.017, c) * (1 - 0.95 * skin)
         // In each 60° sector scale tan(phase / 2) by (1 + k) / (1 - k).
         // Unlike increasing the old sine amplitude, this keeps hues in order and
         // joins adjacent sectors smoothly. The atan2 form is finite at ±pi.
         let amount = min(1, max(-1, variance))
-        let k = 0.94 * amount * (1.55 - 0.55 * abs(amount)) * protection
-        let phase = 6 * (h - 0.436332313)
+        let k = 0.84 * amount * (1.55 - 0.55 * abs(amount)) * protection
+        let phase = 6 * (h - 0.436332313 + 0.13962634 * vivid)
         let angle = h + atan2(k * sin(phase), 1 - k * cos(phase)) / 3
         return SIMD3(l, c * saturation * cos(angle), c * saturation * sin(angle))
     }
