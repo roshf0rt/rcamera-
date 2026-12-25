@@ -423,8 +423,6 @@ struct RedevelopView: View {
         }
     }
 
-    @State private var lastGrain = 0.35
-    @State private var lastBloom = 0.5
     private var grainValue: Double {
         edit.texture.grainOverride ?? min(1, (preset?.grain ?? 0) * edit.texture.grainAmount)
     }
@@ -435,9 +433,9 @@ struct RedevelopView: View {
 
     private var textureEnabled: Bool {
         switch texture {
-        case .grain: grainValue > 0
+        case .grain: !edit.disabled.contains(.grain) && grainValue > 0
         case .halation: edit.texture.halationOn && haloValue > 0
-        case .bloom: edit.bloom > 0
+        case .bloom: !edit.disabled.contains(.bloom) && edit.bloom > 0
         }
     }
 
@@ -445,16 +443,26 @@ struct RedevelopView: View {
         let enabled = textureEnabled
         switch texture {
         case .grain:
-            if enabled { lastGrain = grainValue }
-            change { $0.texture.grainOverride = enabled ? 0 : lastGrain }
+            change {
+                if enabled { $0.disabled.insert(.grain) }
+                else {
+                    $0.disabled.remove(.grain)
+                    if grainValue == 0 { $0.texture.grainOverride = 0.35 }
+                }
+            }
         case .halation:
             change {
                 $0.texture.halationOn = !enabled
                 if !enabled && haloValue == 0 { $0.texture.halationOverride = 0.4 }
             }
         case .bloom:
-            if enabled { lastBloom = edit.bloom }
-            change { $0.bloom = enabled ? 0 : lastBloom }
+            change {
+                if enabled { $0.disabled.insert(.bloom) }
+                else {
+                    $0.disabled.remove(.bloom)
+                    if $0.bloom == 0 { $0.bloom = 0.5 }
+                }
+            }
         }
     }
 
@@ -470,7 +478,7 @@ struct RedevelopView: View {
             let amount = preset?.grain ?? 0
             slider("Grain Amount", Binding(get: {
                 edit.texture.grainOverride ?? min(1, amount * edit.texture.grainAmount)
-            }, set: { edit.texture.grainOverride = $0 }), range: 0...1, reset: amount, percent: true)
+            }, set: { edit.disabled.remove(.grain); edit.texture.grainOverride = $0 }), range: 0...1, reset: amount, percent: true)
             slider("Grain Size", Binding(get: { edit.texture.grainSize ?? size },
                                          set: { edit.texture.grainSize = $0 }), effect: .grainSize, range: PhotoTexture.sizeRange, reset: size)
         case .halation:
@@ -487,7 +495,10 @@ struct RedevelopView: View {
                    range: 0...1, reset: amount, percent: true)
                 .opacity(edit.texture.halationOn ? 1 : 0.5)
         case .bloom:
-            slider("Bloom", $edit.bloom, range: 0...1, percent: true)
+            slider("Bloom", Binding(get: { edit.bloom }, set: {
+                edit.disabled.remove(.bloom)
+                edit.bloom = $0
+            }), range: 0...1, percent: true)
         }
     }
 
@@ -495,7 +506,7 @@ struct RedevelopView: View {
         HStack {
             chips(CropTool.allCases, $cropTool)
             effectSwitch(.crop, "Crop")
-            Button { change { $0.crop.clockwise = ($0.crop.clockwise + 1) % 4 } } label: {
+            Button { change { $0.disabled.remove(.crop); $0.crop.clockwise = ($0.crop.clockwise + 1) % 4 } } label: {
                 Image(systemName: "rotate.right").frame(width: 38, height: 32)
             }.accessibilityLabel("Rotate clockwise")
             Button("Reset") { change { $0.crop = PhotoCrop(); $0.disabled.remove(.crop) } }.font(.subheadline)
@@ -503,14 +514,14 @@ struct RedevelopView: View {
         switch cropTool {
         case .format:
             Picker("Aspect", selection: Binding(get: { edit.crop.aspect },
-                                               set: { aspect in change { $0.crop.aspect = aspect } })) {
+                                               set: { aspect in change { $0.disabled.remove(.crop); $0.crop.aspect = aspect } })) {
                 Text("Original").tag(AspectOption?.none)
                 ForEach(AspectOption.allCases, id: \.self) { Text($0.label).tag(Optional($0)) }
             }.pickerStyle(.segmented)
-            slider("Zoom", $edit.crop.scale, range: 1...4, reset: 1)
+            slider("Zoom", $edit.crop.scale, range: 1...4, reset: 1).disabled(edit.disabled.contains(.crop))
         case .position:
-            slider("Horizontal", $edit.crop.x)
-            slider("Vertical", $edit.crop.y)
+            slider("Horizontal", $edit.crop.x).disabled(edit.disabled.contains(.crop))
+            slider("Vertical", $edit.crop.y).disabled(edit.disabled.contains(.crop))
         }
     }
 
@@ -543,10 +554,10 @@ struct RedevelopView: View {
             loaded = true
             return
         }
-        let current = model.preset(id: record.presetID) ?? editingPresets.first ?? AppModel.importedOriginalPreset
+        let current = model.preset(id: record.presetID) ?? model.preset(id: PresetCatalog.neutralID) ?? AppModel.importedOriginalPreset
         initial = PhotoEdit(record: record, preset: current)
+        initial.presetID = current.id
         edit = initial
-        edit.presetID = current.id
         loaded = true
         let url = model.url(.processed, for: record)
         let decoded = await Task.detached(priority: .userInitiated) {
@@ -559,7 +570,7 @@ struct RedevelopView: View {
     }
 
     private func renderPreview(_ key: RenderKey) async {
-        guard loaded, let source, let record, let preset else { return }
+        guard loaded, let source, let record, let preset = model.preset(id: key.edit.presetID) else { return }
         let snapshot = key.edit
         let orientation = record.orientation
         let scale: Float = key.zoom ? detailScale : 0.35

@@ -59,10 +59,10 @@ struct GradeParams {
     int waveStepX;        // every waveStepX-th pixel of every waveStepY-th row is counted
     int waveStepY;
     int waveTurn;         // DeviceOrientation.quarterTurns: the columns run across the picture as it is held
-    int histBins;
+    int histBins;         // histogram: red, green, blue and luma counts follow the waveform
     float variance;
     float sampleX;
-    float sampleY;         // histogram: red, green, blue and luma counts of this many bins follow the waveform's
+    float sampleY;
 };
 
 constant float3 kLuma = float3(0.299, 0.587, 0.114);
