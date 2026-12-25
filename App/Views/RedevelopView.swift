@@ -268,15 +268,12 @@ struct RedevelopView: View {
                 }
                 .foregroundStyle(heldTab == item ? .white : (tab == item ? Theme.accent : Color.white.opacity(0.72)))
                 .frame(maxWidth: .infinity).frame(height: 54).contentShape(Rectangle())
-                .gesture(
-                    LongPressGesture(minimumDuration: 0.22, maximumDistance: 24)
+                .onTapGesture { selectTab(item) }
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.5, maximumDistance: 24)
                         .sequenced(before: DragGesture(minimumDistance: 0))
-                        .exclusively(before: TapGesture())
                         .updating($heldTab) { value, state, _ in
-                            if case .first(.second(true, _)) = value { state = item }
-                        }
-                        .onEnded { value in
-                            if case .second = value { selectTab(item) }
+                            if case .second(true, _) = value { state = item }
                         }
                 )
                 .accessibilityAddTraits(.isButton)
@@ -303,6 +300,7 @@ struct RedevelopView: View {
                             .foregroundStyle(active ? Color.black : Color.white)
                             .padding(.horizontal, 12).frame(height: 31)
                             .background(active ? Color.white : Theme.chrome, in: Capsule())
+                            .contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }
             }
