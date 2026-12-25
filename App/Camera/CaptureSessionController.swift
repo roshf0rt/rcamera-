@@ -1447,7 +1447,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 }
 
 private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private var raw: Data?
+    // AVFoundation delivers the two photos serially. Encode the DNG alongside
+    // the processed companion and join before reporting the completed capture.
+    private var rawTask: Task<Data?, Never>?
     private var processed: Data?
     private var failure: Error?
     private let completion: (CaptureSessionController.PhotoOutcome) -> Void
@@ -1463,15 +1465,20 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
             return
         }
         if photo.isRawPhoto {
-            raw = photo.fileDataRepresentation()
+            rawTask = Task.detached(priority: .userInitiated) {
+                autoreleasepool { photo.fileDataRepresentation() }
+            }
         } else {
             processed = photo.fileDataRepresentation()
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        let outcome = CaptureSessionController.PhotoOutcome(raw: raw, processed: processed, error: error ?? failure)
-        completion(outcome)
+        let captureError = error ?? failure
+        Task { [rawTask, processed, completion] in
+            let raw = await rawTask?.value
+            completion(CaptureSessionController.PhotoOutcome(raw: raw, processed: processed, error: captureError))
+        }
     }
 }
 

@@ -104,11 +104,14 @@ struct EffectSwitch: View {
     let toggle: () -> Void
 
     var body: some View {
-        Toggle(label, isOn: Binding(get: { enabled }, set: { if $0 != enabled { toggle() } }))
-            .labelsHidden()
-            .tint(Theme.accent)
-            .scaleEffect(0.78)
-            .frame(width: 42, height: 32)
-            .accessibilityLabel(label)
+        Button(action: toggle) {
+            Image(systemName: enabled ? "eye" : "eye.slash")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(enabled ? Color.white : Theme.secondaryText)
+                .frame(width: 42, height: 32).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityValue(enabled ? "On" : "Off")
     }
 }

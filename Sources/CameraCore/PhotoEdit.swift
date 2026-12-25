@@ -41,6 +41,14 @@ public struct PhotoEdit: Equatable, Sendable {
         legacyShadows = record.shadowLift
     }
 
+    public mutating func toggleGroup(_ effects: Set<EditEffect>) {
+        if effects.isSubset(of: disabled) {
+            disabled.subtract(effects)
+        } else {
+            disabled.formUnion(effects)
+        }
+    }
+
     /// Only the resolved copy goes to a renderer. A momentary comparison never
     /// changes the stored switches, preset, undo stack, or original media.
     public func effective(bypassing group: Set<EditEffect> = []) -> PhotoEdit {

@@ -2,6 +2,23 @@
 import XCTest
 
 final class PhotoEditTests: XCTestCase {
+    func testGroupTogglePreservesValuesAndOtherGroups() {
+        var edit = PhotoEdit()
+        edit.exposure = 1.25
+        edit.disabled = [.variance]
+        let original = edit
+        edit.toggleGroup(EditEffect.light)
+        XCTAssertEqual(edit.effective().exposure, 0)
+        XCTAssertEqual(edit.exposure, 1.25)
+        XCTAssertTrue(edit.disabled.contains(.variance))
+        var preview = edit
+        preview.toggleGroup(EditEffect.light)
+        XCTAssertEqual(preview, original)
+        XCTAssertTrue(EditEffect.light.isSubset(of: edit.disabled))
+        edit.toggleGroup(EditEffect.light)
+        XCTAssertEqual(edit, original)
+    }
+
     func testNeutralEditorDoesNotChangeEarlierLooks() throws {
         let older = try JSONDecoder().decode(LookAdjustments.self, from: Data(#"{"saturation":1.25,"contrast":1.2}"#.utf8))
         XCTAssertEqual(older.saturation, 1.25)

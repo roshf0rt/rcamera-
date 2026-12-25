@@ -595,23 +595,33 @@ final class AppModel {
         let frame = settings.frame
 
         Task {
-            let place = saveLocation ? await location.currentPlaceName() : nil
+            let id = UUID()
+            let folder = captureStore.folder(for: id)
+            // Persist originals while the GPU develops the companion image.
+            let originals = Task.detached(priority: .userInitiated) {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try photo.raw?.write(to: folder.appendingPathComponent(CaptureFile.rawDNG.rawValue), options: .atomic)
+                try photo.processed?.write(to: folder.appendingPathComponent(CaptureFile.original.rawValue), options: .atomic)
+            }
+            let placeTask = Task { saveLocation ? await location.currentPlaceName() : nil }
             let look = await cameraLook(for: preset, slot: .photo)
             defer { processingCount -= 1 }
             let developed = await photoWorker.develop(photo, look: look, frame: frame, preset: preset)
             guard let developed else {
+                _ = await originals.result
+                try? FileManager.default.removeItem(at: folder)
                 alert = "The photo could not be processed."
                 return
             }
 
             let hasRAW = keepRAW && photo.raw != nil
             var record = CaptureRecord(
-                date: photo.date,
+                id: id, date: photo.date,
                 kind: .photo,
                 presetID: preset.id,
                 aspect: photo.aspect,
                 hasRAW: hasRAW,
-                placeName: place,
+                placeName: await placeTask.value,
                 rawExposureOffset: developed.rawExposureOffset,
                 mirrored: photo.mirror,
                 frame: frame,
@@ -623,11 +633,9 @@ final class AppModel {
             record.crop = photo.crop
             record.pendingRAWCalibration = hasRAW && photo.proRAW && photo.processed != nil
             do {
-                let folder = captureStore.folder(for: record.id)
-                let files: [(CaptureFile, Data?)] = [(.processed, developed.heic), (.thumbnail, developed.thumbnail),
-                                                     (.rawDNG, hasRAW ? photo.raw : nil), (.original, photo.processed)]
+                try await originals.value
+                let files: [(CaptureFile, Data?)] = [(.processed, developed.heic), (.thumbnail, developed.thumbnail)]
                 try await Task.detached(priority: .userInitiated) {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     for (file, data) in files {
                         try data?.write(to: folder.appendingPathComponent(file.rawValue), options: .atomic)
                     }
@@ -637,6 +645,7 @@ final class AppModel {
                 // The photo is developed and kept.
                 Haptics.notify(.success)
             } catch {
+                try? FileManager.default.removeItem(at: folder)
                 alert = error.localizedDescription
                 return
             }

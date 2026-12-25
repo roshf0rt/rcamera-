@@ -12,7 +12,12 @@ struct RedevelopView: View {
     @State private var previews = PreviewQueue()
     @State private var fps = 30.0
     @GestureState private var heldTab: Tab?
-    private var rendered: PhotoEdit { edit.effective(bypassing: heldTab?.effects ?? []) }
+    private var rendered: PhotoEdit {
+        guard let heldTab else { return edit.effective() }
+        var previewEdit = edit
+        previewEdit.toggleGroup(heldTab.effects)
+        return previewEdit.effective()
+    }
     @State private var edit = PhotoEdit()
     @State private var initial = PhotoEdit()
     @State private var history = EditHistory<PhotoEdit>()
@@ -78,7 +83,7 @@ struct RedevelopView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay(alignment: .top) {
                             if let heldTab {
-                                Text("Without " + heldTab.rawValue).font(.caption.bold())
+                                Text((heldTab.effects.isSubset(of: edit.disabled) ? "With " : "Without ") + heldTab.rawValue).font(.caption.bold())
                                     .padding(8).background(.black.opacity(0.75), in: Capsule())
                                     .padding(6).allowsHitTesting(false)
                             }
@@ -260,10 +265,11 @@ struct RedevelopView: View {
     private var tabBar: some View {
         HStack(spacing: 0) {
             ForEach(Tab.allCases.filter { $0 != .trim || isVideo }, id: \.self) { item in
+                let off = item.effects.isSubset(of: edit.disabled)
                 VStack(spacing: 5) {
-                    Image(systemName: heldTab == item ? "eye.slash" : item.symbol)
+                    Image(systemName: heldTab == item ? (off ? "eye" : "eye.slash") : item.symbol)
                         .font(.system(size: 19)).frame(height: 23)
-                    Text(item.rawValue).font(.system(size: 12, weight: .medium))
+                    Text(item.rawValue).font(.system(size: 12, weight: .medium)).strikethrough(off)
                         .lineLimit(1).minimumScaleFactor(0.72)
                 }
                 .foregroundStyle(heldTab == item ? .white : (tab == item ? Theme.accent : Color.white.opacity(0.72)))
@@ -277,7 +283,8 @@ struct RedevelopView: View {
                         }
                 )
                 .accessibilityAddTraits(.isButton)
-                .accessibilityHint("Hold to compare without this group")
+                .accessibilityValue(off ? "Off" : "On")
+                .accessibilityHint("Tap the selected tab to toggle. Hold to compare.")
                 .accessibilityAction { selectTab(item) }
                 .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
@@ -287,7 +294,11 @@ struct RedevelopView: View {
 
     private func selectTab(_ item: Tab) {
         if item == .color && color == .crossover && !hasPair { color = .variance }
-        tab = item
+        if tab == item {
+            change { $0.toggleGroup(item.effects) }
+        } else {
+            tab = item
+        }
     }
 
     private func chips<T: Hashable & RawRepresentable>(_ items: [T], _ selection: Binding<T>) -> some View where T.RawValue == String {
@@ -368,7 +379,19 @@ struct RedevelopView: View {
                         reset: Double = 0, percent: Bool = false) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Text(label)
+                if let effect {
+                    let off = edit.disabled.contains(effect)
+                    Button {
+                        change { $0.toggleGroup([effect]) }
+                    } label: {
+                        Text(label).strikethrough(off).opacity(off ? 0.55 : 1)
+                            .padding(.trailing, 16).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(off ? "Off" : "On")
+                } else {
+                    Text(label)
+                }
                 Spacer()
                 Text(percent ? String(format: "%.0f%%", value.wrappedValue * 100) : String(format: "%.2f", value.wrappedValue))
                     .monospacedDigit().foregroundStyle(Theme.accent)
@@ -377,7 +400,6 @@ struct RedevelopView: View {
                 ResettableSlider(value: value, range: range, reset: reset, onEditingChanged: trackGesture)
                     .disabled(effect.map { edit.disabled.contains($0) } ?? false)
                     .opacity(effect.map { edit.disabled.contains($0) ? 0.35 : 1.0 } ?? 1)
-                if let effect { effectSwitch(effect, label) }
             }
 
         }
