@@ -511,6 +511,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var userLocked = false
     /// Exposure held where they were when the recording started.
     private var recordingExposureLock = false
+    private var recordingActive = false
 
     /// What the video viewfinder shows: shutter, shutter angle and ISO as the camera runs them, and with
     /// AutoMotion on, how they stand against the 180° rule.
@@ -633,7 +634,10 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         guard current.duration.isFinite, current.duration > 0, current.iso.isFinite, current.iso > 0 else { return }
         var status: MotionExposure.Status?
         if motionEnabled {
-            if !userLocked, !recordingExposureLock, device.isExposureModeSupported(.custom) {
+            if recordingActive, !userLocked, !recordingExposureLock, (meterSign ?? 0) == 0, meterProbe == nil {
+                // Never flash a 0.6 EV calibration probe into a take.
+                status = cappedStep(device: device, current: current)
+            } else if !userLocked, !recordingExposureLock, device.isExposureModeSupported(.custom) {
                 status = motionStep(device: device, current: current)
             } else {
                 status = lastCineState?.status
@@ -826,7 +830,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             policy: motionPolicy,
             bias: bias,
             velocity: motionMode == .motion ? motionVelocity : 0,
-            interval: min(Date().timeIntervalSince(lastMotionStep), 0.25)
+            interval: min(Date().timeIntervalSince(lastMotionStep), 1.25 / Double(min(60, max(1, videoFPS))))
         )
         lastMotionStep = Date()
         motionMode = decision.mode
@@ -893,18 +897,23 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     func setRecordingLock(exposure: Bool) {
         sessionQueue.async {
-            let hadExposure = self.recordingExposureLock
-            self.recordingExposureLock = exposure
-            if hadExposure, !exposure { self.resetGlide() }
-            guard let device = self.videoInput?.device, (try? device.lockForConfiguration()) != nil else { return }
-            defer { device.unlockForConfiguration() }
-            // AutoMotion on its own shutter and ISO is held just by stopping the loop.
-            let loopRuns = self.motionEnabled && self.motionMode == .motion
-            if exposure, !hadExposure, !loopRuns, device.isExposureModeSupported(.locked) {
-                device.exposureMode = .locked
-            } else if !exposure, hadExposure, !self.userLocked, !loopRuns, device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
+            self.recordingActive = false
+            self.applyRecordingLock(exposure: exposure)
+        }
+    }
+
+    private func applyRecordingLock(exposure: Bool) {
+        let hadExposure = self.recordingExposureLock
+        self.recordingExposureLock = exposure
+        if hadExposure, !exposure { self.resetGlide() }
+        guard let device = self.videoInput?.device, (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        // AutoMotion on its own shutter and ISO is held just by stopping the loop.
+        let loopRuns = self.motionEnabled && self.motionMode == .motion
+        if exposure, !hadExposure, !loopRuns, device.isExposureModeSupported(.locked) {
+            device.exposureMode = .locked
+        } else if !exposure, hadExposure, !self.userLocked, !loopRuns, device.isExposureModeSupported(.continuousAutoExposure) {
+            device.exposureMode = .continuousAutoExposure
         }
     }
 
@@ -1434,12 +1443,41 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     // MARK: Video
 
-    func startRecording(url: URL, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, onStart: @escaping @Sendable () -> Void, onFail: @escaping @Sendable (Error) -> Void) {
-        // The audio queue owns the microphone session and its cached writer settings.
-        audioQueue.async {
-            let settings = self.audioSession.isRunning ? self.audioSettings : nil
-            self.hub.startRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, bitrate: bitrate, audioSettings: settings, onStart: onStart, onFail: onFail)
+    func startRecording(url: URL, lockExposure: Bool, fps: Int, quarterTurns: Int = 0, keepsLog: Bool = false, bitrate: VideoBitrate = .automatic, onStart: @escaping @Sendable () -> Void, onFail: @escaping @Sendable (Error) -> Void) {
+        sessionQueue.async {
+            self.recordingActive = true
+            // A probe that started just before the tap must settle before the
+            // first timestamp. Normal starts proceed immediately.
+            self.prepareRecording(exposure: lockExposure, retries: 8) {
+                self.audioQueue.async {
+                    let settings = self.audioSession.isRunning ? self.audioSettings : nil
+                    self.hub.startRecording(url: url, fps: fps, quarterTurns: quarterTurns, keepsLog: keepsLog, bitrate: bitrate, audioSettings: settings, onStart: onStart, onFail: onFail)
+                }
+            }
         }
+    }
+
+    private func prepareRecording(exposure: Bool, retries: Int, ready: @escaping @Sendable () -> Void) {
+        guard recordingActive else { return }
+        if motionEnabled, !userLocked, retries > 0, (meterProbe != nil || (retries < 8 && stableMeterTicks < 3 && meterSign != 0 && motionMode == .native)) {
+            sessionQueue.asyncAfter(deadline: .now() + .milliseconds(max(16, 1000 / max(videoFPS, 1)))) {
+                self.prepareRecording(exposure: exposure, retries: retries - 1, ready: ready)
+            }
+            return
+        }
+        if meterProbe != nil {
+            resetMotion()
+            if let device = videoInput?.device, !userLocked, device.isExposureModeSupported(.continuousAutoExposure),
+               (try? device.lockForConfiguration()) != nil {
+                device.exposureMode = .continuousAutoExposure
+                device.unlockForConfiguration()
+            }
+        }
+        applyRecordingLock(exposure: exposure)
+        if let device = videoInput?.device {
+            Diagnostics.log("video.start fps=\(videoFPS) motion=\(motionEnabled) shutter=\(CineExposure.shutterText(device.exposureDuration.seconds)) iso=\(device.iso) lock=\(exposure)")
+        }
+        ready()
     }
 
     func stopRecording(completion: @escaping @Sendable (URL?, Error?) -> Void) {

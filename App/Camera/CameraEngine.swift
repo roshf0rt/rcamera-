@@ -702,12 +702,11 @@ final class CameraEngine {
 
     private func beginRecording() {
         Diagnostics.log("camera.beginRecording")
-        controller.setRecordingLock(exposure: settings.lockExposureWhileRecording)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rec-\(UUID().uuidString).mov")
         recordingKeepsLog = appleLogActive && !settings.instantGrade
         recordingIsLog2 = recordingKeepsLog && appleLog2Active
         let bitrate = settings.videoBitrate
-        controller.startRecording(url: url, fps: activeVideoFormat.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog, bitrate: bitrate) { [weak self] in
+        controller.startRecording(url: url, lockExposure: settings.lockExposureWhileRecording, fps: activeVideoFormat.fps, quarterTurns: deviceOrientation.quarterTurns, keepsLog: recordingKeepsLog, bitrate: bitrate) { [weak self] in
             Task { @MainActor in self?.recordingDidStart() }
         } onFail: { [weak self] error in
             Task { @MainActor in self?.recordingDidFail(error) }

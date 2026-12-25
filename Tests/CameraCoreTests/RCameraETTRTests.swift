@@ -83,6 +83,25 @@ final class RWaterExposureIntegrationTests: XCTestCase {
 }
 
 final class MotionRecoveryTests: XCTestCase {
+    func testThirtyFPSReturnsFromFiftiethToSixtieth() throws {
+        let limits = CineExposure.Limits(minISO: 50, maxISO: 6400, minDuration: 1.0 / 20000, maxDuration: 1.0 / 3)
+        for iso in [200.0, 6400.0] {
+            var current = CineExposure.Setting(iso: iso, duration: 1.0 / 50)
+            var velocity = 0.0
+            for _ in 0..<120 {
+                let error = log2(current.iso * current.duration / (iso / 50))
+                let step = MotionExposure.step(mode: .motion, current: current, offset: error,
+                    fps: 30, limits: limits, policy: .holdShutter, velocity: velocity, interval: 1.0 / 30)
+                let next = try XCTUnwrap(step.setting)
+                XCTAssertLessThanOrEqual(abs(log2(next.iso * next.duration / (current.iso * current.duration))), 0.050001)
+                current = next
+                velocity = step.velocity
+            }
+            XCTAssertEqual(CineExposure.shutterAngle(duration: current.duration, fps: 30), 180)
+            XCTAssertEqual(current.iso, min(iso * 1.2, limits.maxISO), accuracy: 0.01)
+        }
+    }
+
     func testNativeHandoffPreservesExposureEvenWithDelayedOffset() throws {
         let limits = CineExposure.Limits(minISO: 54, maxISO: 5184, minDuration: 1.0 / 20000, maxDuration: 1.0 / 3)
         let current = CineExposure.Setting(iso: 54, duration: 1.0 / 188)

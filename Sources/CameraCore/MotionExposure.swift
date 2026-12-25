@@ -222,7 +222,15 @@ public enum MotionExposure {
             // a delayed offset must never produce a multi-stop jump on the first frame.
             exposure = current.iso * current.duration
         case .motion:
-            let quiet = abs(error) <= glideQuiet ? 0 : error - glideQuiet * (error > 0 ? 1 : -1)
+            // Prefer a small underexposure to dragging the shutter at maximum ISO.
+            // At 30 fps 1/50 -> 1/60 costs 0.263 EV. Fade out the preference
+            // in real darkness. Keep the existing glide limits on both sides.
+            let over = log2(current.iso * current.duration / (limits.maxISO * reference))
+            let demand = over - error
+            let preference = min(max(demand, 0), 0.28) * min(max((0.85 - demand) / 0.57, 0), 1)
+            let adjusted = error + preference
+            let deadband = over > 0 && demand <= 0.28 ? 0.0 : glideQuiet
+            let quiet = abs(adjusted) <= deadband ? 0 : adjusted - deadband * (adjusted > 0 ? 1 : -1)
             let wanted = min(max(-quiet * glideGain, -glideSpeed), glideSpeed)
             let change = glideAccel * dt
             speed = velocity + min(max(wanted - velocity, -change), change)

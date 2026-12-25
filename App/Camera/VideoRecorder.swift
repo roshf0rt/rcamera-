@@ -17,7 +17,7 @@ enum RecorderError: LocalizedError {
 }
 
 /// Writes already-processed frames and microphone audio into a .mov file.
-/// All calls must come from the capture queue.
+/// All calls must come from the serial writer queue.
 final class VideoRecorder {
     let url: URL
 

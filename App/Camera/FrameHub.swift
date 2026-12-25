@@ -35,6 +35,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     let displayLayer = AVSampleBufferDisplayLayer()
 
     private let queue: DispatchQueue
+    // Keep writer startup off the viewfinder queue. Bound retained camera
+    // buffers and preserve capture order, including audio and finalization.
+    private let writerQueue = DispatchQueue(label: "rcamera.writer", qos: .userInitiated)
+    private let writerSlots = DispatchSemaphore(value: 4)
     private lazy var grader = MetalGrader.shared
     /// Used only if Metal is unavailable: crops without the look.
     private let fallbackContext = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .cacheIntermediates: false])
@@ -245,6 +249,12 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     func stopRecording(completion: @escaping (URL?, Error?) -> Void) {
+        queue.async {
+            self.writerQueue.async { self.finishRecording(completion: completion) }
+        }
+    }
+
+    private func finishRecording(completion: @escaping (URL?, Error?) -> Void) {
         lock.lock()
         let recorder = recorder
         let hadPending = pending != nil
@@ -259,7 +269,7 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
             return
         }
         // Appends happen on this queue, so finishing here cannot race with them.
-        queue.async { recorder.finish(completion) }
+        recorder.finish(completion)
     }
 
     // MARK: Sample buffers
@@ -267,9 +277,13 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output is AVCaptureAudioDataOutput {
             lock.lock()
-            let recorder = recorder
+            let active = recorder != nil || pending != nil
             lock.unlock()
-            recorder?.appendAudio(sampleBuffer)
+            if active {
+                writerQueue.async {
+                    self.recorder?.appendAudio(sampleBuffer)
+                }
+            }
             return
         }
         guard let source = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -431,6 +445,18 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     }
 
     private func record(_ buffer: CVPixelBuffer, at time: CMTime, width: Int, height: Int) {
+        lock.lock()
+        let active = recorder != nil || pending != nil
+        lock.unlock()
+        guard active else { return }
+        writerSlots.wait()
+        writerQueue.async {
+            defer { self.writerSlots.signal() }
+            self.appendFrame(buffer, at: time, width: width, height: height)
+        }
+    }
+
+    private func appendFrame(_ buffer: CVPixelBuffer, at time: CMTime, width: Int, height: Int) {
         lock.lock()
         var recorder = recorder
         let pending = pending
