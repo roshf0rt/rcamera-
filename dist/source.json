@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 199",
-      "localizedDescription": "RCamera 0.2.9, сборка 199. Обновлена работа Color Variance с насыщенными оттенками по всему цветовому кругу. Сохранена защита нейтральных и приглушённых телесных тонов. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.9",
-      "versionDate": "2026-12-25T06:11:26Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/a2e97c7c63e3871a6010b0b281d9f6482108a158/dist/RCamera-latest.ipa",
-      "size": 19416882,
+      "subtitle": "Фото и видео с LUT · сборка 201",
+      "localizedDescription": "RCamera 0.2.10, сборка 201. Ускорено переключение камер и распараллелена обработка ProRAW. AutoMotion отдаёт приоритет 180° вблизи предела ISO. Запуск кодера вынесен из очереди предпросмотра, тестовые изменения экспозиции отключены на время записи. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.10",
+      "versionDate": "2026-12-25T07:30:42Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/360c208efc40c29b50b92e7b3b2e2f3be5c30bf3/dist/RCamera-latest.ipa",
+      "size": 19425205,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "199"
+      "buildVersion": "201"
     }
   ],
   "news": []
