@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 191",
-      "localizedDescription": "RCamera 0.2.3, сборка 191. Редактор видео SDR, Apple Log и Log 2 с обрезкой и экспортом. Добавлен Neutral без LUT, убраны Base SDR и Base HDR. Обновлены Color Variance, Bloom, управление эффектами и съёмка ProRAW и Bayer RAW. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.3",
-      "versionDate": "2026-12-24T06:38:02Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/f80a60eff9945460c4a0e873b0382c6941395cd7/dist/RCamera-latest.ipa",
-      "size": 19243825,
+      "subtitle": "Фото и видео с LUT · сборка 193",
+      "localizedDescription": "RCamera 0.2.4, сборка 193. Обработка видео во время воспроизведения и на паузе, импорт из Фото, обрезка по кадрам и экспорт со звуком или без. Живая экспозиция, обновлённый Color Variance, переключатели эффектов и сравнение по удержанию вкладки. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.4",
+      "versionDate": "2026-12-25T04:43:10Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/0c3312d5521312197845452534904245668e2f5f/dist/RCamera-latest.ipa",
+      "size": 19369484,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "191"
+      "buildVersion": "193"
     }
   ],
   "news": []
