@@ -10,8 +10,9 @@ struct RedevelopView: View {
 
     @State private var duration = 0.0
     @State private var previews = PreviewQueue()
-    @State private var lastGrain = 0.35
-    @State private var lastBloom = 0.5
+    @State private var fps = 30.0
+    @GestureState private var heldTab: Tab?
+    private var rendered: PhotoEdit { edit.effective(bypassing: heldTab?.effects ?? []) }
     @State private var edit = PhotoEdit()
     @State private var initial = PhotoEdit()
     @State private var history = EditHistory<PhotoEdit>()
@@ -60,35 +61,53 @@ struct RedevelopView: View {
         var edit: PhotoEdit
         var ready: Bool
         var zoom: Bool
+        var dragging: Bool
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
-            if isVideo, let record {
-                if loaded {
-                    VideoEditPreview(record: record, edit: edit, duration: $duration)
-                } else { ProgressView().frame(maxHeight: .infinity) }
-            } else {
-                previewArea
+        GeometryReader { geo in
+            let angle = model.orientation.current.iconRotation
+            let wide = angle != 0
+            let w = wide ? geo.size.height : geo.size.width
+            let h = wide ? geo.size.width : geo.size.height
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            VStack(spacing: 0) {
+                topBar
+                layout {
+                    media
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .overlay(alignment: .top) {
+                            if let heldTab {
+                                Text("Without " + heldTab.rawValue).font(.caption.bold())
+                                    .padding(8).background(.black.opacity(0.75), in: Capsule())
+                                    .padding(6).allowsHitTesting(false)
+                            }
+                        }
+                    VStack(spacing: 0) {
+                        panel
+                            .frame(height: 164, alignment: .top)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 6)
+                        tabBar
+                    }
+                    .frame(width: wide ? min(w * 0.48, 362) : w)
+                }
             }
-            panel
-                .frame(height: 154, alignment: .top)
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-            tabBar
+            .frame(width: w, height: h)
+            .rotationEffect(.degrees(angle))
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
         .background(Color(white: 0.065).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .disabled(isSaving)
         .interactiveDismissDisabled(edit != initial || isSaving)
         .task { await load() }
-        .onChange(of: RenderKey(edit: edit, ready: source != nil, zoom: zoomed), initial: true) { _, _ in
-            if source != nil { previews.submit { await renderPreview() } }
+        .onChange(of: RenderKey(edit: rendered, ready: source != nil, zoom: zoomed, dragging: gestureStart != nil), initial: true) { _, key in
+            if key.ready { previews.submit { await renderPreview(key) } }
         }
         .onDisappear { previews.cancel() }
         .task(id: tab == .looks && source != nil) { await prepareThumbnails() }
-        .task(id: ReferenceKey(crop: edit.crop, ready: source != nil)) {
+        .task(id: ReferenceKey(crop: rendered.crop, ready: source != nil)) {
             reference = nil
             try? await Task.sleep(for: .milliseconds(120))
             if !Task.isCancelled { await loadReference() }
@@ -103,11 +122,21 @@ struct RedevelopView: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") { saveLook() }
         } message: {
-            Text("Includes the look, light, colour and texture. Exposure and crop stay with this photo.")
+            Text("Includes the look, light, colour and texture. Exposure, trim and framing stay with the original.")
         }
         .alert(isVideo ? "Video editor" : "Photo editor", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
+    }
+
+    @ViewBuilder private var media: some View {
+        if isVideo, let record {
+            if loaded {
+                VideoEditPreview(record: record, edit: rendered, duration: $duration, fps: $fps)
+            } else { ProgressView() }
+        } else {
+            previewArea
+        }
     }
 
     private var topBar: some View {
@@ -131,7 +160,7 @@ struct RedevelopView: View {
                         Label("Share RAW", systemImage: "square.and.arrow.up")
                     }
                 }
-            } label: { icon("ellipsis") }.accessibilityLabel("Photo options")
+            } label: { icon("ellipsis") }.accessibilityLabel("Edit options")
             Button { Task { await save() } } label: {
                 Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.black).frame(width: 42, height: 42).background(Circle().fill(Theme.accent))
@@ -152,7 +181,7 @@ struct RedevelopView: View {
     private var previewArea: some View {
         ZStack {
             Color.black
-            if let shown = comparing ? (reference ?? original) : (edit == initial ? original ?? preview : preview ?? original) {
+            if let shown = comparing ? (reference ?? original) : (edit == initial && heldTab == nil ? original ?? preview : preview ?? original) {
                 ZoomableImage(image: shown, isZoomed: $zoomed)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.25).sequenced(before: DragGesture(minimumDistance: 0))
@@ -187,14 +216,14 @@ struct RedevelopView: View {
             var curve = Path()
             for step in 0...64 {
                 let x = Double(step) / 64
-                let y = edit.grade.lightness(x)
+                let y = rendered.grade.lightness(x)
                 let point = CGPoint(x: CGFloat(x) * size.width, y: CGFloat(1 - y) * size.height)
                 if step == 0 { curve.move(to: point) } else { curve.addLine(to: point) }
             }
             context.stroke(curve, with: .color(Theme.accent), lineWidth: 1.5)
-            let pivot = edit.grade.pivot
+            let pivot = rendered.grade.pivot
             let px = CGFloat(pivot) * size.width
-            let py = CGFloat(1 - edit.grade.lightness(pivot)) * size.height
+            let py = CGFloat(1 - rendered.grade.lightness(pivot)) * size.height
             let dot = CGRect(x: px - 3, y: py - 3, width: 6, height: 6)
             context.fill(Path(ellipseIn: dot), with: .color(.white))
         }
@@ -202,6 +231,16 @@ struct RedevelopView: View {
 
     enum Tab: String, CaseIterable {
         case light = "Light", color = "Color", texture = "Texture", crop = "Crop", looks = "Looks", trim = "Trim"
+        var effects: Set<EditEffect> {
+            switch self {
+            case .light: EditEffect.light
+            case .color: EditEffect.color
+            case .texture: EditEffect.texture
+            case .crop: [.crop]
+            case .looks: [.look]
+            case .trim: [.trim]
+            }
+        }
         var symbol: String {
             switch self {
             case .light: "chart.xyaxis.line"
@@ -221,22 +260,37 @@ struct RedevelopView: View {
     private var tabBar: some View {
         HStack(spacing: 0) {
             ForEach(Tab.allCases.filter { $0 != .trim || isVideo }, id: \.self) { item in
-                Button {
-                    if item == .color && color == .crossover && !hasPair { color = .variance }
-                    tab = item
-                } label: {
-                    VStack(spacing: 5) {
-                        Image(systemName: item.symbol).font(.system(size: 20)).frame(height: 23)
-                        Text(item.rawValue).font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(tab == item ? Theme.accent : .white.opacity(0.72))
-                    .frame(maxWidth: .infinity).frame(height: 54).contentShape(Rectangle())
+                VStack(spacing: 5) {
+                    Image(systemName: heldTab == item ? "eye.slash" : item.symbol)
+                        .font(.system(size: 19)).frame(height: 23)
+                    Text(item.rawValue).font(.system(size: 12, weight: .medium))
+                        .lineLimit(1).minimumScaleFactor(0.72)
                 }
-                .buttonStyle(.plain)
+                .foregroundStyle(heldTab == item ? .white : (tab == item ? Theme.accent : Color.white.opacity(0.72)))
+                .frame(maxWidth: .infinity).frame(height: 54).contentShape(Rectangle())
+                .gesture(
+                    LongPressGesture(minimumDuration: 0.22, maximumDistance: 24)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .exclusively(before: TapGesture())
+                        .updating($heldTab) { value, state, _ in
+                            if case .first(.second(true, _)) = value { state = item }
+                        }
+                        .onEnded { value in
+                            if case .second = value { selectTab(item) }
+                        }
+                )
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Hold to compare without this group")
+                .accessibilityAction { selectTab(item) }
                 .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
         }
         .padding(.horizontal, 8).haptic(.selection, trigger: tab)
+    }
+
+    private func selectTab(_ item: Tab) {
+        if item == .color && color == .crossover && !hasPair { color = .variance }
+        tab = item
     }
 
     private func chips<T: Hashable & RawRepresentable>(_ items: [T], _ selection: Binding<T>) -> some View where T.RawValue == String {
@@ -269,19 +323,40 @@ struct RedevelopView: View {
     }
 
     @ViewBuilder private var trimControls: some View {
-        let minimum = min(1.0, 0.1 / max(0.1, duration))
-        HStack {
-            Text(String(format: "%.2f s of %.2f s", duration * (edit.trim.end - edit.trim.start), duration))
-                .font(.subheadline.monospacedDigit())
-            Spacer()
-            Button("Reset") { change { $0.trim = VideoTrim() } }
-        }.frame(height: 32)
-        slider("In · seconds", Binding(get: { edit.trim.start * duration }, set: {
-            edit.trim.start = max(0, min(edit.trim.end - minimum, $0 / max(duration, 0.001)))
-        }), range: 0...max(duration, 0.001))
-        slider("Out · seconds", Binding(get: { edit.trim.end * duration }, set: {
-            edit.trim.end = min(1, max(edit.trim.start + minimum, $0 / max(duration, 0.001)))
-        }), range: 0...max(duration, 0.001), reset: duration)
+        if let record {
+            HStack(spacing: 8) {
+                effectSwitch(.trim, "Trim")
+                Text(String(format: "%.2f s", duration * (edit.trim.end - edit.trim.start)))
+                    .font(.subheadline.monospacedDigit())
+                Spacer()
+                Text("Sound").font(.caption)
+                effectSwitch(.audio, "Sound")
+                Button("Reset") { change { $0.trim = VideoTrim(); $0.disabled.remove(.trim) } }
+            }.frame(height: 32)
+            ClipTimeline(url: model.url(.video, for: record), duration: duration, fps: fps,
+                         trim: $edit.trim, onGesture: trackGesture)
+                .disabled(edit.disabled.contains(.trim) || duration <= 0)
+                .opacity(edit.disabled.contains(.trim) ? 0.4 : 1)
+        }
+    }
+
+    private func trackGesture(_ active: Bool) {
+        if active {
+            if gestureStart == nil { gestureStart = edit }
+        } else if let start = gestureStart {
+            history.record(from: start, to: edit)
+            gestureStart = nil
+        }
+    }
+
+    private func effectSwitch(_ effect: EditEffect, _ label: String) -> some View {
+        let enabled = !edit.disabled.contains(effect)
+        return EffectSwitch(label: label, enabled: enabled) {
+            change { next in
+                if enabled { next.disabled.insert(effect) }
+                else { next.disabled.remove(effect) }
+            }
+        }
     }
 
     private func change(_ update: (inout PhotoEdit) -> Void) {
@@ -291,7 +366,7 @@ struct RedevelopView: View {
         edit = next
     }
 
-    private func slider(_ label: String, _ value: Binding<Double>, range: ClosedRange<Double> = -1...1,
+    private func slider(_ label: String, _ value: Binding<Double>, effect: EditEffect? = nil, range: ClosedRange<Double> = -1...1,
                         reset: Double = 0, percent: Bool = false) -> some View {
         VStack(spacing: 0) {
             HStack {
@@ -300,15 +375,13 @@ struct RedevelopView: View {
                 Text(percent ? String(format: "%.0f%%", value.wrappedValue * 100) : String(format: "%.2f", value.wrappedValue))
                     .monospacedDigit().foregroundStyle(Theme.accent)
             }.font(.system(size: 14, weight: .medium))
-            ResettableSlider(value: Binding(get: { value.wrappedValue }, set: { next in
-                if gestureStart == nil { gestureStart = edit }
-                value.wrappedValue = next
-            }), range: range, reset: reset) { active in
-                if !active, let start = gestureStart {
-                    history.record(from: start, to: edit)
-                    gestureStart = nil
-                }
+            HStack(spacing: 8) {
+                ResettableSlider(value: value, range: range, reset: reset, onEditingChanged: trackGesture)
+                    .disabled(effect.map { edit.disabled.contains($0) } ?? false)
+                    .opacity(effect.map { edit.disabled.contains($0) ? 0.35 : 1.0 } ?? 1)
+                if let effect { effectSwitch(effect, label) }
             }
+
         }
     }
 
@@ -316,14 +389,14 @@ struct RedevelopView: View {
         chips(Light.allCases, $light)
         switch light {
         case .exposure:
-            slider("Exposure · EV", $edit.exposure, range: EVScale.range)
-            slider("Black Point", $edit.grade.blackPoint)
+            slider("Exposure · EV", $edit.exposure, effect: .exposure, range: EVScale.range)
+            slider("Black Point", $edit.grade.blackPoint, effect: .blackPoint)
         case .contrast:
-            slider("S-Curve Contrast", $edit.grade.contrast)
-            slider("Pivot", $edit.grade.pivot, range: 0.05...0.95, reset: 0.5)
+            slider("S-Curve Contrast", $edit.grade.contrast, effect: .contrast)
+            slider("Pivot", $edit.grade.pivot, effect: .pivot, range: 0.05...0.95, reset: 0.5)
         case .zones:
-            slider("Highlights", $edit.grade.highlights)
-            slider("Shadows", $edit.grade.shadows)
+            slider("Highlights", $edit.grade.highlights, effect: .highlights)
+            slider("Shadows", $edit.grade.shadows, effect: .shadows)
         }
     }
 
@@ -331,19 +404,27 @@ struct RedevelopView: View {
         chips(ColorTool.allCases.filter { $0 != .crossover || hasPair }, $color)
         switch color {
         case .variance:
-            slider("Color Variance", $edit.grade.variance, percent: true)
-                .disabled(edit.grade.monochrome || edit.grade.saturation == 0)
-            HStack { Text("Unify hues"); Spacer(); Text("Separate hues") }
-                .font(.caption).foregroundStyle(Theme.secondaryText)
+            slider("Color Variance", $edit.grade.variance, effect: .variance, percent: true)
+                .disabled(rendered.grade.monochrome || rendered.grade.saturation == 0)
+            if rendered.grade.monochrome || rendered.grade.saturation == 0 {
+                Text("Restore colour to adjust hues.").font(.caption)
+            } else if ["preset-2", "video-chromadark", "video-monobw"].contains(edit.presetID) && rendered.strength >= 1 {
+                Text("Lower LUT Strength to restore colour.").font(.caption)
+            } else {
+                HStack { Text("Unify hues"); Spacer(); Text("Separate hues") }
+                    .font(.caption).foregroundStyle(Theme.secondaryText)
+            }
         case .saturation:
-            slider("Saturation", $edit.grade.saturation, range: 0...2, reset: 1, percent: true)
-                .disabled(edit.grade.monochrome)
+            slider("Saturation", $edit.grade.saturation, effect: .saturation, range: 0...2, reset: 1, percent: true)
+                .disabled(rendered.grade.monochrome)
             Toggle("B&W", isOn: Binding(get: { edit.grade.monochrome }, set: { on in change { $0.grade.monochrome = on } }))
         case .crossover:
-            slider("Crossover", $edit.crossover)
+            slider("Crossover", $edit.crossover, effect: .crossover)
         }
     }
 
+    @State private var lastGrain = 0.35
+    @State private var lastBloom = 0.5
     private var grainValue: Double {
         edit.texture.grainOverride ?? min(1, (preset?.grain ?? 0) * edit.texture.grainAmount)
     }
@@ -381,11 +462,7 @@ struct RedevelopView: View {
         HStack {
             chips(Texture.allCases, $texture)
             let enabled = textureEnabled
-            Button { toggleTexture() } label: {
-                Image(systemName: "power").font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(enabled ? Theme.accent : Theme.secondaryText)
-                    .frame(width: 42, height: 32).background(Theme.chrome, in: Capsule())
-            }.accessibilityLabel("\(texture.rawValue) \(enabled ? "on" : "off")")
+            EffectSwitch(label: texture.rawValue, enabled: enabled) { toggleTexture() }
         }
         switch texture {
         case .grain:
@@ -395,7 +472,7 @@ struct RedevelopView: View {
                 edit.texture.grainOverride ?? min(1, amount * edit.texture.grainAmount)
             }, set: { edit.texture.grainOverride = $0 }), range: 0...1, reset: amount, percent: true)
             slider("Grain Size", Binding(get: { edit.texture.grainSize ?? size },
-                                         set: { edit.texture.grainSize = $0 }), range: PhotoTexture.sizeRange, reset: size)
+                                         set: { edit.texture.grainSize = $0 }), effect: .grainSize, range: PhotoTexture.sizeRange, reset: size)
         case .halation:
             HStack(spacing: 10) {
                 Picker("Kind", selection: Binding(get: { edit.texture.halation },
@@ -417,10 +494,11 @@ struct RedevelopView: View {
     @ViewBuilder private var cropControls: some View {
         HStack {
             chips(CropTool.allCases, $cropTool)
+            effectSwitch(.crop, "Crop")
             Button { change { $0.crop.clockwise = ($0.crop.clockwise + 1) % 4 } } label: {
                 Image(systemName: "rotate.right").frame(width: 38, height: 32)
             }.accessibilityLabel("Rotate clockwise")
-            Button("Reset") { change { $0.crop = PhotoCrop() } }.font(.subheadline)
+            Button("Reset") { change { $0.crop = PhotoCrop(); $0.disabled.remove(.crop) } }.font(.subheadline)
         }
         switch cropTool {
         case .format:
@@ -453,7 +531,7 @@ struct RedevelopView: View {
             .onAppear { proxy.scrollTo(edit.presetID, anchor: .center) }
             .onChange(of: edit.presetID) { _, id in proxy.scrollTo(id, anchor: .center) }
         }.frame(height: 88)
-        slider("LUT Strength", $edit.strength, range: 0...1, reset: 1, percent: true)
+        slider("LUT Strength", $edit.strength, effect: .look, range: 0...1, reset: 1, percent: true)
             .disabled(preset?.hasCrossover != true && !model.hasAnyLUT(edit.presetID))
     }
 
@@ -480,13 +558,14 @@ struct RedevelopView: View {
         if source == nil { failure = "The original image could not be opened." }
     }
 
-    private func renderPreview() async {
+    private func renderPreview(_ key: RenderKey) async {
         guard loaded, let source, let record, let preset else { return }
-        let snapshot = edit
+        let snapshot = key.edit
         let orientation = record.orientation
-        let scale: Float = zoomed ? detailScale : 0.35
-        if base == nil || baseEV != snapshot.exposure || baseScale != scale {
-            if base != nil { try? await Task.sleep(for: .milliseconds(90)) }
+        let scale: Float = key.zoom ? detailScale : 0.35
+        // While dragging, correct the cached frame. Re-decode RAW with the exact
+        // exposure once on release so unclipped highlights are available again.
+        if base == nil || (!key.dragging && baseEV != snapshot.exposure) || baseScale != scale {
             guard !Task.isCancelled else { return }
             let decoded = await Task.detached(priority: .userInitiated) {
                 PhotoPipeline.previewBase(source: source, pushPull: snapshot.exposure, aspect: record.photoEditingAspect,
@@ -499,10 +578,12 @@ struct RedevelopView: View {
             baseScale = scale
         }
         guard let base, !Task.isCancelled else { return }
-        if snapshot.exposure == 0, scale == 0.35 { referenceBase = base }
-        let look = await model.photoLook(for: preset, edit: snapshot)
+        let delta = snapshot.exposure - (baseEV ?? snapshot.exposure)
+        if baseEV == 0, scale == 0.35 { referenceBase = base }
+        var look = await model.photoLook(for: preset, edit: snapshot)
+        if delta != 0 { look = look.with { $0.postExposure += delta / 2.2 } }
         guard !Task.isCancelled else { return }
-        let rendered = await worker.draw(base, look: look, orientation: orientation, crop: snapshot.crop)
+        let rendered = await worker.draw(base, look: look, orientation: orientation, crop: snapshot.crop, measureHistogram: !key.dragging)
         guard !Task.isCancelled else { return }
         if let rendered {
             preview = rendered.0
@@ -515,7 +596,7 @@ struct RedevelopView: View {
     /// Compare to the ungraded source at zero EV with the same framing as the current edit.
     private func loadReference() async {
         guard let source, let record else { return }
-        let crop = edit.crop
+        let crop = rendered.crop
         if referenceBase == nil {
             let buffer = await Task.detached(priority: .utility) {
                 PhotoPipeline.previewBase(source: source, pushPull: 0, aspect: record.photoEditingAspect,
@@ -534,11 +615,11 @@ struct RedevelopView: View {
     /// Avoid overlapping full-size GPU renders when a slider produces changes faster than Metal finishes.
     private actor PreviewWorker {
         func draw(_ base: PreviewFrame, look: FilmLook, orientation: DeviceOrientation,
-                  crop: PhotoCrop) -> (UIImage, Histogram?)? {
+                  crop: PhotoCrop, measureHistogram: Bool) -> (UIImage, Histogram?)? {
             guard !Task.isCancelled,
                   let image = PhotoPipeline.gradePreview(base.buffer, look: look, orientation: orientation, crop: crop),
                   !Task.isCancelled else { return nil }
-            return (image, RedevelopView.measure(image))
+            return (image, measureHistogram ? RedevelopView.measure(image) : nil)
         }
     }
 
@@ -593,7 +674,7 @@ struct RedevelopView: View {
 
     private func saveLook() {
         guard let preset else { return }
-        let copy = edit.applying(to: preset)
+        let copy = edit.effective().applying(to: preset)
         if let id = model.createPreset(name: newName, base: copy, accentIndex: copy.accentIndex, cover: nil, select: false) {
             savedName = "Saved · " + (model.preset(id: id)?.name ?? newName)
         } else {

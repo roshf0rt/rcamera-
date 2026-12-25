@@ -23,3 +23,17 @@ enum RAWPhotoImportError: LocalizedError {
         }
     }
 }
+
+/// The Photos picker URL is valid only inside the transfer closure.
+struct MovieTransfer: Transferable, Sendable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { file in
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension(file.file.pathExtension)
+            try FileManager.default.copyItem(at: file.file, to: url)
+            return MovieTransfer(url: url)
+        }
+    }
+}

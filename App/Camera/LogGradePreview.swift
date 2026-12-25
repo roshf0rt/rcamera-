@@ -1,31 +1,7 @@
 import AVFoundation
 import CameraCore
 import CoreImage
-import CoreVideo
-import ImageIO
-
-enum LogGradePreviewError: Error {
-    case noVideo
-    case noFrame
-    case grading
-}
-
-/// AVFoundation can keep rendering while SwiftUI swaps the current grade.
-final class PlaybackLook: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: FilmLook
-    init(_ initial: FilmLook) { value = initial }
-    func update(_ next: FilmLook) {
-        lock.lock()
-        value = next
-        lock.unlock()
-    }
-    func snapshot() -> FilmLook {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-}
+import UIKit
 
 extension VideoFraming {
     init(size: CGSize, transform: CGAffineTransform, crop: PhotoCrop) {
@@ -44,166 +20,219 @@ extension VideoFraming {
     }
 }
 
-/// The look a clip plays with, as an instruction the compositor reads.
-final class LogGradeInstruction: NSObject, AVVideoCompositionInstructionProtocol {
-    let timeRange: CMTimeRange
-    let enablePostProcessing = false
-    let containsTweening = false
-    let requiredSourceTrackIDs: [NSValue]?
-    let passthroughTrackID = kCMPersistentTrackID_Invalid
-    let look: PlaybackLook
-    let crop: CropRect
-    /// How the clip asks to be shown (its track's transform): a custom compositor gets the frames as they were
-    /// written, so a clip filmed with the phone held sideways has to be turned here.
-    let orientation: CGImagePropertyOrientation
+/// One frame at a time, never on the main thread. The exporter uses the same
+/// crop and shader at full resolution. The player supplies ungraded frames.
+private actor ClipRenderer {
+    private var grader: MetalGrader?
+    private var buffer: CVPixelBuffer?
+    private let context = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
+    private let space = CGColorSpace(name: CGColorSpace.sRGB)!
 
-    init(timeRange: CMTimeRange, trackID: CMPersistentTrackID, look: PlaybackLook, crop: CropRect, orientation: CGImagePropertyOrientation) {
-        self.timeRange = timeRange
-        self.requiredSourceTrackIDs = [NSNumber(value: trackID)]
-        self.look = look
-        self.crop = crop
-        self.orientation = orientation
+    func render(_ source: PreviewFrame, look: FilmLook, framing: VideoFraming) -> UIImage? {
+        autoreleasepool {
+            if grader == nil { grader = MetalGrader.makeForBackground() }
+            let rect = framing.rect
+            let scale = min(1, 1440.0 / Double(max(rect.width, rect.height)))
+            let w = max(2, Int(Double(rect.width) * scale) & ~1)
+            let h = max(2, Int(Double(rect.height) * scale) & ~1)
+            if buffer.map({ CVPixelBufferGetWidth($0) != w || CVPixelBufferGetHeight($0) != h }) ?? true {
+                buffer = MetalGrader.makePixelBuffer(width: w, height: h)
+            }
+            guard let grader, let buffer,
+                  grader.grade(source: source.buffer, crop: rect, mirror: false, look: look,
+                               into: buffer, previewScale: true) else { return nil }
+            let image = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
+            guard let cg = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: space) else { return nil }
+            let turns: [UIImage.Orientation] = [.up, .right, .down, .left]
+            return UIImage(cgImage: cg, scale: 1, orientation: turns[framing.turns])
+        }
     }
 }
 
-/// Hands the player every Log frame already graded, so the clip plays the way Render will write it. It is
-/// the grader the viewfinder and the photos use, on its own queue for this player.
-class LogGradeCompositor: NSObject, AVVideoCompositing {
-    private let queue = DispatchQueue(label: "rcamera.log-grade.player")
-    private var grader: MetalGrader?
-    /// Turns graded frames to the way the clip is shown, when it is not shown as written.
-    private let turner = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull()])
-    private var scratchPool: CVPixelBufferPool?
-    private var scratchSize = (width: 0, height: 0)
+/// AVPlayer owns the audio clock and decoding. Only Metal output is shown.
+/// Holding on to one decoded source also lets sliders redraw a paused frame.
+@MainActor
+final class ClipPreview: NSObject, ObservableObject {
+    @Published private(set) var image: UIImage?
+    @Published private(set) var position = 0.0
+    @Published private(set) var playing = false
+    @Published private(set) var failed = false
 
-    var sourcePixelBufferAttributes: [String: Any]? {
-        [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-        ]
+    private let player = AVPlayer()
+    private let renderer = ClipRenderer()
+    private var output: AVPlayerItemVideoOutput?
+    private var link: CADisplayLink?
+    private var frame: PreviewFrame?
+    private var look: FilmLook?
+    private var crop = PhotoCrop()
+    private var trim = VideoTrim()
+    private var duration = 0.0
+    private(set) var fps = 30.0
+    @Published var looping = false
+    private var sourceTurns = 0
+    private var dirty = false
+    private var drawing = false
+    private var seeking = false
+    private var seekID = 0
+    private var generation = 0
+    private var bounds: ClosedRange<Double> { trim.bounds(seconds: duration, fps: fps) }
+
+    func open(url: URL, log: Bool) async -> Double {
+        close()
+        let current = generation
+        failed = false
+        let asset = AVURLAsset(url: url)
+        do {
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let seconds = try await asset.load(.duration).seconds
+            let transform = try await track.load(.preferredTransform)
+            let rate = try await track.load(.nominalFrameRate)
+            guard current == generation, !Task.isCancelled else { return 0 }
+            guard seconds.isFinite, seconds > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            duration = seconds
+            fps = rate > 0 ? Double(rate) : 30
+            sourceTurns = Int((atan2(transform.b, transform.a) / (.pi / 2)).rounded())
+            let item = AVPlayerItem(asset: asset)
+            let tap = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: log ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ])
+            tap.suppressesPlayerRendering = true
+            item.add(tap)
+            output = tap
+            player.replaceCurrentItem(with: item)
+            let clock = CADisplayLink(target: self, selector: #selector(tick))
+            clock.preferredFramesPerSecond = 30
+            clock.add(to: .main, forMode: .common)
+            link = clock
+            applyBounds()
+            seek(bounds.lowerBound)
+            play()
+            return seconds
+        } catch {
+            if current == generation && !Task.isCancelled { failed = true }
+            return 0
+        }
     }
 
-    var requiredPixelBufferAttributesForRenderContext: [String: Any] {
-        [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-        ]
+    func update(look: FilmLook, edit: PhotoEdit) {
+        player.isMuted = edit.disabled.contains(.audio)
+        self.look = look
+        crop = edit.crop
+        dirty = true
+        if trim != edit.trim {
+            let startChanged = trim.start != edit.trim.start
+            trim = edit.trim
+            if duration > 0 {
+                applyBounds()
+                pause()
+                seek(startChanged ? bounds.lowerBound : bounds.upperBound - 1 / fps)
+            }
+        }
+        draw()
     }
 
-    func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+    private func applyBounds() {
+        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: bounds.upperBound, preferredTimescale: 60000)
+    }
 
-    func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
-        guard let instruction = request.videoCompositionInstruction as? LogGradeInstruction,
-              let trackID = instruction.requiredSourceTrackIDs?.first as? NSNumber,
-              let source = request.sourceFrame(byTrackID: trackID.int32Value),
-              let target = request.renderContext.newPixelBuffer()
+    func toggle() {
+        if playing { pause() }
         else {
-            request.finish(with: LogGradePreviewError.noFrame)
+            if position >= bounds.upperBound - 1 / fps { seek(bounds.lowerBound) }
+            play()
+        }
+    }
+
+    private func play() {
+        playing = true
+        player.play()
+    }
+
+    func pause() {
+        playing = false
+        player.pause()
+    }
+
+    func seek(_ seconds: Double) {
+        guard duration > 0 else { return }
+        position = max(bounds.lowerBound, min(seconds, bounds.upperBound - 0.5 / fps))
+        seekID += 1
+        let id = seekID
+        seeking = true
+        let time = CMTime(seconds: position, preferredTimescale: 60000)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.seekID == id else { return }
+                self.seeking = false
+            }
+        }
+    }
+
+    @objc private func tick() {
+        guard let output, !seeking else { return }
+        if player.currentItem?.status == .failed {
+            failed = true
+            pause()
             return
         }
-        queue.async {
-            if self.grader == nil { self.grader = MetalGrader.makeForBackground() }
-            let crop = instruction.crop
-            let width = crop.width, height = crop.height
-            let look = instruction.look.snapshot()
-            guard crop.x + width <= CVPixelBufferGetWidth(source),
-                  crop.y + height <= CVPixelBufferGetHeight(source), let grader = self.grader else {
-                request.finish(with: LogGradePreviewError.grading)
-                return
-            }
-            if instruction.orientation == .up {
-                guard grader.grade(source: source, crop: crop, mirror: false, look: look, into: target) else {
-                    request.finish(with: LogGradePreviewError.grading)
+        let time = player.currentTime()
+        guard time.isNumeric else { return }
+        if playing {
+            if time.seconds >= bounds.upperBound - 0.001 ||
+               (player.timeControlStatus == .paused && time.seconds >= bounds.upperBound - 1 / fps) {
+                if looping {
+                    seek(bounds.lowerBound)
+                    play()
                     return
                 }
-                request.finish(withComposedVideoFrame: target)
-                return
+                pause()
+                position = bounds.upperBound
+            } else if abs(position - time.seconds) > 0.05 {
+                position = time.seconds
             }
-            // Grade the frame as written, then turn it into the buffer the player shows.
-            guard let scratch = self.scratchBuffer(width: width, height: height),
-                  grader.grade(source: source, crop: crop, mirror: false, look: look, into: scratch)
-            else {
-                request.finish(with: LogGradePreviewError.grading)
-                return
-            }
-            var turned = CIImage(cvPixelBuffer: scratch, options: [.colorSpace: NSNull()]).oriented(instruction.orientation)
-            turned = turned.transformed(by: CGAffineTransform(translationX: -turned.extent.minX, y: -turned.extent.minY))
-            let bounds = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(target), height: CVPixelBufferGetHeight(target))
-            self.turner.render(turned, to: target, bounds: bounds, colorSpace: nil)
-            request.finish(withComposedVideoFrame: target)
+        }
+        if !drawing, output.hasNewPixelBuffer(forItemTime: time),
+           let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+            frame = PreviewFrame(buffer)
+            dirty = true
+        }
+        draw()
+    }
+
+    private func draw() {
+        guard dirty, !drawing, let frame, let look else { return }
+        dirty = false
+        drawing = true
+        let current = generation
+        let framing = VideoFraming(width: CVPixelBufferGetWidth(frame.buffer), height: CVPixelBufferGetHeight(frame.buffer),
+                                   sourceTurns: sourceTurns, crop: crop)
+        Task {
+            let result = await renderer.render(frame, look: look, framing: framing)
+            guard generation == current else { return }
+            drawing = false
+            failed = result == nil
+            if let result { image = result }
+            // A slider may have moved during rendering, even with no new decoded frame.
+            if !playing { draw() }
         }
     }
 
-    /// A reusable buffer the size of the clip's own frames, for grading before the turn.
-    private func scratchBuffer(width: Int, height: Int) -> CVPixelBuffer? {
-        if scratchPool == nil || scratchSize != (width, height) {
-            let attributes: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
-            ]
-            var pool: CVPixelBufferPool?
-            CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
-            scratchPool = pool
-            scratchSize = (width, height)
-        }
-        guard let scratchPool else { return nil }
-        var buffer: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, scratchPool, &buffer)
-        return buffer
-    }
-
-    func cancelAllPendingVideoCompositionRequests() {}
-}
-
-final class SDRGradeCompositor: LogGradeCompositor {
-    override var sourcePixelBufferAttributes: [String: Any]? {
-        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-         kCVPixelBufferMetalCompatibilityKey as String: true]
-    }
-}
-
-enum LogGradePreview {
-    /// The turn a track's transform stands for. The recorder writes portrait frames and a quarter turn for a phone
-    /// held sideways, so that is what turns up.
-    static func orientation(of transform: CGAffineTransform) -> CGImagePropertyOrientation {
-        switch (Int(transform.a.rounded()), Int(transform.b.rounded()), Int(transform.c.rounded()), Int(transform.d.rounded())) {
-        case (0, 1, -1, 0): .right
-        case (0, -1, 1, 0): .left
-        case (-1, 0, 0, -1): .down
-        default: .up
-        }
-    }
-
-    /// A player item for the clip, graded with `look` frame by frame.
-    static func playerItem(url: URL, look: PlaybackLook, log: Bool, crop: PhotoCrop) async throws -> AVPlayerItem {
-        let asset = AVURLAsset(url: url)
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw LogGradePreviewError.noVideo }
-        let duration = try await asset.load(.duration)
-        let size = try await track.load(.naturalSize)
-        let rate = try await track.load(.nominalFrameRate)
-        let framing = VideoFraming(size: size, transform: try await track.load(.preferredTransform), crop: crop)
-        let turn = Self.orientation(of: framing.transform)
-        let cropped = CGSize(width: framing.rect.width, height: framing.rect.height)
-
-        let instruction = LogGradeInstruction(
-            timeRange: CMTimeRange(start: .zero, duration: duration),
-            trackID: track.trackID,
-            look: look,
-            crop: framing.rect,
-            orientation: turn
-        )
-        let composition = AVMutableVideoComposition()
-        composition.customVideoCompositorClass = log ? LogGradeCompositor.self : SDRGradeCompositor.self
-        // A quarter turn swaps the sides: the player shows the clip as it will be seen.
-        composition.renderSize = turn == .left || turn == .right ? CGSize(width: cropped.height, height: cropped.width) : cropped
-        composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(rate, 1).rounded()))
-        composition.instructions = [instruction]
-
-        let item = AVPlayerItem(asset: asset)
-        item.videoComposition = composition
-        return item
+    func close() {
+        generation += 1
+        seekID += 1
+        link?.invalidate()
+        link = nil
+        pause()
+        player.replaceCurrentItem(with: nil)
+        output = nil
+        image = nil
+        frame = nil
+        duration = 0
+        drawing = false
+        seeking = false
     }
 }

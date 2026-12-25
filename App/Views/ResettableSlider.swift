@@ -49,6 +49,7 @@ struct ResettableSlider: View {
             .simultaneousGesture(
                 TapGesture(count: 2).onEnded {
                     guard value != reset else { return }
+                    onEditingChanged(true)
                     withAnimation(.smooth(duration: 0.25)) { value = reset }
                     Haptics.impact(.light)
                     onEditingChanged(false)
@@ -93,5 +94,21 @@ struct LabeledSlider: View {
                 .fixedSize()
                 .frame(minWidth: 58, alignment: .trailing)
         }
+    }
+}
+
+/// A compact switch with a wider hit area for the editor's slider rows.
+struct EffectSwitch: View {
+    let label: String
+    let enabled: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Toggle(label, isOn: Binding(get: { enabled }, set: { if $0 != enabled { toggle() } }))
+            .labelsHidden()
+            .tint(Theme.accent)
+            .scaleEffect(0.78)
+            .frame(width: 42, height: 32)
+            .accessibilityLabel(label)
     }
 }

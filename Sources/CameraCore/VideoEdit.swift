@@ -7,6 +7,18 @@ public struct VideoTrim: Codable, Equatable, Sendable {
 
     public init() {}
 
+    /// Snap along the source timeline, keeping enough material for playback on short clips.
+    public mutating func move(start movingStart: Bool, to seconds: Double, duration: Double, fps: Double) {
+        guard seconds.isFinite, duration.isFinite, duration > 0, fps.isFinite, fps > 0 else { return }
+        let limit = min(duration, max(0.1, 2 / fps))
+        let snapped = seconds >= duration ? duration : (seconds * fps).rounded() / fps
+        if movingStart {
+            start = max(0, min(end * duration - limit, snapped)) / duration
+        } else {
+            end = min(duration, max(start * duration + limit, snapped)) / duration
+        }
+    }
+
     public func bounds(seconds: Double, fps: Double) -> ClosedRange<Double> {
         guard seconds.isFinite, seconds > 0 else { return 0...0 }
         let minimum = min(seconds, max(0.1, 2 / max(1, fps)))

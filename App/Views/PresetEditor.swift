@@ -17,6 +17,7 @@ struct PresetEditorView: View {
     }
 
     @State private var name = ""
+    @State private var muted: [String: Double] = [:]
     @State private var grain = 0.0
     @State private var halation = 0.0
     @State private var previews = PreviewQueue()
@@ -50,16 +51,28 @@ struct PresetEditorView: View {
     private let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
 
     var body: some View {
-        VStack(spacing: 12) {
-            nameBar
-            previewCard
-            if isCustom {
-                customControls
-            } else {
-                builtInControls
+        GeometryReader { geo in
+            let angle = model.orientation.current.iconRotation
+            let wide = angle != 0
+            let w = wide ? geo.size.height : geo.size.width
+            let h = wide ? geo.size.width : geo.size.height
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 12))
+            VStack(spacing: 8) {
+                nameBar
+                layout {
+                    previewCard
+                        .frame(width: wide ? w * 0.48 : w, height: wide ? max(80, h - 68) : min(250, h * 0.36))
+                    Group {
+                        if isCustom { customControls } else { builtInControls }
+                    }
+                    .frame(width: wide ? w * 0.52 : w)
+                }
             }
+            .padding(.top, 8)
+            .frame(width: w, height: h)
+            .rotationEffect(.degrees(angle))
+            .position(x: geo.size.width / 2, y: geo.size.height / 2)
         }
-        .padding(.top, 8)
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .navigationBarTitleDisplayMode(.inline)
@@ -209,7 +222,7 @@ struct PresetEditorView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 250)
+        .frame(maxHeight: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(alignment: .topLeading) {
             Text(showOriginal ? "ORIGINAL" : "HOLD TO COMPARE")
@@ -340,6 +353,7 @@ struct PresetEditorView: View {
             }
             Button("Reset") {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    muted.removeAll()
                     if isCustom {
                         let pair = adjustments.arriPair
                         adjustments = .neutral
@@ -431,7 +445,7 @@ struct PresetEditorView: View {
     private var cardSection: some View {
         section("Card") {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 32), spacing: 6)], spacing: 8) {
                     ForEach(PresetCardStyle.all.indices, id: \.self) { index in
                         Button {
                             guard var updated = preset else { return }
@@ -516,13 +530,23 @@ struct PresetEditorView: View {
         reset: Double,
         format: @escaping (Double) -> String
     ) -> some View {
-        DialTile(title: title, valueText: format(value.wrappedValue), reset: {
+        DialTile(title: title, valueText: format(value.wrappedValue), enabled: muted[title] == nil, toggle: {
+            if let stored = muted.removeValue(forKey: title) { value.wrappedValue = stored }
+            else {
+                muted[title] = value.wrappedValue
+                value.wrappedValue = (title == "LUT strength" || title == "Strength") ? 0 : reset
+            }
+            save()
+        }, reset: {
+            muted[title] = nil
             value.wrappedValue = reset
             save()
         }) {
             ResettableSlider(value: value, range: range, reset: reset) { editing in
                 if !editing { save() }
             }
+            .disabled(muted[title] != nil)
+            .opacity(muted[title] == nil ? 1 : 0.35)
         }
     }
 
@@ -573,16 +597,22 @@ struct PresetEditorView: View {
 struct DialTile<Control: View>: View {
     let title: String
     let valueText: String
+    var enabled = true
+    var toggle: (() -> Void)?
     /// A double tap on the tile puts the slider back where it starts.
     var reset: (() -> Void)?
     @ViewBuilder let control: () -> Control
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.secondaryText)
-                .lineLimit(1)
+            HStack(spacing: 0) {
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.secondaryText)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+                if let toggle { EffectSwitch(label: title, enabled: enabled, toggle: toggle) }
+            }
             Text(valueText)
                 .font(.system(size: 19, weight: .medium, design: .monospaced))
                 .foregroundStyle(Theme.accent)

@@ -8,7 +8,7 @@ extension CaptureRecord {
     /// Everything Redevelop can change about a capture's picture. Views reload the picture when it changes, so a
     /// new grain, halation or shadows setting shows at once, not only a new preset or push/pull.
     var lookKey: String {
-        "\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)"
+        "\(disabledEffects.map(\.rawValue).sorted())|\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)"
             + "|\(String(describing: editorGrade))|\(crop)|\(lutStrength ?? -1)|\(glow ?? -1)|\(String(describing: videoTrim))"
     }
 }
@@ -75,6 +75,8 @@ struct GalleryView: View {
     @State private var pickingRAWFile = false
     @State private var pickingRAWPhoto = false
     @State private var rawPhoto: PhotosPickerItem?
+    @State private var pickingVideo = false
+    @State private var videoItem: PhotosPickerItem?
     @State private var importingRAW = false
     @State private var rawImportError: String?
 
@@ -121,7 +123,22 @@ struct GalleryView: View {
                 }
             }
         }
-        .alert("Import RAW", isPresented: Binding(get: { rawImportError != nil }, set: { if !$0 { rawImportError = nil } })) {
+        .photosPicker(isPresented: $pickingVideo, selection: $videoItem, matching: .videos, preferredItemEncoding: .current)
+        .onChange(of: videoItem) { _, item in
+            guard let item, !importingRAW else { return }
+            videoItem = nil
+            importingRAW = true
+            Task {
+                defer { importingRAW = false }
+                do {
+                    guard let movie = try await item.loadTransferable(type: MovieTransfer.self) else {
+                        throw VideoRedeveloper.Failure.cannotRead
+                    }
+                    selection = try await model.importVideo(movie.url)
+                } catch { rawImportError = error.localizedDescription }
+            }
+        }
+        .alert("Import", isPresented: Binding(get: { rawImportError != nil }, set: { if !$0 { rawImportError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(rawImportError ?? "") }
     }
@@ -295,13 +312,14 @@ struct GalleryView: View {
 
     private var rawImportMenu: some View {
         Menu {
-            Button { pickingRAWFile = true } label: { Label("From Files", systemImage: "folder") }
-            Button { pickingRAWPhoto = true } label: { Label("From Photos", systemImage: "photo.on.rectangle") }
+            Button { pickingRAWFile = true } label: { Label("RAW from Files", systemImage: "folder") }
+            Button { pickingRAWPhoto = true } label: { Label("RAW from Photos", systemImage: "photo.on.rectangle") }
+            Button { pickingVideo = true } label: { Label("Video from Photos", systemImage: "film") }
         } label: {
             if importingRAW { ProgressView() }
             else { Image(systemName: "plus") }
         }
-        .accessibilityLabel("Import RAW")
+        .accessibilityLabel("Import RAW or video")
         .disabled(importingRAW)
     }
 

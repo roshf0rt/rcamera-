@@ -278,7 +278,7 @@ struct NewPresetSheet: View {
                     }
 
                     section("Card") {
-                        HStack(spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 32), spacing: 6)], spacing: 8) {
                             ForEach(PresetCardStyle.all.indices, id: \.self) { index in
                                 Button {
                                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { accentIndex = index }

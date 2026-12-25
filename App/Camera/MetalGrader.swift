@@ -55,6 +55,9 @@ private struct GradeParams {
     var waveStepY: Int32 = 1
     var waveTurn: Int32 = 0
     var histBins: Int32 = 2
+    var variance: Float = 0
+    var sampleX: Float = 1
+    var sampleY: Float = 1
 }
 
 /// The viewfinder's aids for one frame (`ExposureAssist`). Only the viewfinder stream asks for them.
@@ -171,7 +174,8 @@ final class MetalGrader: @unchecked Sendable {
         cachedMasks: Bool = true,
         previous: FilmLook? = nil,
         previousMix: Float = 0,
-        assist: AssistPass? = nil
+        assist: AssistPass? = nil,
+        previewScale: Bool = false
     ) -> Bool {
         var params = GradeParams()
         var holders: [CVMetalTexture] = []
@@ -201,9 +205,18 @@ final class MetalGrader: @unchecked Sendable {
         }
         let outputFormat: MTLPixelFormat = CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_64RGBAHalf ? .rgba16Float : .bgra8Unorm
         guard let destination = texture(from: output, plane: nil, format: outputFormat, holders: &holders),
-              destination.width == crop.width, destination.height == crop.height
+              crop.x >= 0, crop.y >= 0,
+              crop.x + crop.width <= luma.width, crop.y + crop.height <= luma.height
         else { return false }
 
+        var crop = crop
+        if previewScale {
+            params.sampleX = Float(crop.width) / Float(destination.width)
+            params.sampleY = Float(crop.height) / Float(destination.height)
+            crop = CropRect(x: crop.x, y: crop.y, width: destination.width, height: destination.height)
+        } else if destination.width != crop.width || destination.height != crop.height {
+            return false
+        }
         params.originX = Int32(crop.x)
         params.originY = Int32(crop.y)
         params.width = Int32(crop.width)
@@ -266,7 +279,11 @@ final class MetalGrader: @unchecked Sendable {
         guard let commandBuffer = queue.makeCommandBuffer() else { return false }
 
         var built: MTLTexture?
-        let edit = look.adjustments.editor
+        // Variance is applied at the actual pixel hue, after the creative blend.
+        // Interpolating a coarse RGB table washes out tight hue families near grey.
+        var edit = look.adjustments.editor
+        params.variance = Float(edit.variance)
+        edit.variance = 0
         params.monochrome = edit.monochrome || edit.saturation == 0 ? 1 : 0
         if !edit.isNeutral || look.logBase != nil {
             if let cached = cachedEditorLUT(look) {
@@ -382,7 +399,10 @@ final class MetalGrader: @unchecked Sendable {
         defer { lock.unlock() }
         guard let baked, baked.look.lutIdentity == look.lutIdentity, baked.look.logBase === look.logBase else { return nil }
         let a = baked.look.adjustments, b = look.adjustments
-        guard a.editor == b.editor, a.highlightCurve == b.highlightCurve, a.filmStrength == b.filmStrength else { return nil }
+        var left = a.editor, right = b.editor
+        left.variance = 0
+        right.variance = 0
+        guard left == right, a.highlightCurve == b.highlightCurve, a.filmStrength == b.filmStrength else { return nil }
         return baked.texture
     }
 
@@ -404,7 +424,7 @@ final class MetalGrader: @unchecked Sendable {
         let edit = look.adjustments.editor
         let values: [Float] = [Float(exp2(1.7 * edit.contrast)), Float(edit.pivot),
                                Float(edit.shadows), Float(edit.highlights), Float(edit.blackPoint),
-                               Float(edit.variance), edit.monochrome ? 0 : Float(edit.saturation),
+                               0, edit.monochrome ? 0 : Float(edit.saturation),
                                Float(neutral?.width ?? 0)]
         encoder.setComputePipelineState(editorState)
         encoder.setTexture(lut ?? emptyLUT, index: 0)

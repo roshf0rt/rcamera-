@@ -59,7 +59,10 @@ struct GradeParams {
     int waveStepX;        // every waveStepX-th pixel of every waveStepY-th row is counted
     int waveStepY;
     int waveTurn;         // DeviceOrientation.quarterTurns: the columns run across the picture as it is held
-    int histBins;         // histogram: red, green, blue and luma counts of this many bins follow the waveform's
+    int histBins;
+    float variance;
+    float sampleX;
+    float sampleY;         // histogram: red, green, blue and luma counts of this many bins follow the waveform's
 };
 
 constant float3 kLuma = float3(0.299, 0.587, 0.114);
@@ -70,7 +73,7 @@ constexpr sampler linearRepeat(coord::normalized, address::repeat, filter::linea
 
 static uint2 sourcePoint(uint2 gid, constant GradeParams &p) {
     uint x = p.mirror != 0 ? uint(p.width - 1) - gid.x : gid.x;
-    return uint2(uint(p.originX) + x, uint(p.originY) + gid.y);
+    return uint2(p.originX, p.originY) + uint2((float2(x, gid.y) + 0.5f) * float2(p.sampleX, p.sampleY));
 }
 
 /// A point inside the crop, offset by `d` and clamped to the crop's edges.
@@ -214,7 +217,7 @@ static float3 editorLinear(float l, float2 ab) {
                   dot(lms, float3(-0.00419609, -0.70341861, 1.70761470)));
 }
 
-static float3 editorRGB(float3 rgb, constant EditorParams &e) {
+static float3 editorRGB(float3 rgb, EditorParams e) {
     float3 lab = editorLab(saturate(rgb));
     float d = lab.x - e.pivot;
     float span = d < 0.0 ? e.pivot : 1.0 - e.pivot;
@@ -223,10 +226,10 @@ static float3 editorRGB(float3 rgb, constant EditorParams &e) {
     float l = saturate(y - 0.12 * e.blackPoint * (1.0 - y) * (1.0 - y));
     float2 ab = lab.yz * e.saturation;
     float c = length(lab.yz);
-    if (e.variance != 0.0 && c > 0.005 && e.saturation > 0.0) {
+    if (e.variance != 0.0 && c > 0.002 && e.saturation > 0.0) {
         float h = atan2(lab.z, lab.y);
-        float weight = smoothstep(0.005f, 0.03f, c) * (1.0f - 0.95f * smoothstep(0.70f, 0.96f, cos(h - 0.70f)));
-        float k = 0.82f * clamp(e.variance, -1.0f, 1.0f) * weight;
+        float weight = smoothstep(0.002f, 0.017f, c) * (1.0f - 0.95f * smoothstep(0.85f, 0.98f, cos(h - 0.70f)));
+        float k = 0.94f * e.variance * (1.55f - 0.55f * abs(e.variance)) * weight;
         float phase = 6.0f * (h - 0.436332313f);
         h += atan2(k * sin(phase), 1.0f - k * cos(phase)) / 3.0f;
         ab = c * e.saturation * float2(cos(h), sin(h));
@@ -266,7 +269,12 @@ kernel void buildEditorLUT(texture3d<float> lut [[texture(0)]],
 static float3 gradeColor(float3 source, texture3d<float> lut, constant GradeParams &p) {
     float3 regulated = regulate(source, p);
     float3 graded = applyLUT(regulated, lut, p);
-    return applyHighlights(mix(regulated, graded, p.filmStrength), p.highlightStrength);
+    float3 result = applyHighlights(mix(regulated, graded, p.filmStrength), p.highlightStrength);
+    if (p.variance != 0.0f && p.monochrome == 0) {
+        EditorParams hue = {1.0f, 0.5f, 0.0f, 0.0f, 0.0f, p.variance, 1.0f, 0.0f};
+        result = editorRGB(result, hue);
+    }
+    return result;
 }
 
 /// Highlight mask at reduced size. Each thread samples the graded color at the middle of its block.

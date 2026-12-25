@@ -106,13 +106,18 @@ struct CameraView: View {
                     .offset(y: geo.size.height - controlsHeight - zoomLineHeight)
 
                 if showPresets {
+                    let rotation = model.orientation.current.iconRotation
+                    let side = rotation != 0
+                    let length = max(1, geo.size.height - controlsHeight - topBarHeight)
                     PresetPicker(onEdit: { editingPresetID = $0 }, onCreate: { newPresetBase = .some($0) })
                         .padding(.vertical, 10)
                         .background(Color.black.opacity(0.55))
                         .background(.ultraThinMaterial)
-                        .frame(width: geo.size.width)
-                        .offset(y: geo.size.height - controlsHeight - 112)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .frame(width: side ? length : geo.size.width, height: 112)
+                        .rotationEffect(.degrees(rotation))
+                        .position(x: side ? (rotation > 0 ? 56 : geo.size.width - 56) : geo.size.width / 2,
+                                  y: side ? topBarHeight + length / 2 : geo.size.height - controlsHeight - 56)
+                        .transition(.opacity)
                 }
 
                 controls(engine: engine)
@@ -667,7 +672,6 @@ struct CameraView: View {
         return Button { withAnimation(Self.panelSpring) { showPresets.toggle(); showOptions = false; showPro = false } } label: {
             ZStack(alignment: .bottomLeading) {
                 PresetSwatch(preset: preset, corner: 14)
-                    .followsDevice()
                     .overlay {
                         LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .center, endPoint: .bottom)
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -681,6 +685,7 @@ struct CameraView: View {
                     .padding(.bottom, 6)
             }
             .frame(width: 58, height: 58)
+            .followsDevice()
             .scaleEffect(showPresets ? 1.06 : 1)
             .frame(width: 64, height: 64)
         }
@@ -702,8 +707,8 @@ struct CameraView: View {
                 Spacer()
                 Button { engine.toggleLock() } label: {
                     HStack(spacing: 5) {
-                        Text("AE/AF").font(.system(size: 13, weight: .semibold))
-                        Image(systemName: engine.isAELocked ? "lock.fill" : "lock.open.fill").font(.system(size: 12))
+                        if model.orientation.current == .portrait { Text("AE/AF").font(.system(size: 13, weight: .semibold)) }
+                        Image(systemName: engine.isAELocked ? "lock.fill" : "lock.open.fill").font(.system(size: 12)).followsDevice()
                     }
                     .foregroundStyle(engine.isAELocked ? Theme.accent : Theme.secondaryText)
                     .padding(.horizontal, 11)
@@ -720,9 +725,15 @@ struct CameraView: View {
 
     private func modeButton(_ title: String, mode: CaptureMode, engine: CameraEngine) -> some View {
         Button { engine.selectMode(mode) } label: {
-            Text(title)
+            Group {
+                if model.orientation.current == .portrait {
+                    Text(title).tracking(0.6)
+                } else {
+                    Image(systemName: mode == .photo ? "camera.fill" : "video.fill").followsDevice()
+                }
+            }
                 .font(.system(size: 14, weight: .semibold))
-                .tracking(0.6)
+                .accessibilityLabel(title)
                 .foregroundStyle(engine.mode == mode ? Color.black : Theme.secondaryText)
                 .padding(.horizontal, 19)
                 .frame(height: 34)
@@ -885,6 +896,7 @@ struct LevelToggle: View {
     let level: EffectLevel
     let action: (EffectLevel) -> Void
     @State private var lastActive = EffectLevel.medium
+    @Environment(\.iconRotation) private var rotation
 
     var body: some View {
         Button {
@@ -899,10 +911,12 @@ struct LevelToggle: View {
                             .frame(width: 3, height: CGFloat(4 + bar * 3))
                     }
                 }
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .tracking(0.6)
-                    .contentTransition(.numericText())
+                if rotation == 0 {
+                    Text(title).font(.system(size: 12, weight: .semibold)).tracking(0.6)
+                } else {
+                    Image(systemName: title == "GRAIN" ? "circle.grid.3x3.fill" : "sun.max.fill")
+                        .font(.system(size: 14)).followsDevice()
+                }
             }
             .foregroundStyle(level == .off ? Theme.secondaryText : .white)
             .padding(.horizontal, 12)

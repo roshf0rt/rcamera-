@@ -1,7 +1,19 @@
 import Foundation
 
-/// A stack of edits for one photo. Geometry and source exposure never travel with a preset.
+/// Independent switches preserve their slider values across undo and reopening.
+public enum EditEffect: String, Codable, Hashable, Sendable {
+    case exposure, blackPoint, contrast, pivot, shadows, highlights
+    case variance, saturation, monochrome, crossover
+    case grain, grainSize, halation, bloom, crop, look, trim, audio
+
+    public static let light: Set<Self> = [.exposure, .blackPoint, .contrast, .pivot, .shadows, .highlights]
+    public static let color: Set<Self> = [.variance, .saturation, .monochrome, .crossover]
+    public static let texture: Set<Self> = [.grain, .grainSize, .halation, .bloom]
+}
+
+/// A stack of edits for one capture. Geometry and source exposure never travel with a preset.
 public struct PhotoEdit: Equatable, Sendable {
+    public var disabled = Set<EditEffect>()
     public var presetID = ""
     public var exposure = 0.0
     public var texture = PhotoTexture()
@@ -16,6 +28,7 @@ public struct PhotoEdit: Equatable, Sendable {
     public init() {}
 
     public init(record: CaptureRecord, preset: Preset) {
+        disabled = record.disabledEffects
         presetID = record.presetID
         exposure = record.evPushPull
         texture = record.resolvedTexture
@@ -26,6 +39,38 @@ public struct PhotoEdit: Equatable, Sendable {
         trim = record.videoTrim ?? VideoTrim()
         crop = record.crop
         legacyShadows = record.shadowLift
+    }
+
+    /// Only the resolved copy goes to a renderer. A momentary comparison never
+    /// changes the stored switches, preset, undo stack, or original media.
+    public func effective(bypassing group: Set<EditEffect> = []) -> PhotoEdit {
+        var result = self
+        for effect in disabled.union(group) {
+            switch effect {
+            case .exposure: result.exposure = 0
+            case .blackPoint: result.grade.blackPoint = 0
+            case .contrast: result.grade.contrast = 0
+            case .pivot: result.grade.pivot = 0.5
+            case .shadows:
+                result.grade.shadows = 0
+                result.legacyShadows = 0
+            case .highlights: result.grade.highlights = 0
+            case .variance: result.grade.variance = 0
+            case .monochrome: result.grade.monochrome = false
+            case .saturation: result.grade.saturation = 1
+            case .crossover: result.crossover = 0
+            case .grain: result.texture.grainOverride = 0
+            case .grainSize: result.texture.grainSize = 1
+            case .halation: result.texture.halationOn = false
+            case .bloom: result.bloom = 0
+            case .crop: result.crop = PhotoCrop()
+            case .look: result.strength = 0
+            case .trim: result.trim = VideoTrim()
+            case .audio: break
+            }
+        }
+        result.disabled = disabled.union(group).intersection([.audio])
+        return result
     }
 
     /// Keep manual edits when changing the base, and follow preset defaults for untouched settings.
@@ -54,6 +99,7 @@ public struct PhotoEdit: Equatable, Sendable {
     }
 
     public func write(to record: inout CaptureRecord, using preset: Preset) {
+        record.disabledEffects = disabled
         record.presetID = presetID
         record.evPushPull = exposure
         record.grainLevel = texture.nearestGrainLevel

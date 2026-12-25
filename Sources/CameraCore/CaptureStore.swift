@@ -26,6 +26,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     public var evPushPull: Double
     public var pendingRAWCalibration: Bool?
     public var videoTrim: VideoTrim?
+    public var disabledEffects = Set<EditEffect>()
     public var editorGrade: EditorGrade?
     public var crop = PhotoCrop()
     public var lutStrength: Double?
@@ -109,7 +110,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case pendingRAWCalibration, videoTrim, editorGrade, crop, lutStrength, glow
+        case disabledEffects, pendingRAWCalibration, videoTrim, editorGrade, crop, lutStrength, glow
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
         case texture, crossover, importedRAWExtension, logVersion2
@@ -122,6 +123,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(kind, forKey: .kind)
         try c.encode(presetID, forKey: .presetID)
         try c.encodeIfPresent(pendingRAWCalibration, forKey: .pendingRAWCalibration)
+        if !disabledEffects.isEmpty { try c.encode(disabledEffects.map(\.rawValue).sorted(), forKey: .disabledEffects) }
         try c.encodeIfPresent(videoTrim, forKey: .videoTrim)
         try c.encodeIfPresent(editorGrade, forKey: .editorGrade)
         try c.encodeIfPresent(lutStrength, forKey: .lutStrength)
@@ -154,6 +156,8 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         kind = try c.decode(CaptureKind.self, forKey: .kind)
         presetID = try c.decode(String.self, forKey: .presetID)
         pendingRAWCalibration = try? c.decode(Bool.self, forKey: .pendingRAWCalibration)
+        let switches = (try? c.decode([String].self, forKey: .disabledEffects)) ?? []
+        disabledEffects = Set(switches.compactMap(EditEffect.init(rawValue:)))
         videoTrim = try? c.decode(VideoTrim.self, forKey: .videoTrim)
         editorGrade = try? c.decode(EditorGrade.self, forKey: .editorGrade)
         editorGrade?.clamp()

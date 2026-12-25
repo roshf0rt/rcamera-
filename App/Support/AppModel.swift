@@ -652,6 +652,31 @@ final class AppModel {
         }
     }
 
+    func importVideo(_ input: URL) async throws -> UUID {
+        defer { try? FileManager.default.removeItem(at: input) }
+        let asset = AVURLAsset(url: input)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw VideoRedeveloper.Failure.noVideo
+        }
+        let size = try await track.load(.naturalSize)
+        guard size.width > 0, size.height > 0, let thumb = await Self.videoThumbnail(url: input) else {
+            throw VideoRedeveloper.Failure.cannotRead
+        }
+        let record = CaptureRecord(kind: .video, presetID: PresetCatalog.neutralID, aspect: .ratio16x9)
+        let folder = captureStore.folder(for: record.id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.moveItem(at: input, to: captureStore.url(.video, for: record.id))
+            try captureStore.write(thumb, as: .thumbnail, for: record.id)
+            try captureStore.add(record)
+            captures = captureStore.records
+            return record.id
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
     private func ingest(videoAt tempURL: URL, keepsLog: Bool, log2: Bool = false) {
         let preset = selectedPreset
         let saveLocation = settings.savesLocation
@@ -731,7 +756,8 @@ final class AppModel {
     }
 
     /// Export from the immutable capture, never from a previous render.
-    func redevelopVideo(_ record: CaptureRecord, edit: PhotoEdit) async -> Bool {
+    func redevelopVideo(_ record: CaptureRecord, edit stored: PhotoEdit) async -> Bool {
+        let edit = stored.effective()
         guard videoProgress[record.id] == nil, let preset = preset(id: edit.presetID),
               let look = await videoDevelopLook(record, edit: edit) else { return false }
         let id = record.id
@@ -740,7 +766,7 @@ final class AppModel {
         videoProgress[id] = 0
         defer { videoProgress[id] = nil }
         do {
-            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, log: record.logVideo, crop: edit.crop, trim: edit.trim, bitrate: settings.videoBitrate) { [weak self] value in
+            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, log: record.logVideo, crop: edit.crop, trim: edit.trim, muted: edit.disabled.contains(.audio), bitrate: settings.videoBitrate) { [weak self] value in
                 Task { @MainActor in
                     if self?.videoProgress[id] != nil { self?.videoProgress[id] = value }
                 }
@@ -757,7 +783,7 @@ final class AppModel {
             return false
         }
         var updated = captureStore.record(id: id) ?? record
-        edit.write(to: &updated, using: preset)
+        stored.write(to: &updated, using: preset)
         let output = captureStore.url(.processedVideo, for: id)
         if let thumbnail = await Self.videoThumbnail(url: output) {
             try? captureStore.write(thumbnail, as: .thumbnail, for: id)
@@ -822,7 +848,8 @@ final class AppModel {
     }
 
     /// Re-renders a stored photo with a different preset and push/pull, replacing the processed image.
-    func redevelop(_ record: CaptureRecord, edit: PhotoEdit) async -> Bool {
+    func redevelop(_ record: CaptureRecord, edit stored: PhotoEdit) async -> Bool {
+        let edit = stored.effective()
         guard let preset = preset(id: edit.presetID),
               let source = await redevelopSource(for: record)
         else { return false }
@@ -851,7 +878,7 @@ final class AppModel {
             try captureStore.write(developed.heic, as: .processed, for: record.id)
             try captureStore.write(developed.thumbnail, as: .thumbnail, for: record.id)
             var updated = captureStore.record(id: record.id) ?? record
-            edit.write(to: &updated, using: preset)
+            stored.write(to: &updated, using: preset)
             try captureStore.update(updated)
             captures = captureStore.records
             try? await PhotoLibrarySaver.savePhoto(heicURL: captureStore.url(.processed, for: record.id), rawURL: nil)

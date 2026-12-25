@@ -23,7 +23,7 @@ enum VideoRedeveloper {
     }
 
     /// `progress` gets 0 to 1 as frames are written.
-    static func develop(source: URL, output: URL, look: FilmLook, log: Bool, crop: PhotoCrop, trim: VideoTrim, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
+    static func develop(source: URL, output: URL, look: FilmLook, log: Bool, crop: PhotoCrop, trim: VideoTrim, muted: Bool = false, bitrate: VideoBitrate = .automatic, progress: @escaping @Sendable (Double) -> Void) async throws {
         try? FileManager.default.removeItem(at: output)
         guard let grader = MetalGrader.makeForBackground() else { throw Failure.grading }
 
@@ -32,12 +32,13 @@ enum VideoRedeveloper {
         let size = try await video.load(.naturalSize)
         let transform = try await video.load(.preferredTransform)
         let duration = try await asset.load(.duration).seconds
-        let fps = max(1, Int((try await video.load(.nominalFrameRate)).rounded()))
-        let audio = try await asset.loadTracks(withMediaType: .audio).first
+        let rate = Double(try await video.load(.nominalFrameRate))
+        let fps = max(1, Int(rate.rounded()))
+        let audio = muted ? nil : try await asset.loadTracks(withMediaType: .audio).first
         let framing = VideoFraming(size: size, transform: transform, crop: crop)
         let width = framing.rect.width, height = framing.rect.height
         guard duration.isFinite, duration > 0 else { throw Failure.cannotRead }
-        let bounds = trim.bounds(seconds: duration, fps: Double(fps))
+        let bounds = trim.bounds(seconds: duration, fps: rate > 0 ? rate : 30)
         let length = bounds.upperBound - bounds.lowerBound
 
         let reader = try AVAssetReader(asset: asset)
