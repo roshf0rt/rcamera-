@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 193",
-      "localizedDescription": "RCamera 0.2.4, сборка 193. Обработка видео во время воспроизведения и на паузе, импорт из Фото, обрезка по кадрам и экспорт со звуком или без. Живая экспозиция, обновлённый Color Variance, переключатели эффектов и сравнение по удержанию вкладки. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.4",
-      "versionDate": "2026-12-25T04:43:10Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/0c3312d5521312197845452534904245668e2f5f/dist/RCamera-latest.ipa",
-      "size": 19369484,
+      "subtitle": "Фото и видео с LUT · сборка 195",
+      "localizedDescription": "RCamera 0.2.6, сборка 195. Разделены нажатие для переключения вкладок редактора и удержание для сравнения (0,5 с). Увеличена область нажатия кнопок настроек. Исправлено перелистывание в галерее. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.6",
+      "versionDate": "2026-12-25T05:17:19Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/caa9a0848538208b39ae9528e18e99981811b9d2/dist/RCamera-latest.ipa",
+      "size": 19380198,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "193"
+      "buildVersion": "195"
     }
   ],
   "news": []
