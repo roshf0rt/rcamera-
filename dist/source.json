@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 198",
-      "localizedDescription": "RCamera 0.2.8, сборка 198. В настройках появился раздел Diagnostics с локальным журналом, экспортом TXT и очисткой. Добавлены замеры времени съёмки, обработки ProRAW и сохранения. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.8",
-      "versionDate": "2026-12-25T05:58:11Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/81037cd4dfac338172445977710876257a70fee1/dist/RCamera-latest.ipa",
-      "size": 19415883,
+      "subtitle": "Фото и видео с LUT · сборка 199",
+      "localizedDescription": "RCamera 0.2.9, сборка 199. Обновлена работа Color Variance с насыщенными оттенками по всему цветовому кругу. Сохранена защита нейтральных и приглушённых телесных тонов. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.9",
+      "versionDate": "2026-12-25T06:11:26Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/a2e97c7c63e3871a6010b0b281d9f6482108a158/dist/RCamera-latest.ipa",
+      "size": 19416882,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "198"
+      "buildVersion": "199"
     }
   ],
   "news": []
