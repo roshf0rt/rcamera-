@@ -1,5 +1,31 @@
 import Foundation
 
+public extension AppSettings.VideoProfile {
+    var isLog: Bool { self != .standard }
+
+    /// Only explicit transfer tags identify Log. BT.2020, HEVC and 10-bit
+    /// are also used by HLG, PQ and already graded movies.
+    static func imported(transfers: [String], primaries: [String]) -> Self {
+        func token(_ value: String) -> String {
+            value.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let tags = transfers.map(token)
+        if tags.contains("applelog2") { return .log2 }
+        guard tags.contains("applelog") || tags.contains("applelog1") else { return .standard }
+        return primaries.map(token).contains("applewidegamut") ? .log2 : .log
+    }
+}
+
+public extension CaptureRecord {
+    var videoInput: AppSettings.VideoProfile {
+        get { logVideo ? (logVersion2 ? .log2 : .log) : .standard }
+        set {
+            logVideo = newValue.isLog
+            logVersion2 = newValue == .log2
+        }
+    }
+}
+
 /// In and out points are fractions of the original clip, independent of frame rate.
 public struct VideoTrim: Codable, Equatable, Sendable {
     public var start = 0.0

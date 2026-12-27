@@ -153,6 +153,26 @@ struct RedevelopView: View {
             Button { edit = history.redo(edit) } label: { icon("arrow.uturn.forward") }
                 .disabled(!history.canRedo).accessibilityLabel("Redo")
             Spacer(minLength: 0)
+            if isVideo && loaded {
+                Menu {
+                    Picker("Input profile", selection: Binding(get: { edit.videoInput }, set: { profile in
+                        change { $0.videoInput = profile }
+                    })) {
+                        ForEach(AppSettings.VideoProfile.allCases, id: \.self) { profile in
+                            Text(profile.rawValue).tag(profile)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(edit.videoInput.rawValue).lineLimit(1).minimumScaleFactor(0.7)
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                    .font(.caption.bold()).padding(.horizontal, 8).frame(height: 34)
+                    .background(Color.white.opacity(0.09), in: Capsule())
+                }
+                .accessibilityLabel("Input profile").accessibilityValue(edit.videoInput.rawValue)
+                Spacer(minLength: 0)
+            }
             Menu {
                 Button {
                     newName = (preset?.name ?? "Photo") + " Edit"

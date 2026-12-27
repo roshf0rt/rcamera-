@@ -30,10 +30,14 @@ struct MovieTransfer: Transferable, Sendable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .movie) { file in
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString).appendingPathExtension(file.file.pathExtension)
-            try FileManager.default.copyItem(at: file.file, to: url)
-            return MovieTransfer(url: url)
+            try temporaryCopy(of: file.file)
         }
+    }
+
+    static func temporaryCopy(of source: URL) throws -> MovieTransfer {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension(source.pathExtension)
+        try FileManager.default.copyItem(at: source, to: url)
+        return MovieTransfer(url: url)
     }
 }

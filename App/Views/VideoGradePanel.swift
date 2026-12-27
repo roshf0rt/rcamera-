@@ -49,13 +49,13 @@ struct VideoEditPreview: View {
             }
             .padding(.horizontal, 12).tint(Theme.accent).disabled(duration <= 0)
         }
-        .task(id: record.id) {
-            let seconds = await clip.open(url: model.url(.video, for: record), log: record.logVideo)
+        .task(id: edit.videoInput.isLog) {
+            let seconds = await clip.open(url: model.url(.video, for: record), log: edit.videoInput.isLog)
             if !Task.isCancelled { duration = seconds; fps = clip.fps }
         }
         .onChange(of: edit, initial: true) { _, snapshot in
             previews.submit {
-                guard let look = await model.videoDevelopLook(record, edit: snapshot), !Task.isCancelled else { return }
+                guard let look = await model.videoDevelopLook(edit: snapshot), !Task.isCancelled else { return }
                 clip.update(look: look, edit: snapshot)
             }
         }

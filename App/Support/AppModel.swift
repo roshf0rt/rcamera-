@@ -700,7 +700,28 @@ final class AppModel {
         }
     }
 
-    func importVideo(_ input: URL) async throws -> UUID {
+    private func inputProfile(for track: AVAssetTrack) async -> AppSettings.VideoProfile {
+        let formats = (try? await track.load(.formatDescriptions)) ?? []
+        var transfers: [String] = []
+        var primaries: [String] = []
+        for format in formats {
+            let tags = CMFormatDescriptionGetExtensions(format) as NSDictionary
+            if #available(iOS 17.2, *),
+               let log = tags[kCMFormatDescriptionExtension_LogTransferFunction] as? String {
+                transfers.append(log == (kCMFormatDescriptionLogTransferFunction_AppleLog as String) ? "Apple Log" : log)
+            }
+            // Also support literal values written by third-party cameras and
+            // newer identifiers on systems predating their SDK constants.
+            for key in ["LogTransferFunction", "TransferFunction"] {
+                if let value = tags[key] as? String { transfers.append(value) }
+            }
+            if let value = tags[kCMFormatDescriptionExtension_ColorPrimaries] as? String { primaries.append(value) }
+        }
+        return .imported(transfers: transfers, primaries: primaries)
+    }
+
+    /// Takes ownership of a temporary copy only. Never move or delete a Files URL.
+    func importVideo(_ input: URL) async throws -> CaptureRecord {
         defer { try? FileManager.default.removeItem(at: input) }
         let asset = AVURLAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -710,7 +731,9 @@ final class AppModel {
         guard size.width > 0, size.height > 0, let thumb = await Self.videoThumbnail(url: input) else {
             throw VideoRedeveloper.Failure.cannotRead
         }
-        let record = CaptureRecord(kind: .video, presetID: PresetCatalog.neutralID, aspect: .ratio16x9)
+        var record = CaptureRecord(kind: .video, presetID: PresetCatalog.neutralID, aspect: .ratio16x9)
+        record.videoInput = await inputProfile(for: track)
+        Diagnostics.log("video.import input=\(record.videoInput.rawValue)")
         let folder = captureStore.folder(for: record.id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
@@ -718,7 +741,7 @@ final class AppModel {
             try captureStore.write(thumb, as: .thumbnail, for: record.id)
             try captureStore.add(record)
             captures = captureStore.records
-            return record.id
+            return record
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
@@ -789,17 +812,17 @@ final class AppModel {
     private static let cleanLog = FilmLook(lut: neutralAppleLog, grain: 0)
     private static let cleanLog2 = FilmLook(lut: AppleLog.forLog2(neutralAppleLog), grain: 0)
 
-    func videoDevelopLook(_ record: CaptureRecord, edit: PhotoEdit) async -> FilmLook? {
+    func videoDevelopLook(edit: PhotoEdit) async -> FilmLook? {
         guard var preset = preset(id: edit.presetID) else { return nil }
         if preset.hasCrossover { preset.adjustments.crossover = edit.crossover }
         let base: FilmLook
-        if record.logVideo && record.logVersion2 { base = await appleLog2Look(for: preset) }
-        else { base = await baseLook(for: preset, slot: record.logVideo ? .appleLog : .video) }
+        if edit.videoInput == .log2 { base = await appleLog2Look(for: preset) }
+        else { base = await baseLook(for: preset, slot: edit.videoInput.isLog ? .appleLog : .video) }
         let resolved = edit.applying(to: preset)
         var a = resolved.adjustments
-        let light = LogLight.split(edit: edit, log: record.logVideo, adjustments: &a)
-        let neutral: FilmLook? = record.logVideo && a.filmStrength < 1
-            ? (record.logVersion2 ? Self.cleanLog2 : Self.cleanLog) : nil
+        let light = LogLight.split(edit: edit, log: edit.videoInput.isLog, adjustments: &a)
+        let neutral: FilmLook? = edit.videoInput.isLog && a.filmStrength < 1
+            ? (edit.videoInput == .log2 ? Self.cleanLog2 : Self.cleanLog) : nil
         return base.with(grain: resolved.grain, halation: resolved.halation, adjustments: a, logBase: neutral, logLight: light)
     }
 
@@ -807,14 +830,14 @@ final class AppModel {
     func redevelopVideo(_ record: CaptureRecord, edit stored: PhotoEdit) async -> Bool {
         let edit = stored.effective()
         guard videoProgress[record.id] == nil, let preset = preset(id: edit.presetID),
-              let look = await videoDevelopLook(record, edit: edit) else { return false }
+              let look = await videoDevelopLook(edit: edit) else { return false }
         let id = record.id
         let source = captureStore.url(.video, for: id)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("redevelop-\(UUID().uuidString).mov")
         videoProgress[id] = 0
         defer { videoProgress[id] = nil }
         do {
-            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, log: record.logVideo, crop: edit.crop, trim: edit.trim, muted: edit.disabled.contains(.audio), bitrate: settings.videoBitrate) { [weak self] value in
+            try await VideoRedeveloper.develop(source: source, output: temporary, look: look, log: edit.videoInput.isLog, crop: edit.crop, trim: edit.trim, muted: edit.disabled.contains(.audio), bitrate: settings.videoBitrate) { [weak self] value in
                 Task { @MainActor in
                     if self?.videoProgress[id] != nil { self?.videoProgress[id] = value }
                 }

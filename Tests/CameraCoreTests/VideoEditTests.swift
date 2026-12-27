@@ -2,6 +2,32 @@ import XCTest
 @testable import CameraCore
 
 final class VideoEditTests: XCTestCase {
+    func testImportRequiresExplicitAppleLogTransfer() {
+        typealias Profile = AppSettings.VideoProfile
+        XCTAssertEqual(Profile.imported(transfers: ["Apple_Log"], primaries: ["ITU_R_2020"]), .log)
+        XCTAssertEqual(Profile.imported(transfers: ["Apple Log", "Apple_Log_2"], primaries: []), .log2)
+        XCTAssertEqual(Profile.imported(transfers: ["AppleLog"], primaries: ["Apple Wide Gamut"]), .log2)
+        for tag in ["", "ITU_R_2100_HLG", "SMPTE_ST_2084_PQ", "ITU_R_709_2", "AppleLog3"] {
+            XCTAssertEqual(Profile.imported(transfers: [tag], primaries: ["ITU_R_2020"]), .standard)
+        }
+    }
+
+    func testFixImportedSourceWithoutBakingItIntoPreset() throws {
+        let preset = PresetCatalog.defaults()[0]
+        var record = CaptureRecord(kind: .video, presetID: preset.id)
+        XCTAssertEqual(record.videoInput, .standard)
+        for input in [AppSettings.VideoProfile.log2, .log, .standard] {
+            var edit = PhotoEdit(record: record, preset: preset)
+            edit.videoInput = input
+            XCTAssertEqual(edit.effective(bypassing: [.look]).videoInput, input)
+            edit.write(to: &record, using: preset)
+            let saved = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))
+            XCTAssertEqual(saved.logVersion2, input == .log2)
+            XCTAssertEqual(saved.logVideo, input != .standard)
+            XCTAssertEqual(PhotoEdit(record: saved, preset: preset).videoInput, input)
+        }
+    }
+
     func testTrimBoundsKeepAtLeastTwoFramesWhenPossible() {
         var trim = VideoTrim()
         trim.start = 0.25

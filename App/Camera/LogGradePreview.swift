@@ -64,6 +64,9 @@ final class ClipPreview: NSObject, ObservableObject {
     private var link: CADisplayLink?
     private var frame: PreviewFrame?
     private var look: FilmLook?
+    private var sourceIsLog = false
+    private var lookIsLog = false
+    private var resume: (position: Double, playing: Bool)?
     private var crop = PhotoCrop()
     private var trim = VideoTrim()
     private var duration = 0.0
@@ -78,7 +81,9 @@ final class ClipPreview: NSObject, ObservableObject {
     private var bounds: ClosedRange<Double> { trim.bounds(seconds: duration, fps: fps) }
 
     func open(url: URL, log: Bool) async -> Double {
+        if duration > 0 { resume = (position, playing) }
         close()
+        sourceIsLog = log
         let current = generation
         failed = false
         let asset = AVURLAsset(url: url)
@@ -109,8 +114,9 @@ final class ClipPreview: NSObject, ObservableObject {
             clock.add(to: .main, forMode: .common)
             link = clock
             applyBounds()
-            seek(bounds.lowerBound)
-            play()
+            seek(resume?.position ?? bounds.lowerBound)
+            if resume?.playing ?? true { play() }
+            resume = nil
             return seconds
         } catch {
             if current == generation && !Task.isCancelled { failed = true }
@@ -120,6 +126,7 @@ final class ClipPreview: NSObject, ObservableObject {
 
     func update(look: FilmLook, edit: PhotoEdit) {
         player.isMuted = edit.disabled.contains(.audio)
+        lookIsLog = edit.videoInput.isLog
         self.look = look
         crop = edit.crop
         dirty = true
@@ -204,7 +211,7 @@ final class ClipPreview: NSObject, ObservableObject {
     }
 
     private func draw() {
-        guard dirty, !drawing, let frame, let look else { return }
+        guard dirty, !drawing, sourceIsLog == lookIsLog, let frame, let look else { return }
         dirty = false
         drawing = true
         let current = generation

@@ -83,6 +83,46 @@ final class RWaterExposureIntegrationTests: XCTestCase {
 }
 
 final class MotionRecoveryTests: XCTestCase {
+    func testBrightSceneUsesISOHeadroomBeforeSuggestingND() throws {
+        var limits = CineExposure.Limits(minISO: 25, maxISO: 6400, minDuration: 0.0001, maxDuration: 1)
+        let current = CineExposure.Setting(iso: 63, duration: 1.0 / 137)
+        let first = MotionExposure.step(mode: .native, current: current, offset: 0, fps: 30,
+                                        limits: limits, policy: .holdShutter)
+        let next = try XCTUnwrap(first.setting)
+        XCTAssertEqual(next.duration, 1.0 / 60, accuracy: 1e-10)
+        XCTAssertEqual(next.iso, 63.0 * 60 / 137, accuracy: 1e-8)
+        XCTAssertEqual(MotionExposure.readout(current: current, fps: 30, limits: limits, status: first.status), .settling)
+        XCTAssertEqual(MotionExposure.readout(current: next, fps: 30, limits: limits, status: first.status), .cinematic)
+        limits.minISO = 54
+        let actual = MotionExposure.readout(current: current, fps: 30, limits: limits, status: .cinematic)
+        guard case .bent(let stops) = actual else { return XCTFail("Should require ND") }
+        XCTAssertEqual(stops, log2(54.0 * 137 / (63 * 60)), accuracy: 1e-8)
+    }
+
+    func testRecoveryAtBrightISOEdgeDoesNotStallInQuietZone() throws {
+        let limits = CineExposure.Limits(minISO: 63, maxISO: 6400, minDuration: 0.0001, maxDuration: 1)
+        var current = CineExposure.Setting(iso: 63, duration: 1.0 / 62)
+        var velocity = 0.0
+        for _ in 0..<120 {
+            let offset = log2(current.iso * current.duration / (63.0 / 60))
+            let step = MotionExposure.step(mode: .motion, current: current, offset: offset, fps: 30,
+                                           limits: limits, policy: .holdShutter, velocity: velocity, interval: 1.0 / 30)
+            current = try XCTUnwrap(step.setting)
+            velocity = step.velocity
+        }
+        XCTAssertEqual(current.duration, 1.0 / 60, accuracy: 1e-10)
+    }
+
+    func testFrameMeterPreservesEVAndRespondsToSceneChanges() throws {
+        var meter = MotionExposure.FrameMeter()
+        let gray = Double(AppleLog.encode(0.18))
+        XCTAssertNil(meter.offset(luma: .nan, log: true, bias: 0))
+        XCTAssertEqual(try XCTUnwrap(meter.offset(luma: gray, log: true, bias: -1.1)), 0, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(meter.offset(luma: gray, log: true, bias: 0)), -1.1, accuracy: 1e-6)
+        let bright = Double(AppleLog.encode(0.36))
+        XCTAssertEqual(try XCTUnwrap(meter.offset(luma: bright, log: true, bias: -1.1)), 1, accuracy: 1e-5)
+    }
+
     func testThirtyFPSReturnsFromFiftiethToSixtieth() throws {
         let limits = CineExposure.Limits(minISO: 50, maxISO: 6400, minDuration: 1.0 / 20000, maxDuration: 1.0 / 3)
         for iso in [200.0, 6400.0] {

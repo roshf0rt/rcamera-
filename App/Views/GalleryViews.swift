@@ -9,7 +9,7 @@ extension CaptureRecord {
     /// new grain, halation or shadows setting shows at once, not only a new preset or push/pull.
     var lookKey: String {
         "\(disabledEffects.map(\.rawValue).sorted())|\(presetID)|\(evPushPull)|\(grainLevel)|\(halationLevel)|\(shadowLift)|\(texture.map { "\($0)" } ?? "")|\(crossover ?? 0)"
-            + "|\(String(describing: editorGrade))|\(crop)|\(lutStrength ?? -1)|\(glow ?? -1)|\(String(describing: videoTrim))"
+            + "|\(String(describing: editorGrade))|\(crop)|\(lutStrength ?? -1)|\(glow ?? -1)|\(String(describing: videoTrim))|\(videoInput.rawValue)"
     }
 }
 
@@ -72,13 +72,15 @@ struct GalleryView: View {
     @State private var isSelecting = false
     @State private var picked: Set<UUID> = []
     @State private var confirmDeletePicked = false
-    @State private var pickingRAWFile = false
+    @State private var pickingFile = false
+    @State private var videoFile = false
+    @State private var importedVideo: CaptureRecord?
     @State private var pickingRAWPhoto = false
     @State private var rawPhoto: PhotosPickerItem?
     @State private var pickingVideo = false
     @State private var videoItem: PhotosPickerItem?
-    @State private var importingRAW = false
-    @State private var rawImportError: String?
+    @State private var importingMedia = false
+    @State private var importError: String?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 3), count: 3)
 
@@ -99,7 +101,23 @@ struct GalleryView: View {
         }
         .presentationBackground(.clear)
         .preferredColorScheme(.dark)
-        .fileImporter(isPresented: $pickingRAWFile, allowedContentTypes: [.rawImage]) { result in
+        .fullScreenCover(item: $importedVideo) { record in
+            RedevelopView(recordID: record.id)
+        }
+        .fileImporter(isPresented: $pickingFile, allowedContentTypes: videoFile ? [.movie] : [.rawImage]) { result in
+            if videoFile {
+                Task {
+                    await importMovie {
+                        let source = try result.get()
+                        return try await Task.detached(priority: .userInitiated) {
+                            let scoped = source.startAccessingSecurityScopedResource()
+                            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+                            return try MovieTransfer.temporaryCopy(of: source)
+                        }.value
+                    }
+                }
+                return
+            }
             Task {
                 await importRAW {
                     let url = try result.get()
@@ -126,34 +144,42 @@ struct GalleryView: View {
         }
         .photosPicker(isPresented: $pickingVideo, selection: $videoItem, matching: .videos, preferredItemEncoding: .current)
         .onChange(of: videoItem) { _, item in
-            guard let item, !importingRAW else { return }
+            guard let item, !importingMedia else { return }
             videoItem = nil
-            importingRAW = true
             Task {
-                defer { importingRAW = false }
-                do {
+                await importMovie {
                     guard let movie = try await item.loadTransferable(type: MovieTransfer.self) else {
                         throw VideoRedeveloper.Failure.cannotRead
                     }
-                    selection = try await model.importVideo(movie.url)
-                } catch { rawImportError = error.localizedDescription }
+                    return movie
+                }
             }
         }
-        .alert("Import", isPresented: Binding(get: { rawImportError != nil }, set: { if !$0 { rawImportError = nil } })) {
+        .alert("Import", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
             Button("OK", role: .cancel) {}
-        } message: { Text(rawImportError ?? "") }
+        } message: { Text(importError ?? "") }
+    }
+
+    private func importMovie(_ load: () async throws -> MovieTransfer) async {
+        guard !importingMedia else { return }
+        importingMedia = true
+        defer { importingMedia = false }
+        do {
+            let movie = try await load()
+            importedVideo = try await model.importVideo(movie.url)
+        } catch { importError = error.localizedDescription }
     }
 
     private func importRAW(_ load: () async throws -> Data) async {
-        guard !importingRAW else { return }
-        importingRAW = true
-        defer { importingRAW = false }
+        guard !importingMedia else { return }
+        importingMedia = true
+        defer { importingMedia = false }
         do {
             let data = try await load()
             let id = try await model.importRAWPhoto(data)
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) { selection = id }
         } catch {
-            rawImportError = error.localizedDescription
+            importError = error.localizedDescription
         }
     }
 
@@ -313,15 +339,16 @@ struct GalleryView: View {
 
     private var rawImportMenu: some View {
         Menu {
-            Button { pickingRAWFile = true } label: { Label("RAW from Files", systemImage: "folder") }
+            Button { videoFile = false; pickingFile = true } label: { Label("RAW from Files", systemImage: "folder") }
             Button { pickingRAWPhoto = true } label: { Label("RAW from Photos", systemImage: "photo.on.rectangle") }
+            Button { videoFile = true; pickingFile = true } label: { Label("Video from Files", systemImage: "folder") }
             Button { pickingVideo = true } label: { Label("Video from Photos", systemImage: "film") }
         } label: {
-            if importingRAW { ProgressView() }
+            if importingMedia { ProgressView() }
             else { Image(systemName: "plus") }
         }
         .accessibilityLabel("Import RAW or video")
-        .disabled(importingRAW)
+        .disabled(importingMedia)
     }
 
     private var pickedRecords: [CaptureRecord] { model.captures.filter { picked.contains($0.id) } }

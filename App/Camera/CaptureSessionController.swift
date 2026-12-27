@@ -504,7 +504,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     /// The test change in flight: the offset before it, its size in stops, and the steps waited since.
     private var meterProbe: (before: Double, exposure: Double, stops: Double, steps: Int)?
     private var stableMeterTicks = 0
-    /// A meter that did not answer is tried again after this time.
+    private var frameMeter = MotionExposure.FrameMeter()
     /// Catches a meter read the wrong way while the loop runs (see `MeterWatch`).
     private var meterWatch = MeterWatch()
     /// The ETTR bias the manual loop used last; nil while the meter is being tested or native AE runs.
@@ -544,6 +544,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private let mainsHz: Int? = nil
     private var lastCineState: CineState?
     private var lastReport = Date.distantPast
+    private var lastMeterLog = Date.distantPast
     private var meterDetail = ""
     /// The shutter cap of `cappedStep` is in force, and whether it has been lifted to the frame time.
     private var capHeld = false
@@ -626,6 +627,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         motionStrikes = 0
         resetGlide()
         meterProbe = nil
+        frameMeter = MotionExposure.FrameMeter()
         stableMeterTicks = 0
         ettrInForce = nil
     }
@@ -644,14 +646,16 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         guard current.duration.isFinite, current.duration > 0, current.iso.isFinite, current.iso > 0 else { return }
         var status: MotionExposure.Status?
         if motionEnabled {
-            if !userLocked, !recordingExposureLock, meterProbe == nil,
-               meterSign == 0 || (recordingActive && meterSign == nil) || !device.exposureTargetOffset.isFinite {
-                // A failed probe must not return to unrestricted AE in preview
-                // or trigger another brightness pulse every ten seconds.
-                ettrInForce = nil
-                status = cappedStep(device: device, current: current)
-            } else if !userLocked, !recordingExposureLock, device.isExposureModeSupported(.custom) {
-                status = motionStep(device: device, current: current)
+            if !userLocked, !recordingExposureLock, device.isExposureModeSupported(.custom) {
+                if !device.exposureTargetOffset.isFinite || (recordingActive && meterSign == nil && meterProbe == nil) {
+                    if meterSign != 0 { resetMotion(); meterSign = 0 }
+                }
+                if meterSign == 0 && (pictureLuma.map { Date().timeIntervalSince($0.at) > 0.75 } ?? true) {
+                    if motionMode == .motion { resetMotion() }
+                    status = cappedStep(device: device, current: current)
+                } else {
+                    status = motionStep(device: device, current: current)
+                }
             } else {
                 status = lastCineState?.status
                 if userLocked {
@@ -669,6 +673,13 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 }
             }
         }
+        if let requested = status {
+            let format = device.activeFormat
+            let limits = CineExposure.Limits(minISO: Double(format.minISO), maxISO: Double(format.maxISO),
+                                             minDuration: format.minExposureDuration.seconds,
+                                             maxDuration: format.maxExposureDuration.seconds)
+            status = MotionExposure.readout(current: current, fps: videoFPS, limits: limits, status: requested)
+        }
         let state = CineState(
             shutter: CineExposure.shutterText(current.duration),
             angle: CineExposure.shutterAngle(duration: current.duration, fps: videoFPS),
@@ -680,6 +691,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         )
         // A new light is reported at once, numbers at most 8 times a second.
         let statusChanged = state.status != lastCineState?.status
+        if motionEnabled, Date().timeIntervalSince(lastMeterLog) >= 3 {
+            lastMeterLog = Date()
+            let required = current.iso * current.duration / CineExposure.shutter(fps: videoFPS)
+            Diagnostics.log("motion.sample fps=\(videoFPS) shutter=\(state.shutter) iso=\(state.iso) iso180=\(Int(required.rounded())) min=\(device.activeFormat.minISO) max=\(device.activeFormat.maxISO) ev=\(device.exposureTargetBias) \(meterDetail)")
+        }
         guard state != lastCineState, statusChanged || Date().timeIntervalSince(lastReport) > 0.12 else { return }
         lastCineState = state
         lastReport = Date()
@@ -716,14 +732,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             capHeld = true
         }
         meterDetail = String(format: "auto, shutter cap 1/%d · ISO %d–%d", Int((1 / cap).rounded()), Int(limits.minISO), Int(limits.maxISO))
-        let ratio = current.duration / reference
-        if ratio > 1.025 { return .bent(stops: log2(reference / current.duration)) }
-        if ratio >= 0.975 { return .cinematic }
-        // A shorter shutter at an ISO well above the lowest is the camera's own choice, not bright light: it is its
-        // auto exposure that splits the light, and here it cannot be told to do otherwise. Say so, not ND.
-        if current.iso > limits.minISO * 3 { return .handedOver(tooBright: false) }
-        if ratio >= 0.7 { return .settling }
-        return .bent(stops: log2(reference / current.duration))
+        // The HUD compares the actual pair against both ISO limits.
+        return .cinematic
     }
 
     /// Lifts the shutter cap of `cappedStep`. The device is locked for configuration by the caller.
@@ -756,7 +766,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         )
         // The camera's meter: in custom exposure it still reports how far the picture is from its target,
         // with the EV wheel's bias added, as Kino's AutoMotion reads it.
-        let raw = Double(device.exposureTargetOffset)
+        let raw = meterSign == 0 ? 0.0 : Double(device.exposureTargetOffset)
         guard raw.isFinite, limits.minISO > 0, limits.maxISO.isFinite, limits.maxISO >= limits.minISO,
               limits.minDuration > 0, limits.maxDuration.isFinite, limits.maxDuration >= limits.minDuration
         else { return .settling }
@@ -770,18 +780,33 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
         // Never calibrate during a format transition or while native AE is still
         // undoing the probe. Its response can otherwise reverse the measured sign.
-        if motionMode == .native, meterProbe == nil, meterSign != 0 {
+        if motionMode == .native, meterProbe == nil {
             if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
                 stableMeterTicks = 0
                 return .settling
             }
-            stableMeterTicks = !device.isAdjustingExposure && abs(offset) < 0.25 ? stableMeterTicks + 1 : 0
-            guard stableMeterTicks >= 3 else { return .settling }
+            let stable = !device.isAdjustingExposure && (meterSign == 0 || abs(offset) < 0.25)
+            stableMeterTicks = stable ? stableMeterTicks + 1 : 0
+            if stableMeterTicks < 3 {
+                // Some formats keep reporting "adjusting" or a nonzero offset
+                // indefinitely. Never wait forever or probe a moving scene.
+                guard Date().timeIntervalSince(lastMotionStep) > 1, pictureLuma != nil else { return .settling }
+                meterSign = 0
+            }
         }
         guard let sign = meterSign else {
             ettrInForce = nil
             return testMeter(device: device, current: current, offset: offset, limits: limits)
+        }
+        var measured = offset * sign
+        if sign == 0 {
+            // Wait for a fresh frame after native AE has undone any probe.
+            guard let sample = pictureLuma, Date().timeIntervalSince(sample.at) <= 0.75,
+                  motionMode == .motion || sample.at.timeIntervalSince(lastMotionStep) >= 0.2,
+                  let value = frameMeter.offset(luma: sample.value, log: currentAppleLog,
+                                                bias: Double(device.exposureTargetBias)) else { return .settling }
+            measured = value
         }
         // ETTR for Log: the guard follows the latest clipping reading, a fresh one or none.
         // Each reading moves the guard once; with none for a second the plain target applies.
@@ -801,18 +826,18 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         // white while it says too dark). The picture itself tells: then the camera's exposure takes over and the
         // meter is tested again. A dark scene that is simply dark reads dark on both and is left alone.
         let luma = pictureLuma.flatMap { Date().timeIntervalSince($0.at) < 1 ? $0.value : nil }
-        if motionMode == .motion, meterWatch.check(offset: offset * sign, pictureLuma: luma, current: current) {
+        if sign != 0, motionMode == .motion, meterWatch.check(offset: measured, pictureLuma: luma, current: current) {
             resetMotion()
             meterSign = 0
             highlightGuard = HighlightGuard()
             guardReadingTime = nil
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-            meterDetail = "meter read the wrong way: testing again"
+            meterDetail = "meter inconsistent: using frame brightness"
             return .noMeter
         }
         if motionMode != .motion { meterWatch.reset() }
         ettrInForce = bias
-        meterDetail = String(format: "meter %+.2f · ISO %d–%d · %@", offset * sign, Int(limits.minISO), Int(limits.maxISO), sign > 0 ? "+" : "−")
+        meterDetail = String(format: "meter %+.2f · ISO %d–%d · %@", measured, Int(limits.minISO), Int(limits.maxISO), sign == 0 ? "frame" : (sign > 0 ? "+" : "−"))
         if ettrTarget > 0 { meterDetail += String(format: " · ETTR %+.1f", bias) }
         // Stepping every frame, the camera's reading lags the last setting by a frame or two; the held-shutter loop
         // builds on what it last asked for, so no step is lost or taken twice.
@@ -824,7 +849,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let decision = MotionExposure.step(
             mode: motionMode,
             current: base,
-            offset: offset * sign,
+            offset: measured,
             fps: videoFPS,
             limits: limits,
             mainsHz: mainsHz,
@@ -886,8 +911,10 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let sign = abs(applied - probe.stops) < 0.15
             ? MotionExposure.Meter.sign(before: probe.before, after: offset, stops: applied) : 0
         meterProbe = nil
+        frameMeter = MotionExposure.FrameMeter()
         stableMeterTicks = 0
         meterSign = sign
+        lastMotionStep = Date()
         Diagnostics.log("motion.probe sign=\(sign) fps=\(videoFPS)")
         // Back to the camera's own exposure: the loop takes it from there once the light has stood within reach.
         motionMode = .native

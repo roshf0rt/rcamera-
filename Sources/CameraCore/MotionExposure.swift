@@ -45,6 +45,41 @@ public enum MotionExposure {
         case noMeter
     }
 
+    /// A fallback for devices whose custom-exposure offset does not respond.
+    /// Anchor to the actual frame metered by iOS, including its EV setting.
+    /// Once on manual exposure use the same ramp as the hardware meter.
+    public struct FrameMeter: Sendable {
+        private var targetEV: Double?
+        public init() {}
+
+        public mutating func offset(luma: Double, log: Bool, bias: Double) -> Double? {
+            guard luma.isFinite, (0...1).contains(luma), bias.isFinite else { return nil }
+            let linear = log ? Double(AppleLog.decode(Float(luma))) : pow(luma, 2.2)
+            let measured = log2(max(0.0001, linear))
+            if targetEV == nil { targetEV = measured - bias }
+            guard let targetEV else { return nil }
+            return min(4, max(-4, measured - targetEV - bias))
+        }
+    }
+
+    /// Show the exposure actually delivered, even when the device is still
+    /// applying the last request. ND describes the remaining deficit at min ISO.
+    public static func readout(current: CineExposure.Setting, fps: Int, limits: CineExposure.Limits,
+                               status: Status) -> Status {
+        switch status {
+        case .noMeter, .settling, .handedOver: return status
+        case .cinematic, .bent: break
+        }
+        let reference = CineExposure.shutter(fps: fps)
+        let ratio = current.duration / reference
+        if abs(ratio - 1) <= 0.005 {
+            return status == .cinematic ? .cinematic : .settling
+        }
+        let gap = shortfall(exposure: current.iso * current.duration, reference: reference, limits: limits)
+        guard gap.stops > 0 else { return .settling }
+        return .bent(stops: gap.tooBright ? gap.stops : -gap.stops)
+    }
+
     /// Native AE fallback when the exposure offset is not reliable. Keep
     /// the cap at half a frame until the ISO required there exceeds the
     /// sensor's limit. Use a smaller threshold on the way back to avoid pumping.
@@ -242,7 +277,11 @@ public enum MotionExposure {
             let demand = over - error
             let preference = min(max(demand, 0), 0.28) * min(max((0.85 - demand) / 0.57, 0), 1)
             let adjusted = error + preference
-            let deadband = over > 0 && demand <= 0.28 ? 0.0 : glideQuiet
+            // The quiet zone used to strand the shutter just short of 180°
+            // even after the metered target came back into the ISO range.
+            let below = log2(current.iso * current.duration / (limits.minISO * reference))
+            let recovering = (over > 0 && demand <= 0.28) || (below < 0 && below - error >= -0.0001)
+            let deadband = recovering ? 0.0 : glideQuiet
             let quiet = abs(adjusted) <= deadband ? 0 : adjusted - deadband * (adjusted > 0 ? 1 : -1)
             let wanted = min(max(-quiet * glideGain, -glideSpeed), glideSpeed)
             let change = glideAccel * dt
@@ -252,7 +291,11 @@ public enum MotionExposure {
             exposure = current.iso * current.duration * pow(2, speed * dt)
         }
         let iso = exposure / reference
-        if iso >= limits.minISO, iso <= limits.maxISO {
+        // At the ISO boundary a sub-per-mille residual is smaller than the
+        // device command threshold. Finish the move instead of stalling there.
+        let tolerance = mode == .motion ? 0.001 : 0
+        if iso >= limits.minISO * (1 - tolerance), iso <= limits.maxISO * (1 + tolerance) {
+            let iso = min(limits.maxISO, max(limits.minISO, iso))
             let status: Status = abs(error) < 0.5 ? .cinematic : .settling
             return Decision(mode: .motion, setting: .init(iso: iso, duration: reference), status: status, velocity: speed)
         }
