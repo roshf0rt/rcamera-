@@ -173,3 +173,48 @@ final class MotionRecoveryTests: XCTestCase {
         }
     }
 }
+
+final class CameraPipelineRegressionTests: XCTestCase {
+    func testThirtyFPSWhenMeterFailsAtOneFortieth() throws {
+        let limits = CineExposure.Limits(minISO: 54, maxISO: 5184, minDuration: 1.0 / 20000, maxDuration: 1.0 / 3)
+        let current = CineExposure.Setting(iso: 169, duration: 1.0 / 40)
+        let cap = MotionExposure.fallbackCap(current: current, fps: 30, limits: limits, lifted: false)
+        XCTAssertEqual(cap, 1.0 / 60, accuracy: 1e-9)
+        let step = MotionExposure.step(mode: .native, current: current, offset: 0, fps: 30, limits: limits, policy: .holdShutter)
+        let result = try XCTUnwrap(step.setting)
+        XCTAssertEqual(result.duration, cap, accuracy: 1e-9)
+        XCTAssertEqual(result.iso, 253.5, accuracy: 1e-6)
+        let dark = CineExposure.Setting(iso: 5184, duration: cap)
+        XCTAssertEqual(MotionExposure.fallbackCap(current: dark, fps: 30, limits: limits, lifted: false), 1.0 / 30, accuracy: 1e-9)
+        XCTAssertEqual(MotionExposure.fallbackCap(current: current, fps: 30, limits: limits, lifted: true), cap)
+    }
+
+    func testLogEVInLinearLightAndZoneOrder() throws {
+        var edit = PhotoEdit()
+        edit.exposure = 1
+        edit.grade.shadows = 1
+        edit.grade.highlights = -1
+        var a = LookAdjustments.neutral
+        a.editor = edit.grade
+        let light = try XCTUnwrap(LogLight.split(edit: edit, log: true, adjustments: &a))
+        XCTAssertEqual(a.postExposure, 0)
+        XCTAssertEqual(a.editor.shadows, 0)
+        XCTAssertEqual(a.editor.highlights, 0)
+        XCTAssertEqual(AppleLog.decode(light.apply(0.49)), AppleLog.decode(0.49) * 2, accuracy: 0.00001)
+        XCTAssertEqual(AppleLog.decode(light.apply(0.19)), AppleLog.decode(0.19) * 4, accuracy: 0.00001)
+        XCTAssertEqual(light.apply(0.88), 0.88, accuracy: 0.00001)
+        edit.disabled = EditEffect.light
+        XCTAssertEqual(LogLight(edit: edit.effective()).apply(0.49), 0.49)
+    }
+
+    func testSDRRetainsDisplayAdjustments() {
+        var edit = PhotoEdit()
+        edit.exposure = -0.3
+        edit.grade.highlights = 0.55
+        var a = LookAdjustments.neutral
+        a.editor = edit.grade
+        XCTAssertNil(LogLight.split(edit: edit, log: false, adjustments: &a))
+        XCTAssertEqual(a.postExposure, -0.3, accuracy: 1e-9)
+        XCTAssertEqual(a.editor.highlights, 0.55)
+    }
+}

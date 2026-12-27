@@ -14,6 +14,7 @@ final class FilmLook: @unchecked Sendable {
     private let upload: Upload
     /// Neutral display conversion blended at zero creative LUT strength for Log clips.
     let logBase: FilmLook?
+    let logLight: LogLight?
 
     private final class Upload: @unchecked Sendable {
         let lock = NSLock()
@@ -26,16 +27,18 @@ final class FilmLook: @unchecked Sendable {
         self.halation = halation
         self.adjustments = adjustments
         logBase = nil
+        logLight = nil
         upload = Upload()
     }
 
-    private init(lut: LUT3D?, grain: Double, halation: Double, adjustments: LookAdjustments, upload: Upload, logBase: FilmLook? = nil) {
+    private init(lut: LUT3D?, grain: Double, halation: Double, adjustments: LookAdjustments, upload: Upload, logBase: FilmLook? = nil, logLight: LogLight? = nil) {
         self.lut = lut
         self.grain = grain
         self.halation = halation
         self.adjustments = adjustments
         self.upload = upload
         self.logBase = logBase
+        self.logLight = logLight
     }
 
     static let identity = FilmLook(lut: nil, grain: 0)
@@ -48,19 +51,19 @@ final class FilmLook: @unchecked Sendable {
     /// The same look with grain or halation switched off by the camera-screen toggles.
     func with(grain grainOn: Bool, halation halationOn: Bool) -> FilmLook {
         if grainOn, halationOn { return self }
-        return FilmLook(lut: lut, grain: grainOn ? grain : 0, halation: halationOn ? halation : 0, adjustments: adjustments, upload: upload, logBase: logBase)
+        return FilmLook(lut: lut, grain: grainOn ? grain : 0, halation: halationOn ? halation : 0, adjustments: adjustments, upload: upload, logBase: logBase, logLight: logLight)
     }
 
     /// The same look with other regulator values. The LUT upload is shared, so this costs nothing on the GPU.
     func with(adjustments change: (inout LookAdjustments) -> Void) -> FilmLook {
         var next = adjustments
         change(&next)
-        return FilmLook(lut: lut, grain: grain, halation: halation, adjustments: next, upload: upload, logBase: logBase)
+        return FilmLook(lut: lut, grain: grain, halation: halation, adjustments: next, upload: upload, logBase: logBase, logLight: logLight)
     }
 
     /// The same LUT with other amounts and regulators, for live editing. The LUT upload is shared.
-    func with(grain: Double, halation: Double, adjustments: LookAdjustments, logBase: FilmLook? = nil) -> FilmLook {
-        FilmLook(lut: lut, grain: grain, halation: halation, adjustments: adjustments, upload: upload, logBase: logBase)
+    func with(grain: Double, halation: Double, adjustments: LookAdjustments, logBase: FilmLook? = nil, logLight: LogLight? = nil) -> FilmLook {
+        FilmLook(lut: lut, grain: grain, halation: halation, adjustments: adjustments, upload: upload, logBase: logBase, logLight: logLight)
     }
 
     /// The LUT as a 3D half-float texture, red along x. Created on first use.

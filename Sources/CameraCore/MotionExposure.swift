@@ -45,6 +45,19 @@ public enum MotionExposure {
         case noMeter
     }
 
+    /// Native AE fallback when the exposure offset is not reliable. Keep
+    /// the cap at half a frame until the ISO required there exceeds the
+    /// sensor's limit. Use a smaller threshold on the way back to avoid pumping.
+    public static func fallbackCap(current: CineExposure.Setting, fps: Int,
+                                   limits: CineExposure.Limits, lifted: Bool) -> Double {
+        let frame = min(limits.maxDuration, 1 / Double(max(1, fps)))
+        let reference = min(frame, max(limits.minDuration, CineExposure.shutter(fps: fps)))
+        let isoNeeded = current.iso * current.duration / reference
+        if lifted && isoNeeded > limits.maxISO * 0.94 { return frame }
+        if current.iso >= limits.maxISO * 0.995 && current.duration >= reference * 0.99 { return frame }
+        return reference
+    }
+
     /// Which way the camera's meter reads, found out on the device itself: the loop makes the picture a little
     /// brighter (or darker), waits for the meter, and sees which way `exposureTargetOffset` moved. The sign of
     /// the offset is then no guess, and a meter that does not move is caught instead of steered by.

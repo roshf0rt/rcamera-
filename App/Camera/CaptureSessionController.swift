@@ -331,6 +331,10 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             highlightGuard = HighlightGuard()
             guardReadingTime = nil
             meterSign = nil
+            if capHeld, let old = videoInput?.device, (try? old.lockForConfiguration()) != nil {
+                releaseCap(on: old)
+                old.unlockForConfiguration()
+            }
             session.beginConfiguration()
             session.automaticallyConfiguresCaptureDeviceForWideColor = false
             // The outgoing Log format can require 10-bit YUV that a photo input
@@ -450,13 +454,16 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
 
     /// Sets how far a camera's frames are turned, and turns them at once when it is the camera in use.
-    func setPortraitAngle(_ angle: CGFloat, deviceID: String) {
-        sessionQueue.async {
-            guard self.portraitAngles[deviceID] != angle else { return }
-            self.portraitAngles[deviceID] = angle
-            guard self.videoInput?.device.uniqueID == deviceID else { return }
-            for connection in [self.previewOutput, self.recordOutput, self.photoOutput].compactMap({ $0.connection(with: .video) }) {
-                self.rotate(connection)
+    func setPortraitAngle(_ angle: CGFloat, deviceID: String) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            sessionQueue.async {
+                defer { done.resume() }
+                guard self.portraitAngles[deviceID] != angle else { return }
+                self.portraitAngles[deviceID] = angle
+                guard self.videoInput?.device.uniqueID == deviceID else { return }
+                for output in [self.previewOutput, self.recordOutput, self.photoOutput] as [AVCaptureOutput] {
+                    if let connection = output.connection(with: .video) { self.rotate(connection) }
+                }
             }
         }
     }
@@ -465,9 +472,9 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         let angle = portraitAngle
         if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle { connection.videoRotationAngle = angle }
         // Mirroring is the grader's job, so the connection never mirrors.
-        if connection.isVideoMirroringSupported, connection.isVideoMirrored {
+        if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = false
+            if connection.isVideoMirrored { connection.isVideoMirrored = false }
         }
     }
 
@@ -495,7 +502,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     private var meterProbe: (before: Double, exposure: Double, stops: Double, steps: Int)?
     private var stableMeterTicks = 0
     /// A meter that did not answer is tried again after this time.
-    private var meterRetryAt = Date.distantPast
     /// Catches a meter read the wrong way while the loop runs (see `MeterWatch`).
     private var meterWatch = MeterWatch()
     /// The ETTR bias the manual loop used last; nil while the meter is being tested or native AE runs.
@@ -576,6 +582,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             self.motionEnabled = video && autoMotion
             // A new frame rate or a new switch-on starts the loop from the camera's own exposure again.
             if !self.motionEnabled || !wasOn || fpsChanged || policyChanged {
+                if !wasOn || fpsChanged { self.meterSign = nil }
                 self.resetMotion()
             }
             // Holding the shutter, the loop turns the ISO every frame, in small steps; the classic loop ten times a second.
@@ -634,8 +641,11 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         guard current.duration.isFinite, current.duration > 0, current.iso.isFinite, current.iso > 0 else { return }
         var status: MotionExposure.Status?
         if motionEnabled {
-            if recordingActive, !userLocked, !recordingExposureLock, (meterSign ?? 0) == 0, meterProbe == nil {
-                // Never flash a 0.6 EV calibration probe into a take.
+            if !userLocked, !recordingExposureLock, meterProbe == nil,
+               meterSign == 0 || (recordingActive && meterSign == nil) || !device.exposureTargetOffset.isFinite {
+                // A failed probe must not return to unrestricted AE in preview
+                // or trigger another brightness pulse every ten seconds.
+                ettrInForce = nil
                 status = cappedStep(device: device, current: current)
             } else if !userLocked, !recordingExposureLock, device.isExposureModeSupported(.custom) {
                 status = motionStep(device: device, current: current)
@@ -687,22 +697,25 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         )
         let longest = min(limits.maxDuration, 1 / Double(max(videoFPS, 1)))
         let reference = min(max(CineExposure.referenceShutter(fps: videoFPS, mainsHz: mainsHz), limits.minDuration), longest)
-        if current.iso >= limits.maxISO * 0.9 { capLifted = true } else if current.iso < limits.maxISO * 0.6 { capLifted = false }
-        let cap = capLifted ? longest : reference
+        let cap = MotionExposure.fallbackCap(current: current, fps: videoFPS, limits: limits, lifted: capLifted)
+        capLifted = cap > reference
         if (try? device.lockForConfiguration()) != nil {
-            if abs(device.activeMaxExposureDuration.seconds - cap) / cap > 0.01 {
-                device.activeMaxExposureDuration = CMTime(seconds: cap, preferredTimescale: 1_000_000)
-            }
             if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
+            }
+            let active = device.activeMaxExposureDuration.seconds
+            if !active.isFinite || abs(active - cap) / cap > 0.001 {
+                let requested = CMTime(seconds: cap, preferredTimescale: 600_000_000)
+                device.activeMaxExposureDuration = min(max(requested, format.minExposureDuration), format.maxExposureDuration)
+                Diagnostics.log("motion.ae fps=\(videoFPS) cap=\(CineExposure.shutterText(cap)) iso=\(device.iso)")
             }
             device.unlockForConfiguration()
             capHeld = true
         }
         meterDetail = String(format: "auto, shutter cap 1/%d · ISO %d–%d", Int((1 / cap).rounded()), Int(limits.minISO), Int(limits.maxISO))
         let ratio = current.duration / reference
-        if ratio > 1.15 { return .bent(stops: log2(reference / current.duration)) }
-        if ratio >= 0.85 { return .cinematic }
+        if ratio > 1.025 { return .bent(stops: log2(reference / current.duration)) }
+        if ratio >= 0.975 { return .cinematic }
         // A shorter shutter at an ISO well above the lowest is the camera's own choice, not bright light: it is its
         // auto exposure that splits the light, and here it cannot be told to do otherwise. Say so, not ND.
         if current.iso > limits.minISO * 3 { return .handedOver(tooBright: false) }
@@ -767,19 +780,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             ettrInForce = nil
             return testMeter(device: device, current: current, offset: offset, limits: limits)
         }
-        if sign == 0 {
-            ettrInForce = nil
-            // The meter did not answer: the camera's own exposure runs, and the test is tried again later.
-            if device.exposureMode != .continuousAutoExposure, device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            if Date() > meterRetryAt {
-                meterSign = nil
-                stableMeterTicks = 0
-            }
-            meterDetail = String(format: "no meter %+.2f", raw)
-            return .noMeter
-        }
         // ETTR for Log: the guard follows the latest clipping reading, a fresh one or none.
         // Each reading moves the guard once; with none for a second the plain target applies.
         var bias = 0.0
@@ -801,7 +801,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         if motionMode == .motion, meterWatch.check(offset: offset * sign, pictureLuma: luma, current: current) {
             resetMotion()
             meterSign = 0
-            meterRetryAt = Date().addingTimeInterval(3)
             highlightGuard = HighlightGuard()
             guardReadingTime = nil
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
@@ -869,7 +868,6 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         guard var probe = meterProbe else {
             guard let change = MotionExposure.Meter.probe(current: current, limits: limits) else {
                 meterSign = 0
-                meterRetryAt = Date().addingTimeInterval(10)
                 return .noMeter
             }
             meterProbe = (before: offset, exposure: current.iso * current.duration, stops: change.stops, steps: 0)
@@ -887,7 +885,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
         meterProbe = nil
         stableMeterTicks = 0
         meterSign = sign
-        if sign == 0 { meterRetryAt = Date().addingTimeInterval(10) }
+        Diagnostics.log("motion.probe sign=\(sign) fps=\(videoFPS)")
         // Back to the camera's own exposure: the loop takes it from there once the light has stood within reach.
         motionMode = .native
         motionStrikes = 0

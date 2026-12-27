@@ -58,6 +58,9 @@ private struct GradeParams {
     var variance: Float = 0
     var sampleX: Float = 1
     var sampleY: Float = 1
+    var logEV: Float = 0
+    var logShadows: Float = 0
+    var logHighlights: Float = 0
 }
 
 /// The viewfinder's aids for one frame (`ExposureAssist`). Only the viewfinder stream asks for them.
@@ -249,6 +252,12 @@ final class MetalGrader: @unchecked Sendable {
         // looks the same in the viewfinder, in 4K and in a 12 MP photo. Grain size scales it further.
         let regulators = RegulatorUniforms(look.adjustments)
         params.grainScale = Float(max(1, Double(min(crop.width, crop.height)) / 1080) * regulators.grainSizeScale)
+        // Source light is evaluated before the cached display transform.
+        if let light = look.logLight {
+            params.logEV = light.ev
+            params.logShadows = light.shadows
+            params.logHighlights = light.highlights
+        }
         params.exposure = Float(regulators.exposure)
         params.highlightStrength = Float(look.adjustments.highlightCurve.strength)
         params.contrast = Float(regulators.contrast)

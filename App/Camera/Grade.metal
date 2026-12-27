@@ -63,6 +63,9 @@ struct GradeParams {
     float variance;
     float sampleX;
     float sampleY;
+    float logEV;
+    float logShadows;
+    float logHighlights;
 };
 
 constant float3 kLuma = float3(0.299, 0.587, 0.114);
@@ -146,9 +149,25 @@ static float dynamicRange(float x, constant GradeParams &p) {
     return x;
 }
 
+// Apple Log 1 and 2 have the same transfer function. Apply a single gain
+// to the three linear channels so the exposure does not shift chromaticity.
+static float3 sourceLight(float3 code, constant GradeParams &p) {
+    if (p.logEV == 0.0f && p.logShadows == 0.0f && p.logHighlights == 0.0f) return code;
+    float level = dot(code, float3(0.2627f, 0.6780f, 0.0593f));
+    float stops = p.logEV + p.logShadows * (1.0f - smoothstep(0.20f, 0.49f, level))
+                          + p.logHighlights * smoothstep(0.49f, 0.82f, level);
+    constexpr float r0 = -0.05641088f, rt = 0.01f, c = 47.28711236f;
+    constexpr float beta = 0.00964052f, g = 0.08550479f, d = 0.69336945f;
+    float3 scene = select(sqrt(max(code, float3(0.0f)) / c) + r0,
+                          exp2((code - d) / g) - beta, code >= c * (rt-r0) * (rt-r0));
+    scene = max(scene * exp2(stops), float3(r0));
+    return saturate(select(c * (scene - r0) * (scene - r0),
+                           g * log2(max(scene + beta, float3(1e-8f))) + d, scene >= rt));
+}
+
 /// The manual regulators, in the order `ToneMath.regulate` runs them.
 static float3 regulate(float3 c, constant GradeParams &p) {
-    c *= p.exposure;
+    c = sourceLight(c, p) * p.exposure;
     c = float3(toneRegion(c.r, p), toneRegion(c.g, p), toneRegion(c.b, p));
     c = (c - 0.5) * p.contrast + 0.5;
     c = c * (1.0 - 0.25 * p.fade) + 0.12 * p.fade;

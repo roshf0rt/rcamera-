@@ -355,11 +355,16 @@ final class CameraEngine {
         zoomReading = ZoomStop.reading(zoom: absoluteZoom, stops: zoomStops, focalLengths: focalLengths, normalize: false)
     }
 
+    @ObservationIgnored private var returnCamera: (lens: LensID, zoom: Double) = (.wide, 1)
+
     func flipCamera() {
         guard !isRecording, phase == .idle else { return }
-        let target: LensID = lens == .front ? .wide : .front
+        if lens != .front { returnCamera = (lens, digitalZoom) }
+        let target: LensID = lens == .front ? returnCamera.lens : .front
         let previousZoom = digitalZoom
-        digitalZoom = 1
+        queuedZoom = nil
+        queuedPinch = nil
+        digitalZoom = lens == .front ? returnCamera.zoom : 1
         if !send(.switchDevice(target)) { digitalZoom = previousZoom }
     }
 
@@ -452,7 +457,10 @@ final class CameraEngine {
     private func reconfigure() {
         let switchingLens = phase == .reconfiguringLens
         let started = Diagnostics.now
-        if switchingLens { showsSwitchBlur = true }
+        if switchingLens {
+            controller.hub.holdPreview()
+            showsSwitchBlur = true
+        }
         send(.reconfigurationSessionDidStart)
         Task {
             if phase == .reconfiguringMode, mode == .video { _ = await controller.requestMicrophoneAccess() }
@@ -462,7 +470,20 @@ final class CameraEngine {
                 if !Task.isCancelled { showsSwitchBlur = true }
             }
             let info = await applyConfig()
-            if info.didReconfigure {
+            if switchingLens {
+                // A front camera can switch the source from Apple Log to SDR.
+                // Don't reveal the new feed through the old transfer function.
+                let deadline = Diagnostics.now + 0.45
+                while lookSource != source && Diagnostics.now < deadline && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(8))
+                }
+                if lookSource != source {
+                    controller.hub.configure(look: .identity, logLook: nil,
+                        aspect: mode == .photo ? settings.aspect : .ratio16x9,
+                        mirror: mirrorsOutput, crossfade: false)
+                }
+            }
+            if info.didReconfigure || switchingLens {
                 Diagnostics.log("camera.configured front=\(lens == .front)", since: started)
                 let fresh = await waitForFreshFrames()
                 Diagnostics.log("camera.preview fresh=\(fresh)", since: started)
@@ -532,7 +553,7 @@ final class CameraEngine {
         appleLogActive = info.appleLogActive
         appleLog2Active = info.appleLog2Active
         if !info.frameRates.isEmpty { frameRates = info.frameRates }
-        settleRotation(deviceID: info.deviceID)
+        await settleRotation(deviceID: info.deviceID)
         syncExposure()
         // Apple Log asked for, but the selected camera/format cannot deliver it: say so once.
         if mode == .video, settings.appleLogVideo, !appleLogActive || (settings.appleLog2 && !appleLog2Active) {
@@ -562,37 +583,27 @@ final class CameraEngine {
         return "\(format.width >= 3840 ? "4K" : "\(format.height)p") \(format.fps) fps"
     }
 
-    /// Back cameras turn a quarter turn to stand upright. Front cameras are measured with a rotation
-    /// coordinator while the phone is upright, since newer ones (the square sensor of iPhone 17) are mounted
-    /// differently; and if their frames still arrive lying down, they are turned a quarter turn back.
-    private func settleRotation(deviceID: String?) {
-        guard let deviceID, let device = AVCaptureDevice(uniqueID: deviceID) else { return }
-        if let known = portraitAngles[deviceID] {
-            rotationAngle = known
-            return
-        }
-        guard device.position == .front else {
+    /// Resolve orientation before unfreezing the preview. Some front formats
+    /// are already portrait. Never rotate a second time on a delayed timer.
+    private func settleRotation(deviceID: String?) async {
+        guard let deviceID else { return }
+        guard lens == .front, let device = AVCaptureDevice(uniqueID: deviceID) else {
             rotationAngle = 90
             return
         }
-        var angle: CGFloat = 90
-        if deviceOrientation == .portrait {
-            let measured = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil).videoRotationAngleForHorizonLevelCapture
-            angle = Self.quarterTurn(measured)
+        let size = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        var angle = portraitAngles[deviceID] ?? 90
+        if portraitAngles[deviceID] == nil, deviceOrientation == .portrait {
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+            angle = Self.quarterTurn(coordinator.videoRotationAngleForHorizonLevelCapture)
+            portraitAngles[deviceID] = angle
         }
-        apply(angle: angle, deviceID: deviceID, remember: deviceOrientation == .portrait)
-        Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard let self, self.lens == .front, let geometry = self.controller.hub.currentGeometry,
-                  geometry.source.width > geometry.source.height * 1.05 else { return }
-            self.apply(angle: Self.quarterTurn(angle - 90), deviceID: deviceID, remember: true)
+        let swapsAxes = angle == 90 || angle == 270
+        if size.width != size.height && (size.width > size.height) != swapsAxes {
+            angle = Self.quarterTurn(angle - 90)
         }
-    }
-
-    private func apply(angle: CGFloat, deviceID: String, remember: Bool) {
-        if remember { portraitAngles[deviceID] = angle }
         rotationAngle = angle
-        controller.setPortraitAngle(angle, deviceID: deviceID)
+        await controller.setPortraitAngle(angle, deviceID: deviceID)
     }
 
     /// 0, 90, 180 or 270.

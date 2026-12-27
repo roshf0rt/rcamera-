@@ -15,7 +15,7 @@ struct RedevelopView: View {
     private var rendered: PhotoEdit {
         guard let heldTab else { return edit.effective() }
         var previewEdit = edit
-        previewEdit.toggleGroup(heldTab.effects)
+        previewEdit.toggleGroup(effects(for: heldTab))
         return previewEdit.effective()
     }
     @State private var edit = PhotoEdit()
@@ -57,6 +57,8 @@ struct RedevelopView: View {
         record?.importedRAWExtension == nil ? model.visiblePresets : [AppModel.importedOriginalPreset] + model.visiblePresets
     }
 
+    private var arri: Bool { hasPair && edit.presetID == ArriLook.presetID }
+
     private struct ReferenceKey: Equatable {
         var crop: PhotoCrop
         var ready: Bool
@@ -83,7 +85,7 @@ struct RedevelopView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay(alignment: .top) {
                             if let heldTab {
-                                Text((heldTab.effects.isSubset(of: edit.disabled) ? "With " : "Without ") + heldTab.rawValue).font(.caption.bold())
+                                Text((effects(for: heldTab).isSubset(of: edit.disabled) ? "With " : "Without ") + heldTab.rawValue).font(.caption.bold())
                                     .padding(8).background(.black.opacity(0.75), in: Capsule())
                                     .padding(6).allowsHitTesting(false)
                             }
@@ -185,7 +187,7 @@ struct RedevelopView: View {
     private var previewArea: some View {
         ZStack {
             Color.black
-            if let shown = comparing ? (reference ?? original) : (edit == initial && heldTab == nil ? original ?? preview : preview ?? original) {
+            if let shown = comparing ? (reference ?? original) : (preview ?? original) {
                 ZoomableImage(image: shown, isZoomed: $zoomed)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.25).sequenced(before: DragGesture(minimumDistance: 0))
@@ -257,14 +259,19 @@ struct RedevelopView: View {
         }
     }
     enum Light: String, CaseIterable { case exposure = "Exposure", contrast = "Contrast", zones = "Shadows / Highlights" }
-    enum ColorTool: String, CaseIterable { case saturation = "Saturation", variance = "Variance", crossover = "Crossover" }
+    enum ColorTool: String, CaseIterable { case saturation = "Saturation", variance = "Variance", crossover = "Crossover", strength = "LUT Strength" }
     enum Texture: String, CaseIterable { case grain = "Grain", halation = "Halation", bloom = "Bloom" }
     enum CropTool: String, CaseIterable { case format = "Format", position = "Position" }
+
+    private func effects(for item: Tab) -> Set<EditEffect> {
+        if arri && item == .color { return EditEffect.color.subtracting([.crossover]) }
+        return item.effects
+    }
 
     private var tabBar: some View {
         HStack(spacing: 0) {
             ForEach(Tab.allCases.filter { $0 != .trim || isVideo }, id: \.self) { item in
-                let off = item.effects.isSubset(of: edit.disabled)
+                let off = effects(for: item).isSubset(of: edit.disabled)
                 VStack(spacing: 5) {
                     Image(systemName: heldTab == item ? (off ? "eye" : "eye.slash") : item.symbol)
                         .font(.system(size: 19)).frame(height: 23)
@@ -292,10 +299,10 @@ struct RedevelopView: View {
     }
 
     private func selectTab(_ item: Tab) {
-        if item == .color && color == .crossover && !hasPair { color = .variance }
+        if item == .color { color = activeColorTool }
         Diagnostics.log("editor.tab \(item.rawValue) toggle=\(tab == item)")
         if tab == item {
-            change { $0.toggleGroup(item.effects) }
+            change { $0.toggleGroup(effects(for: item)) }
         } else {
             tab = item
         }
@@ -420,9 +427,23 @@ struct RedevelopView: View {
         }
     }
 
-    @ViewBuilder private var colorControls: some View {
-        chips(ColorTool.allCases.filter { $0 != .crossover || hasPair }, $color)
+    private var activeColorTool: ColorTool {
         switch color {
+        case .strength, .crossover: return arri ? .strength : (hasPair ? .crossover : .variance)
+        default: return color
+        }
+    }
+
+    private var strengthSlider: some View {
+        slider("LUT Strength", $edit.strength, range: 0...1, reset: 1, percent: true)
+            .disabled(edit.disabled.contains(.look) || (!hasPair && !model.hasAnyLUT(edit.presetID)))
+    }
+
+    @ViewBuilder private var colorControls: some View {
+        let tools: [ColorTool] = hasPair ? [.saturation, .variance, arri ? .strength : .crossover] : [.saturation, .variance]
+        chips(tools, Binding(get: { activeColorTool }, set: { color = $0 }))
+        switch activeColorTool {
+        case .strength: strengthSlider
         case .variance:
             slider("Color Variance", $edit.grade.variance, effect: .variance, percent: true)
                 .disabled(rendered.grade.monochrome || rendered.grade.saturation == 0)
@@ -561,8 +582,15 @@ struct RedevelopView: View {
             .onAppear { proxy.scrollTo(edit.presetID, anchor: .center) }
             .onChange(of: edit.presetID) { _, id in proxy.scrollTo(id, anchor: .center) }
         }.frame(height: 88)
-        slider("LUT Strength", $edit.strength, range: 0...1, reset: 1, percent: true)
-            .disabled(edit.disabled.contains(.look) || (preset?.hasCrossover != true && !model.hasAnyLUT(edit.presetID)))
+        if arri {
+            slider("Crossover", Binding(get: { edit.crossover }, set: {
+                edit.disabled.remove(.crossover)
+                edit.crossover = $0
+            }), range: ArriLook.crossoverRange)
+                .disabled(edit.disabled.contains(.look))
+        } else {
+            strengthSlider
+        }
     }
 
     private func load() async {
@@ -595,14 +623,14 @@ struct RedevelopView: View {
         let snapshot = key.edit
         let orientation = record.orientation
         let scale: Float = key.zoom ? detailScale : 0.35
-        // While dragging, correct the cached frame. Re-decode RAW with the exact
-        // exposure once on release so unclipped highlights are available again.
-        if !key.dragging, snapshot.exposure == 0, scale == 0.35, let referenceBase {
+        // PreviewQueue coalesces EV changes. Decode the same exposure during
+        // a drag and after release, including highlight recovery for RAW.
+        if snapshot.exposure == 0, scale == 0.35, let referenceBase {
             base = referenceBase
             baseEV = 0
             baseScale = scale
         }
-        if base == nil || (!key.dragging && baseEV != snapshot.exposure) || baseScale != scale {
+        if base == nil || baseEV != snapshot.exposure || baseScale != scale {
             guard !Task.isCancelled else { return }
             let decodeStart = Diagnostics.now
             let decoded = await Task.detached(priority: .userInitiated) {
@@ -617,10 +645,8 @@ struct RedevelopView: View {
             baseScale = scale
         }
         guard let base, !Task.isCancelled else { return }
-        let delta = snapshot.exposure - (baseEV ?? snapshot.exposure)
-        if baseEV == 0, scale == 0.35 { referenceBase = base }
-        var look = await model.photoLook(for: preset, edit: snapshot)
-        if delta != 0 { look = look.with { $0.postExposure += delta / 2.2 } }
+        if baseEV == 0, scale == 0.35, referenceBase == nil { referenceBase = base }
+        let look = await model.photoLook(for: preset, edit: snapshot)
         guard !Task.isCancelled else { return }
         let rendered = await worker.draw(base, look: look, orientation: orientation, crop: snapshot.crop, measureHistogram: !key.dragging)
         guard !Task.isCancelled else { return }

@@ -198,3 +198,39 @@ extension LUT3D {
         return try! LUT3D(size: size, rgba: values)
     }
 }
+
+/// Source controls shared by Apple Log and Apple Log 2. Zone masks are
+/// evaluated on the encoded source. Gain is in scene-linear stops.
+public struct LogLight: Equatable, Sendable {
+    public let ev: Float
+    public let shadows: Float
+    public let highlights: Float
+
+    public init(edit: PhotoEdit) {
+        ev = Float(edit.exposure)
+        shadows = Float(edit.grade.shadows)
+        highlights = Float(edit.grade.highlights)
+    }
+
+    /// The rest of the grade stays display-referred. Don't apply the zones twice.
+    public static func split(edit: PhotoEdit, log: Bool, adjustments: inout LookAdjustments) -> LogLight? {
+        guard log else {
+            adjustments.postExposure += edit.exposure
+            return nil
+        }
+        adjustments.editor.shadows = 0
+        adjustments.editor.highlights = 0
+        return LogLight(edit: edit)
+    }
+
+    // CPU reference for the Metal pass on a neutral ramp.
+    public func apply(_ value: Float) -> Float {
+        func smooth(_ lo: Float, _ hi: Float) -> Float {
+            let t = min(1, max(0, (value - lo) / (hi - lo)))
+            return t * t * (3 - 2 * t)
+        }
+        let stops = ev + shadows * (1 - smooth(0.20, 0.49)) + highlights * smooth(0.49, 0.82)
+        if stops == 0 { return value }
+        return min(1, AppleLog.encode(AppleLog.decode(value) * exp2(stops)))
+    }
+}

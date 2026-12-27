@@ -78,6 +78,8 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
     private var startNotification: (() -> Void)?
     private var recordingFailure: ((Error) -> Void)?
     private var deliveredFrames = 0
+    private var holdingPreview = false
+    private var acceptAfter = CMTime.invalid
     /// Reuse the display format until pixel format, dimensions or color attachments change.
     private var displayFormat: CMVideoFormatDescription?
 
@@ -225,9 +227,23 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         return geometry
     }
 
+    // Keep the last correctly graded frame on the display during a lens swap.
+    // Called only outside recording. No raw frames are retained here.
+    func holdPreview() {
+        lock.lock()
+        holdingPreview = true
+        geometry = nil
+        fade = nil
+        lock.unlock()
+    }
+
     func prepareFreshPreview() -> Int {
         lock.lock()
         defer { lock.unlock() }
+        if holdingPreview {
+            acceptAfter = CMClockGetTime(CMClockGetHostTimeClock())
+            holdingPreview = false
+        }
         lastPreviewTime = .invalid
         return deliveredFrames
     }
@@ -290,6 +306,11 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
         lock.lock()
+        if holdingPreview || (acceptAfter.isValid && time.isValid && time < acceptAfter) {
+            lock.unlock()
+            return
+        }
+        acceptAfter = .invalid
         let isLog = Self.isTenBit(source)
         let look = isLog ? (logLook ?? look) : look
         var previous: FilmLook?
@@ -377,6 +398,10 @@ final class FrameHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
         }
         let buffer = rendered.buffer, crop = rendered.crop
         lock.lock()
+        if holdingPreview || (acceptAfter.isValid && time.isValid && time < acceptAfter) {
+            lock.unlock()
+            return
+        }
         geometry = Geometry(source: CGSize(width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source)), crop: crop)
         lock.unlock()
 

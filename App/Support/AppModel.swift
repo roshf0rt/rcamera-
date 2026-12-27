@@ -784,10 +784,10 @@ final class AppModel {
         else { base = await baseLook(for: preset, slot: record.logVideo ? .appleLog : .video) }
         let resolved = edit.applying(to: preset)
         var a = resolved.adjustments
-        a.postExposure += edit.exposure
+        let light = LogLight.split(edit: edit, log: record.logVideo, adjustments: &a)
         let neutral: FilmLook? = record.logVideo && a.filmStrength < 1
             ? (record.logVersion2 ? Self.cleanLog2 : Self.cleanLog) : nil
-        return base.with(grain: resolved.grain, halation: resolved.halation, adjustments: a, logBase: neutral)
+        return base.with(grain: resolved.grain, halation: resolved.halation, adjustments: a, logBase: neutral, logLight: light)
     }
 
     /// Export from the immutable capture, never from a previous render.
