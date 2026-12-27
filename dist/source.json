@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 202",
-      "localizedDescription": "RCamera 0.2.11, сборка 202. У ARRI Crossover теперь в Looks, LUT Strength в Color. Единая коррекция EV при перемещении и отпускании ползунка фото. Экспозиция, тени и света в редакторе Apple Log и Log 2 применяются до LUT. Исправления смены камеры и AutoMotion при сбое замера. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.11",
-      "versionDate": "2026-12-27T06:12:57Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/1e9acf8cc91673f5fb376921b1a3e7348e6b4e95/dist/RCamera-latest.ipa",
-      "size": 19435755,
+      "subtitle": "Фото и видео с LUT · сборка 203",
+      "localizedDescription": "RCamera 0.2.12, сборка 203. Автоматическая коррекция тёмных дневных снимков с задней вспышкой. Осветление до LUT с защитой светов, оригиналы DNG сохраняются без изменений. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.12",
+      "versionDate": "2026-12-27T08:42:02Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/255e1e709f8308474528c9f8a0a2d070e5e5032a/dist/RCamera-latest.ipa",
+      "size": 19437413,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "202"
+      "buildVersion": "203"
     }
   ],
   "news": []
