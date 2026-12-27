@@ -7,15 +7,15 @@
       "name": "RCamera",
       "bundleIdentifier": "com.rcamera.app",
       "developerName": "roshf0rt",
-      "subtitle": "Фото и видео с LUT · сборка 203",
-      "localizedDescription": "RCamera 0.2.12, сборка 203. Автоматическая коррекция тёмных дневных снимков с задней вспышкой. Осветление до LUT с защитой светов, оригиналы DNG сохраняются без изменений. Сборка без подписи для Feather или GBox.",
-      "version": "0.2.12",
-      "versionDate": "2026-12-27T08:42:02Z",
-      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/255e1e709f8308474528c9f8a0a2d070e5e5032a/dist/RCamera-latest.ipa",
-      "size": 19437413,
+      "subtitle": "Фото и видео с LUT · сборка 205",
+      "localizedDescription": "RCamera 0.2.13, сборка 205. Импорт Apple Log и Apple Log 2 из Фото и Файлов, выбор профиля в редакторе. Auto Motion подбирает ISO для 180° и использует замер по кадрам при сбое экспонометра. Сборка без подписи для Feather или GBox.",
+      "version": "0.2.13",
+      "versionDate": "2026-12-27T09:05:01Z",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/07efcf68cf3258e5b66fc7e639393f48359fd4e6/dist/RCamera-latest.ipa",
+      "size": 19463173,
       "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/claude/camera-state-machine/dist/icon.png",
       "minOSVersion": "17.0",
-      "buildVersion": "203"
+      "buildVersion": "205"
     }
   ],
   "news": []
