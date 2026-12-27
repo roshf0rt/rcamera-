@@ -705,7 +705,8 @@ final class AppModel {
         var transfers: [String] = []
         var primaries: [String] = []
         for format in formats {
-            let tags = CMFormatDescriptionGetExtensions(format) as NSDictionary
+            guard let extensions = CMFormatDescriptionGetExtensions(format) else { continue }
+            let tags = extensions as NSDictionary
             if #available(iOS 17.2, *),
                let log = tags[kCMFormatDescriptionExtension_LogTransferFunction] as? String {
                 transfers.append(log == (kCMFormatDescriptionLogTransferFunction_AppleLog as String) ? "Apple Log" : log)

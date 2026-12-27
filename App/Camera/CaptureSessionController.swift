@@ -823,8 +823,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
             bias = min(highlightGuard.bias, ettrTarget)
         }
         // A loop on a meter read the wrong way drives the picture to black while the meter says too bright (or to
-        // white while it says too dark). The picture itself tells: then the camera's exposure takes over and the
-        // meter is tested again. A dark scene that is simply dark reads dark on both and is left alone.
+        // white while it says too dark). Let native AE establish a new frame reference before the
+        // fallback takes over. A dark scene that is simply dark reads dark on both and is left alone.
         let luma = pictureLuma.flatMap { Date().timeIntervalSince($0.at) < 1 ? $0.value : nil }
         if sign != 0, motionMode == .motion, meterWatch.check(offset: measured, pictureLuma: luma, current: current) {
             resetMotion()
