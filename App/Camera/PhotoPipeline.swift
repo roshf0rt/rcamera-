@@ -22,6 +22,7 @@ enum PhotoPipeline {
         var thumbnail: Data
         /// EV that aligns the RAW's default rendering with the processed image. Zero without both inputs.
         var rawExposureOffset: Double
+        var flashFillEV: Double? = nil
     }
 
     static let context = CIContext(options: [.cacheIntermediates: false])
@@ -40,6 +41,27 @@ enum PhotoPipeline {
         guard let output = filter.outputImage else { return nil }
         // The app is portrait-only, so a landscape RAW still needs its rotation applied.
         return !imported && output.extent.width > output.extent.height ? output.oriented(.right) : output
+    }
+
+    /// Sample the ungraded companion in display space like FrameHub.meanLuma.
+    /// ImageIO can subsample directly without a second full-resolution render.
+    static func flashLuma(_ data: Data) -> Double? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 96
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let bitmap = CGContext(data: nil, width: 32, height: 20, bitsPerComponent: 8,
+                                     bytesPerRow: 128, space: sRGB,
+                                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+              let bytes = bitmap.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 20))
+        var sum = 0.0
+        for i in stride(from: 0, to: 32 * 20 * 4, by: 4) {
+            sum += 0.299 * Double(bytes[i]) + 0.587 * Double(bytes[i + 1]) + 0.114 * Double(bytes[i + 2])
+        }
+        return withExtendedLifetime(bitmap) { sum / (32 * 20 * 255) }
     }
 
     /// Average linear brightness over the whole frame.

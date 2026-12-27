@@ -24,6 +24,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     public var presetID: String
     /// Push/pull applied when the RAW was last developed.
     public var evPushPull: Double
+    public var flashFillEV: Double?
     public var pendingRAWCalibration: Bool?
     public var videoTrim: VideoTrim?
     public var disabledEffects = Set<EditEffect>()
@@ -110,7 +111,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case disabledEffects, pendingRAWCalibration, videoTrim, editorGrade, crop, lutStrength, glow
+        case disabledEffects, flashFillEV, pendingRAWCalibration, videoTrim, editorGrade, crop, lutStrength, glow
         case id, date, kind, presetID, evPushPull, aspect, hasRAW, placeName, isFavorite, rawExposureOffset, mirrored, frame
         case grainLevel, halationLevel, grainEnabled, halationEnabled, orientation, shadowLift, logVideo
         case texture, crossover, importedRAWExtension, logVersion2
@@ -122,6 +123,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         try c.encode(date, forKey: .date)
         try c.encode(kind, forKey: .kind)
         try c.encode(presetID, forKey: .presetID)
+        try c.encodeIfPresent(flashFillEV, forKey: .flashFillEV)
         try c.encodeIfPresent(pendingRAWCalibration, forKey: .pendingRAWCalibration)
         if !disabledEffects.isEmpty { try c.encode(disabledEffects.map(\.rawValue).sorted(), forKey: .disabledEffects) }
         try c.encodeIfPresent(videoTrim, forKey: .videoTrim)
@@ -164,6 +166,7 @@ public struct CaptureRecord: Identifiable, Codable, Equatable, Sendable {
         crop = (try? c.decode(PhotoCrop.self, forKey: .crop)) ?? PhotoCrop()
         lutStrength = try? c.decode(Double.self, forKey: .lutStrength)
         glow = try? c.decode(Double.self, forKey: .glow)
+        flashFillEV = try? c.decode(Double.self, forKey: .flashFillEV)
         evPushPull = (try? c.decode(Double.self, forKey: .evPushPull)) ?? 0
         aspect = (try? c.decode(AspectOption.self, forKey: .aspect)) ?? .ratio4x3
         hasRAW = (try? c.decode(Bool.self, forKey: .hasRAW)) ?? false

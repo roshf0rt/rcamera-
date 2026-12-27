@@ -440,7 +440,7 @@ final class AppModel {
         let edited = edit.applying(to: source)
         var a = edited.adjustments
         a.dynamicRange = ShadowLift.dynamicRange(for: edit.legacyShadows)
-        return base.with(grain: edited.grain, halation: edited.halation, adjustments: a)
+        return base.with(grain: edited.grain, halation: edited.halation, adjustments: a, flashFillEV: edit.flashFillEV)
     }
 
     /// The preset's look with the camera-screen grain and halation toggles applied.
@@ -576,10 +576,22 @@ final class AppModel {
     private actor PhotoWorker {
         func develop(_ photo: CameraEngine.PhotoResult, look: FilmLook, frame: FrameStyle, preset: Preset) -> PhotoPipeline.Developed? {
             autoreleasepool {
-                PhotoPipeline.develop(raw: photo.raw, processed: photo.processed, look: look,
+                var grade = look
+                if let meter = photo.flashMeter, meter.ev100 > 7, let data = photo.processed,
+                   let luma = PhotoPipeline.flashLuma(data) {
+                    let fill = meter.fillEV(fired: true, captured: luma)
+                    Diagnostics.log("\(photo.trace) flash ambient_ev=\(meter.ev100) preview=\(meter.preview ?? -1) captured=\(luma) fill_ev=\(fill)")
+                    if fill > 0 {
+                        grade = look.with(grain: look.grain, halation: look.halation,
+                                          adjustments: look.adjustments, flashFillEV: fill)
+                    }
+                }
+                var result = PhotoPipeline.develop(raw: photo.raw, processed: photo.processed, look: grade,
                                       aspect: photo.aspect, mirror: photo.mirror, frame: frame,
                                       label: preset.name, accentIndex: preset.accentIndex,
                                       orientation: photo.orientation, crop: photo.crop, useCompanion: photo.proRAW)
+                if grade.flashFillEV > 0 { result?.flashFillEV = grade.flashFillEV }
+                return result
             }
         }
     }
@@ -652,6 +664,7 @@ final class AppModel {
                 orientation: photo.orientation,
                 crossover: preset.id == ArriLook.presetID ? preset.adjustments.crossover : nil
             )
+            record.flashFillEV = developed.flashFillEV
             record.crop = photo.crop
             record.pendingRAWCalibration = hasRAW && photo.proRAW && photo.processed != nil
             do {

@@ -1,5 +1,6 @@
 import AVFoundation
 import CameraCore
+import ImageIO
 import UIKit
 
 /// Everything that touches AVCaptureSession. Work runs on a private serial queue, so this class is
@@ -60,6 +61,8 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
     }
 
     struct PhotoOutcome: @unchecked Sendable {
+        var flashFired = false
+        var flashMeter: FlashMeter?
         var proRAW = false
         var pendingDNG: Task<Data?, Never>? = nil
         var raw: Data?
@@ -548,7 +551,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
     /// Reads exposure in video and runs RWater's per-frame ISO glide while AutoMotion is on.
     /// `ettr` is the Apple Log push; zero outside Log. The readout alone runs eight times a second.
-    func setExposureMonitor(video: Bool, autoMotion: Bool, fps: Int, holdsShutter: Bool = true, ettr: Double = 0) {
+    func setExposureMonitor(video: Bool, autoMotion: Bool, fps: Int, holdsShutter: Bool = true, ettr: Double = 0, meterFlash: Bool = false) {
         sessionQueue.async {
             let policyChanged = self.motionPolicy != (holdsShutter ? .holdShutter : .classic)
             self.motionPolicy = holdsShutter ? .holdShutter : .classic
@@ -568,7 +571,7 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
                 self.hub.setHighlightHandler(nil)
                 self.clippedShare = nil
             }
-            if video && autoMotion {
+            if (video && autoMotion) || (!video && meterFlash) {
                 self.hub.setBrightnessHandler { [weak self] luma in
                     self?.sessionQueue.async { self?.pictureLuma = (luma, Date()) }
                 }
@@ -1423,11 +1426,20 @@ final class CaptureSessionController: NSObject, @unchecked Sendable {
 
             if let connection = self.photoOutput.connection(with: .video) { self.rotate(connection) }
 
+            // Snapshot ambient exposure before AVFoundation starts flash metering.
+            let meter: FlashMeter? = device.flatMap { camera in
+                guard settings.flashMode != .off, camera.position == .back else { return nil }
+                let ambient = self.pictureLuma.flatMap { Date().timeIntervalSince($0.at) < 0.6 ? $0.value : nil }
+                return FlashMeter(aperture: Double(camera.lensAperture), iso: Double(camera.iso),
+                                  duration: camera.exposureDuration.seconds, preview: ambient,
+                                  bias: Double(camera.exposureTargetBias))
+            }
             let id = settings.uniqueID
             let rawSkipped = skipped
             let delegate = PhotoCaptureDelegate(deferDNG: usesProRAW) { outcome in
                 self.sessionQueue.async { self.photoDelegates[id] = nil }
                 var outcome = outcome
+                if outcome.flashFired { outcome.flashMeter = meter }
                 outcome.proRAW = usesProRAW && (outcome.raw != nil || outcome.pendingDNG != nil)
                 if wantsRAW, outcome.raw == nil, outcome.pendingDNG == nil, outcome.processed != nil {
                     outcome.rawNote = rawSkipped ?? "the camera returned no RAW file."
@@ -1489,6 +1501,7 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
     private let deferDNG: Bool
     private var rawTask: Task<Data?, Never>?
     private var processed: Data?
+    private var exifFlash: Bool?
     private var failure: Error?
     private let completion: (CaptureSessionController.PhotoOutcome) -> Void
 
@@ -1508,19 +1521,25 @@ private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegat
                 autoreleasepool { photo.fileDataRepresentation() }
             }
         } else {
+            // EXIF bit zero reports actual firing, including in Auto mode.
+            if let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
+               let flag = exif[kCGImagePropertyExifFlash as String] as? NSNumber {
+                exifFlash = (flag.intValue & 1) != 0
+            }
             processed = photo.fileDataRepresentation()
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let captureError = error ?? failure
+        let fired = exifFlash ?? resolvedSettings.isFlashEnabled
         if deferDNG, let processed, let rawTask {
-            completion(CaptureSessionController.PhotoOutcome(pendingDNG: rawTask, raw: nil, processed: processed, error: captureError))
+            completion(CaptureSessionController.PhotoOutcome(flashFired: fired, pendingDNG: rawTask, raw: nil, processed: processed, error: captureError))
             return
         }
         Task { [rawTask, processed, completion] in
             let raw = await rawTask?.value
-            completion(CaptureSessionController.PhotoOutcome(raw: raw, processed: processed, error: captureError))
+            completion(CaptureSessionController.PhotoOutcome(flashFired: fired, raw: raw, processed: processed, error: captureError))
         }
     }
 }

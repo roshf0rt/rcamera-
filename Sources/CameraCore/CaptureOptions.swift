@@ -118,3 +118,38 @@ public enum EVScale {
         return snapped > 0 ? "+" + text : "-" + text
     }
 }
+
+/// Meter readings from immediately before the flash pre-pulse. No image is retained.
+public struct FlashMeter: Sendable {
+    public let ev100: Double
+    public let preview: Double?
+    public let bias: Double
+
+    public init?(aperture: Double, iso: Double, duration: Double, preview: Double?, bias: Double) {
+        guard aperture > 0, iso > 0, duration > 0, bias.isFinite else { return nil }
+        let ev = log2(100 * aperture * aperture / (iso * duration)) + bias
+        guard ev.isFinite else { return nil }
+        self.ev100 = ev
+        self.bias = bias
+        self.preview = preview
+    }
+
+    /// The curve uses a common RGB gain that approaches one at white.
+    /// Solve its inverse at the measured brightness, with a small dead zone
+    /// for differences between the live feed and the camera's HEIC tone map.
+    public func fillEV(fired: Bool, captured: Double) -> Double {
+        guard fired, ev100 > 7, captured.isFinite, captured > 0, captured < 0.55 else { return 0 }
+        let ambient = preview ?? (0.36 * exp2(min(0, bias) / 2.2))
+        guard ambient.isFinite, ambient > 0, ambient <= 1 else { return 0 }
+        let target = min(0.55, ambient * 0.94)
+        guard captured < target else { return 0 }
+        let gain = target * (1 - captured) / (captured * (1 - target))
+        let daylight = min(1, (ev100 - 7) / 3)
+        return min(1.8, 2.2 * log2(gain)) * daylight
+    }
+
+    public static func gain(forEV ev: Double) -> Double {
+        guard ev.isFinite else { return 1 }
+        return exp2(min(1.8, max(0, ev)) / 2.2)
+    }
+}

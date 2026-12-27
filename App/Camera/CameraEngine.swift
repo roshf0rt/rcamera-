@@ -29,6 +29,7 @@ final class CameraEngine {
         var raw: Data?
         var processed: Data?
         var proRAW: Bool
+        let flashMeter: FlashMeter?
         var crop: PhotoCrop
         var aspect: AspectOption
         var mirror: Bool
@@ -213,7 +214,8 @@ final class CameraEngine {
             autoMotion: settings.autoMotion,
             fps: activeVideoFormat.fps,
             holdsShutter: true,
-            ettr: mode == .video && appleLogActive ? settings.logETTR : 0
+            ettr: mode == .video && appleLogActive ? settings.logETTR : 0,
+            meterFlash: mode == .photo && lens != .front && settings.flash != .off
         )
         updateAssist()
         if !settings.waveform { waveform = nil }
@@ -688,7 +690,7 @@ final class CameraEngine {
             Task { @MainActor in
                 guard let self else { return }
                 self.isCapturing = false
-                Diagnostics.log("\(trace) capture proRAW=\(outcome.proRAW) raw_bytes=\(outcome.raw?.count ?? 0) processed_bytes=\(outcome.processed?.count ?? 0) error=\(outcome.error.map { ($0 as NSError).code } ?? 0)", since: shutterTime)
+                Diagnostics.log("\(trace) capture flash=\(outcome.flashFired) proRAW=\(outcome.proRAW) raw_bytes=\(outcome.raw?.count ?? 0) processed_bytes=\(outcome.processed?.count ?? 0) error=\(outcome.error.map { ($0 as NSError).code } ?? 0)", since: shutterTime)
                 if outcome.raw == nil, outcome.processed == nil {
                     self.message = outcome.error?.localizedDescription ?? "The photo could not be captured."
                     return
@@ -697,7 +699,7 @@ final class CameraEngine {
                     trace: trace, shutterTime: shutterTime,
                     pendingDNG: outcome.pendingDNG, raw: outcome.raw,
                     processed: outcome.processed,
-                    proRAW: outcome.proRAW,
+                    proRAW: outcome.proRAW, flashMeter: outcome.flashMeter,
                     crop: crop,
                     aspect: aspect,
                     mirror: mirror,

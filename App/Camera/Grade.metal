@@ -66,6 +66,7 @@ struct GradeParams {
     float logEV;
     float logShadows;
     float logHighlights;
+    float flashGain;
 };
 
 constant float3 kLuma = float3(0.299, 0.587, 0.114);
@@ -167,6 +168,12 @@ static float3 sourceLight(float3 code, constant GradeParams &p) {
 
 /// The manual regulators, in the order `ToneMath.regulate` runs them.
 static float3 regulate(float3 c, constant GradeParams &p) {
+    // A single factor preserves RGB ratios. White and extended highlights
+    // are untouched, so lifting the background doesn't clip the flash-lit face.
+    if (p.flashGain > 1.0f) {
+        float peak = saturate(max(c.r, max(c.g, c.b)));
+        c *= p.flashGain / (1.0f + (p.flashGain - 1.0f) * peak);
+    }
     c = sourceLight(c, p) * p.exposure;
     c = float3(toneRegion(c.r, p), toneRegion(c.g, p), toneRegion(c.b, p));
     c = (c - 0.5) * p.contrast + 0.5;

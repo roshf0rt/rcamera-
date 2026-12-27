@@ -15,6 +15,7 @@ public enum EditEffect: String, Codable, Hashable, Sendable {
 public struct PhotoEdit: Equatable, Sendable {
     public var disabled = Set<EditEffect>()
     public var presetID = ""
+    public var flashFillEV = 0.0
     public var exposure = 0.0
     public var texture = PhotoTexture()
     public var crossover = 0.0
@@ -30,6 +31,7 @@ public struct PhotoEdit: Equatable, Sendable {
     public init(record: CaptureRecord, preset: Preset) {
         disabled = record.disabledEffects
         presetID = record.presetID
+        flashFillEV = record.flashFillEV ?? 0
         exposure = record.evPushPull
         texture = record.resolvedTexture
         crossover = record.crossover ?? preset.adjustments.crossover
@@ -55,7 +57,9 @@ public struct PhotoEdit: Equatable, Sendable {
         var result = self
         for effect in disabled.union(group) {
             switch effect {
-            case .exposure: result.exposure = 0
+            case .exposure:
+                result.exposure = 0
+                result.flashFillEV = 0
             case .blackPoint: result.grade.blackPoint = 0
             case .contrast: result.grade.contrast = 0
             case .pivot: result.grade.pivot = 0.5

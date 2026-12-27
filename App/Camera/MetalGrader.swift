@@ -61,6 +61,7 @@ private struct GradeParams {
     var logEV: Float = 0
     var logShadows: Float = 0
     var logHighlights: Float = 0
+    var flashGain: Float = 1
 }
 
 /// The viewfinder's aids for one frame (`ExposureAssist`). Only the viewfinder stream asks for them.
@@ -258,6 +259,7 @@ final class MetalGrader: @unchecked Sendable {
             params.logShadows = light.shadows
             params.logHighlights = light.highlights
         }
+        if look.flashFillEV > 0 { params.flashGain = Float(FlashMeter.gain(forEV: look.flashFillEV)) }
         params.exposure = Float(regulators.exposure)
         params.highlightStrength = Float(look.adjustments.highlightCurve.strength)
         params.contrast = Float(regulators.contrast)

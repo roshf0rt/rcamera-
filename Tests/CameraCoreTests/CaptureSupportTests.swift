@@ -411,3 +411,40 @@ final class SettingsMigrationTests: XCTestCase {
         XCTAssertEqual(VideoStabilization.cinematic.next, .off)
     }
 }
+
+final class DaylightFlashTests: XCTestCase {
+    func testDaylightFillRespondsOnlyToLostBrightness() throws {
+        let day = try XCTUnwrap(FlashMeter(aperture: 1.8, iso: 50, duration: 1.0 / 500, preview: 0.45, bias: 0))
+        XCTAssertEqual(day.fillEV(fired: false, captured: 0.21), 0)
+        XCTAssertEqual(day.fillEV(fired: true, captured: 0.45), 0)
+        XCTAssertEqual(day.fillEV(fired: true, captured: 0.65), 0)
+        XCTAssertEqual(day.fillEV(fired: true, captured: 0.1), 1.8)
+        let gain = FlashMeter.gain(forEV: day.fillEV(fired: true, captured: 0.34))
+        func mapped(_ x: Double) -> Double { x * gain / (1 + (gain - 1) * x) }
+        XCTAssertEqual(mapped(0.34), 0.45 * 0.94, accuracy: 1e-6)
+        XCTAssertEqual(mapped(1), 1, accuracy: 1e-6)
+        XCTAssertEqual(mapped(0), 0)
+        XCTAssertLessThan(mapped(0.96) - 0.96, 0.02)
+    }
+
+    func testLowLightAndMissingReadings() throws {
+        let night = try XCTUnwrap(FlashMeter(aperture: 1.8, iso: 800, duration: 1.0 / 30, preview: 0.45, bias: 0))
+        XCTAssertEqual(night.fillEV(fired: true, captured: 0.2), 0)
+        XCTAssertNil(FlashMeter(aperture: 0, iso: 100, duration: 1.0 / 30, preview: nil, bias: 0))
+        let fallback = try XCTUnwrap(FlashMeter(aperture: 1.8, iso: 50, duration: 1.0 / 500, preview: nil, bias: -1))
+        XCTAssertEqual(fallback.fillEV(fired: true, captured: 0.28), 0)
+        XCTAssertEqual(fallback.fillEV(fired: true, captured: .nan), 0)
+    }
+
+    func testReopeningAndDisablingFlashCorrection() throws {
+        let preset = try XCTUnwrap(PresetCatalog.defaults().first)
+        var record = CaptureRecord(kind: .photo, presetID: preset.id)
+        record.flashFillEV = 1.15
+        let restored = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(record))
+        var edit = PhotoEdit(record: restored, preset: preset)
+        XCTAssertEqual(edit.effective().flashFillEV, 1.15)
+        edit.disabled.insert(.exposure)
+        XCTAssertEqual(edit.effective().flashFillEV, 0)
+        XCTAssertEqual(edit.flashFillEV, 1.15)
+    }
+}
