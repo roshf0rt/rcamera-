@@ -1,0 +1,19 @@
+name: yCam photo extensions
+on: push
+permissions:
+  contents: read
+jobs:
+  extensions:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned iPhone extensions
+        run: |
+          latest=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
+          if [ -n "$latest" ]; then sudo xcode-select -s "$latest"; fi
+          xcodebuild -version
+          bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ycam-extensions
+          path: Build/*.zip

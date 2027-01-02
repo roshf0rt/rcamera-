@@ -1,0 +1,7 @@
+Build/
+dist/
+*.ipa
+*.zip
+*.xcodeproj/
+*.appex/
+__pycache__/
