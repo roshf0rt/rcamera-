@@ -1,7 +1,291 @@
+import CoreBluetooth
 import SwiftUI
 @main struct LumaApp: App {
     var body: some Scene {
         WindowGroup { ContentView().preferredColorScheme(.dark).tint(.orange) }
     }
 }
-struct ContentView: View {var body: some View { Text("Luma") }}
+import PhotosUI
+import UniformTypeIdentifiers
+import ImageIO
+
+extension View {
+    func roundControl(_ color: Color = Color.white.opacity(0.1)) -> some View {
+        self.font(.system(size:17,weight:.semibold)).frame(width:46,height:46).background(color,in:Circle())
+    }
+    func notice(_ message: Binding<String?>) -> some View {
+        self.alert("Luma A2",isPresented:Binding(get:{message.wrappedValue != nil},set:{if !$0 {message.wrappedValue = nil}})) {
+            Button("OK") {message.wrappedValue = nil}
+        } message: {Text(message.wrappedValue ?? "")}
+    }
+}
+enum Panel: Int, Identifiable {
+    case light, roll
+    var id:Int {rawValue}
+}
+struct ContentView: View {
+    @StateObject private var camera = Camera()
+    @StateObject private var flash = Flash()
+    @Environment(\.scenePhase) private var lifecycle
+    @State private var panel: Panel?
+    @State private var editing: RollItem?
+    @State private var manual = false, armed = false
+    @State private var ev = 0.0
+    @AppStorage("iso") private var iso = 100.0
+    @AppStorage("speed") private var speed = 30
+    @AppStorage("offset") private var offset = 0
+    @AppStorage("power") private var power = 7
+    @AppStorage("raw") private var raw = true
+    @State private var adjustISO = false
+    @State private var message: String?
+    var body: some View {
+        VStack(spacing:12) {
+            header
+            ZStack {
+                Finder(camera:camera,manual:manual)
+                if !camera.ready && !camera.busy {ProgressView().allowsHitTesting(false)}
+                VStack {
+                    HStack {
+                        Text(manual ? "M  ·  1/\(speed)   ISO \(Int(iso))" : String(format:"AE   %+.1f EV",ev))
+                        Spacer()
+                        if armed {Text("A2  ·  1/\(1 << power)").foregroundStyle(flash.ready ? Color.orange : .white)}
+                    }
+                    .font(.system(.caption,design:.monospaced,weight:.semibold))
+                    .shadow(radius:2).padding(14).background(LinearGradient(colors:[.black.opacity(0.42),.clear],startPoint:.top,endPoint:.bottom))
+                    Spacer()
+                }.allowsHitTesting(false)
+            }
+            .aspectRatio(0.75,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:20))
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            controls
+            bottom
+        }
+        .padding(.horizontal,10).padding(.bottom,8).background(Color(white:0.035).ignoresSafeArea())
+        .foregroundStyle(.white)
+        .onAppear {resume()}
+        .onChange(of:lifecycle) { _,phase in
+            if phase == .active {resume()}
+            if phase == .background {flash.close(); camera.stop()}
+        }
+        .onChange(of:manual) {configure()}
+        .onChange(of:speed) {configure()}
+        .onChange(of:camera.rangeISO) {iso = min(max(camera.rangeISO.lowerBound,iso),camera.rangeISO.upperBound)}
+        .onChange(of:camera.image) { _,item in if let item {open(item); camera.image = nil} }
+        .onChange(of:camera.errorText) { _,e in if let e {message = e; camera.errorText = nil} }
+        .onChange(of:flash.errorText) { _,e in if panel == nil, let e {message = e; flash.errorText = nil} }
+        .sheet(item:$panel) { item in
+            switch item {
+            case .light:
+                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset)
+                    .onChange(of:armed) {if armed {manual = true}}
+            case .roll:
+                Roll { item in
+                    panel = nil
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.35) {open(item)}
+                }
+            }
+        }
+        .fullScreenCover(item:$editing,onDismiss:{resume()}) {item in Editor(item:item)}
+        .notice($message)
+    }
+    private func open(_ item: RollItem) {camera.stop(); editing = item}
+    private func resume() {
+        guard editing == nil else {return}
+        camera.start(manual:manual,iso:iso,speed:speed,ev:ev)
+    }
+    private func configure() {camera.configure(manual,iso,speed,ev)}
+    private var header: some View {
+        HStack {
+            Button {panel = .light} label:{
+                HStack(spacing:6) {
+                    Image(systemName:armed ? "bolt.fill" : "bolt.slash.fill")
+                    Text("A2").bold()
+                    Circle().fill(flash.ready ? Color.green : .gray).frame(width:7,height:7)
+                }.foregroundStyle(armed ? Color.orange : .white).padding(.horizontal,15).frame(height:44).background(.white.opacity(0.10),in:Capsule())
+            }
+            Spacer()
+            Text("LUMA").font(.system(size:16,weight:.heavy)).tracking(4)
+            Spacer()
+            Button(raw && camera.canRaw ? "RAW" : "JPEG") { raw.toggle() }
+                .font(.system(.subheadline,design:.monospaced,weight:.bold))
+                .frame(width:84,height:44).background(.white.opacity(0.1),in:Capsule()).disabled(!camera.canRaw)
+        }.disabled(camera.busy)
+    }
+    private var controls: some View {
+        VStack(spacing:6) {
+            if armed {
+                Button {panel = .light} label:{
+                    Text(flash.status).font(.caption.bold()).foregroundStyle(flash.ready ? Color.green : .orange)
+                }
+            }
+            HStack(spacing:14) {
+                Button(manual ? "M" : "AE") {manual.toggle()}.roundControl().disabled(armed)
+                if manual {
+                    Menu {
+                        ForEach([30,40,50,60,80,100,125],id:\.self) { s in Button("1/\(s)") {speed = s} }
+                    } label: {Text("1/\(speed)").frame(minWidth:48,minHeight:44)}
+                    Text("ISO")
+                    Slider(value:$iso,in:camera.rangeISO,step:1) {v in adjustISO = v; if !v {configure()}}
+                } else {
+                    Image(systemName:"plusminus.circle")
+                    Slider(value:$ev,in:-2...2,step:0.1) {v in adjustISO = v; if !v {configure()}}
+                    Button("0.0") {ev = 0; configure()}.frame(width:44,height:44)
+                }
+            }.font(.system(.subheadline,design:.monospaced,weight:.bold))
+        }.padding(.horizontal,10).disabled(camera.busy || flash.busy)
+    }
+    private var bottom: some View {
+        HStack {
+            Button {panel = .roll} label: {Image(systemName:"photo.stack").roundControl()}.accessibilityLabel("Плёнка")
+            Spacer()
+            Button {
+                camera.shoot(flash:armed ? flash : nil,stops:power,offset:offset,speed:speed,raw:camera.canRaw && raw)
+            } label:{
+                ZStack {
+                    Circle().strokeBorder(.white,lineWidth:3)
+                    Circle().fill(armed ? Color.orange : .white).padding(7)
+                    if camera.busy {ProgressView().tint(.black)}
+                }.frame(width:78,height:78)
+            }
+            .disabled(!camera.ready || camera.busy || adjustISO || (armed && (!manual || !flash.ready)))
+            .opacity(camera.ready && (!armed || flash.ready) ? 1 : 0.45).accessibilityLabel("Снять")
+            Spacer()
+            Button {panel = .light} label:{Image(systemName:"slider.horizontal.3").roundControl()}.accessibilityLabel("Настройки A2")
+        }.padding(.horizontal,20).disabled(camera.busy || flash.busy)
+    }
+}
+struct FlashPanel: View {
+    @ObservedObject var flash: Flash
+    @Binding var armed: Bool
+    @Binding var power: Int
+    @Binding var offset: Int
+    @Environment(\.dismiss) var dismiss
+    @State private var alert: String?
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("Снимать со вспышкой",isOn:$armed)
+                    Label(flash.status,systemImage:"dot.radiowaves.left.and.right")
+                        .foregroundStyle(flash.ready ? Color.green : .secondary)
+                    if let name = flash.selected {
+                        Button("Отключить \(name)",role:.destructive) {flash.close(); armed = false}
+                    } else {
+                        Button("Найти Godox A2") {flash.scan()}
+                        ForEach(flash.devices,id:\.identifier) { device in
+                            Button("\(device.name ?? "Godox A2") · \(device.identifier.uuidString.suffix(4))") {
+                                flash.connect(device); armed = true
+                            }
+                        }
+                    }
+                } header: { Text("Bluetooth  ·  экспериментально") }
+                footer: { Text("Одна A2 в режиме M. Закройте Godox Camera перед подключением. При потере связи спуск с A2 блокируется.") }
+                Section {
+                    Picker("Мощность",selection:$power) {
+                        ForEach((0...7).reversed(),id:\.self) { Text("1/\(1 << $0)").tag($0) }
+                    }
+                    Stepper("Сдвиг  \(offset > 0 ? "+" : "")\(offset) мс",value:$offset,in:-18...32)
+                    Button("Сбросить сдвиг") {offset = 0}
+                    Button("Тестовый импульс  ·  1/\(1 << power)") {flash.fire(power)}.disabled(!flash.ready)
+                } header: {Text("Ручной импульс")} footer:{
+                    Text("Начните с 1/30 с и 1/128. Плюс сдвигает импульс позже. Пауза между кадрами расчётная. Перед спуском проверьте готовность самой вспышки.")
+                }.disabled(flash.busy)
+                Section {
+                    Button("Открыть Godox Camera для TTL") {
+                        flash.close(); armed = false
+                        UIApplication.shared.open(URL(string:"godoxcamera://")!) {ok in
+                            if !ok {alert = "Установите Godox Camera и импортируйте снимок через плёнку Luma."}
+                        }
+                    }
+                    ShareLink(item:flash.history.joined(separator:"\n")) {Label("Поделиться журналом A2",systemImage:"square.and.arrow.up")}.disabled(flash.history.isEmpty)
+                } footer: {Text("Для TTL снимите в Godox Camera, затем выберите снимок в плёнке Luma. Журнал хранится в памяти до выхода.")}
+            }.navigationTitle("Godox A2").navigationBarTitleDisplayMode(.inline)
+                .toolbar {Button("Готово") {dismiss()}}
+                .onDisappear {flash.stopScan()}
+                .onChange(of:flash.errorText) {_,v in if let v {alert = v; flash.errorText = nil}}
+                .notice($alert)
+        }
+    }
+}
+
+struct Roll: View {
+    let pick: (RollItem)->Void
+    @Environment(\.dismiss) var dismiss
+    @State private var items = [RollItem]()
+    @State private var selection: PhotosPickerItem?
+    @State private var files = false, working = false
+    @State private var message: String?
+    @State private var deleting: RollItem?
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                HStack {
+                    PhotosPicker(selection:$selection,matching:.images,preferredItemEncoding:.current) {Label("Фото",systemImage:"photo")}
+                    Button {files = true} label:{Label("Файлы",systemImage:"folder")}
+                }.buttonStyle(.bordered).controlSize(.large).padding().disabled(working)
+                if working {ProgressView()}
+                if items.isEmpty {ContentUnavailableView("Здесь будут оригиналы",systemImage:"photo.stack",description:Text("Снимите кадр или откройте RAW, JPEG или HEIC."))}
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:3),count:3),spacing:3) {
+                    ForEach(items) {item in
+                        Button {pick(item)} label:{Thumbnail(item:item)}
+                            .contextMenu {
+                                ShareLink(item:item.url) {Text("Поделиться оригиналом")}
+                                Button("Удалить из Luma",role:.destructive) {deleting = item}
+                            }
+                    }
+                }
+            }.navigationTitle("Плёнка").toolbar {Button("Готово") {dismiss()}}
+                .task {items = await Task.detached {RollItem.list()}.value}
+                .onChange(of:selection) {_,p in
+                    guard let p else {return}
+                    load {guard let data = try await p.loadTransferable(type:Data.self) else {throw RenderError.invalid}; return data}
+                }
+                .fileImporter(isPresented:$files,allowedContentTypes:[.image,.rawImage]) {result in
+                    load {
+                        let url = try result.get()
+                        let scope = url.startAccessingSecurityScopedResource()
+                        defer {if scope {url.stopAccessingSecurityScopedResource()}}
+                        return try Data(contentsOf:url)
+                    }
+                }
+                .confirmationDialog("Удалить оригинал и правки из Luma?",isPresented:Binding(get:{deleting != nil},set:{if !$0 {deleting = nil}}),titleVisibility:.visible,presenting:deleting) {item in
+                    Button("Удалить",role:.destructive) {
+                        do {try FileManager.default.removeItem(at:item.url); try? FileManager.default.removeItem(at:item.sidecar); items.removeAll {$0 == item}}
+                        catch {message = error.localizedDescription}
+                    }
+                }.notice($message)
+        }
+    }
+    private func load(_ get: @escaping () async throws -> Data) {
+        working = true
+        Task {
+            defer {working = false; selection = nil}
+            do {
+                let item = try await Task.detached(priority:.userInitiated) {
+                    let bytes = try await get()
+                    guard let src = CGImageSourceCreateWithData(bytes as CFData,nil), let type = CGImageSourceGetType(src),
+                          let ext = UTType(type as String)?.preferredFilenameExtension else {throw RenderError.invalid}
+                    return try RollItem.store(bytes,ext:ext)
+                }.value
+                pick(item)
+            } catch { message = error.localizedDescription }
+        }
+    }
+}
+struct Thumbnail: View {
+    let item: RollItem
+    @State private var image: UIImage?
+    var body: some View {
+        Color(white:0.1).aspectRatio(1,contentMode:.fit)
+            .overlay { if let image {Image(uiImage:image).resizable().scaledToFill()} else {Image(systemName:"photo")} }
+            .clipped()
+            .overlay(alignment:.bottomLeading) {Text(item.url.pathExtension.uppercased()).font(.caption2.bold()).foregroundStyle(.white).shadow(radius:2).padding(6)}
+            .task {
+                image = await Task.detached {
+                    let opts: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:350]
+                    guard let src = CGImageSourceCreateWithURL(item.url as CFURL,nil), let cg = CGImageSourceCreateThumbnailAtIndex(src,0,opts as CFDictionary) else {return UIImage?.none}
+                    return UIImage(cgImage:cg)
+                }.value
+            }
+    }
+}

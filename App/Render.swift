@@ -63,7 +63,7 @@ private final class GPU {
             raw.scaleFactor = Float(min(1,preview ? 1600/max(native.width,native.height) : sqrt(16000000/(native.width*native.height))))
             source = raw.outputImage
         }
-        if source == nil {source = CIImage(contentsOf:url,options:[.applyOrientationPropertyKey:true])}
+        if source == nil {source = CIImage(contentsOf:url,options:[.applyOrientationProperty:true])}
         guard var im = source, !im.extent.isEmpty, !im.extent.isInfinite else {throw RenderError.invalid}
         let rect = im.extent
         let k = min(1,preview ? 1600/max(rect.width,rect.height) : sqrt(16000000/(rect.width*rect.height)))
