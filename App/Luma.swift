@@ -95,7 +95,7 @@ struct ContentView: View {
                     flash.scan(automatic:true)
                 }
             }
-            if phase == .background {flash.close(); camera.stop()}
+            if phase == .background {flash.close(reset:true); camera.stop()}
         }
         .onChange(of:exposure) {configure()}
         .onChange(of:ev) {configure()}
@@ -157,6 +157,7 @@ struct ContentView: View {
         }.disabled(camera.busy)
     }
     private func linkAction() {
+        if flash.devices.failed != nil {panel = .light; return}
         if let one = flash.single {
             flash.connect(one)
         } else {
@@ -165,6 +166,7 @@ struct ContentView: View {
         }
     }
     private var linkTitle: String {
+        if flash.devices.failed != nil {return "Ошибка A2 · подробнее"}
         if let one = flash.single {return "Подключить " + one.info.name}
         if flash.needsSelection && !flash.scanning {return "Выбрать вспышку A2"}
         return flash.status
@@ -241,22 +243,29 @@ private struct A2Picker: View {
         let named = flash.results.filter {$0.info.match == .named}
         let candidates = named.isEmpty ? flash.results.filter {$0.info.match == .possible} : named
         let others = flash.results.filter {named.isEmpty ? $0.info.match == .other : $0.info.match != .named}
-        Group {
+        Section {
             ForEach(candidates) {device in row(device)}
-            if flash.scanning {
-                Button {flash.stopScan()} label: {
-                    HStack {ProgressView().padding(.trailing,4); Text("Остановить поиск")}
-                }
-            } else {
-                Button(flash.results.isEmpty ? "Найти Godox A2" : "Повторить поиск") {flash.scan(automatic:armed)}
-            }
             if !others.isEmpty {
                 DisclosureGroup("Другие устройства BLE (\(others.count))",isExpanded:$showAll) {
                     Text("Выбирайте только свою A2. Без имени её можно найти по уровню сигнала, поднеся вспышку ближе.").font(.footnote).foregroundStyle(.secondary)
                     ForEach(others) { device in row(device) }
                 }
             }
-        }
+            if flash.scanning {
+                Button {flash.stopScan()} label: {
+                    HStack {ProgressView().padding(.trailing,4); Text("Остановить поиск")}
+                }.buttonStyle(.borderless)
+            } else if flash.selected == nil {
+                Button(flash.results.isEmpty ? "Найти Godox A2" : "Повторить поиск") {
+                    flash.scan(automatic:armed)
+                }.buttonStyle(.borderless)
+            } else {
+                Button(flash.synchronizedOnce ? "Отключить вспышку" : "Отменить подключение",role:.destructive) {
+                    flash.close()
+                    armed = false
+                }.buttonStyle(.borderless).disabled(flash.busy)
+            }
+        } header: { Text("Устройства") }
         .confirmationDialog("Это ваша Godox A2?",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending = nil}}),titleVisibility:.visible,presenting:pending) { device in
             Button("Проверить профиль A2") {flash.connect(device); armed = true}
             Button("Отмена",role:.cancel) {}
@@ -264,19 +273,42 @@ private struct A2Picker: View {
             Text("\(device.title). Устройство не распознано по имени. Проверьте, что это ваша вспышка. Тестовый импульс автоматически не запускается.")
         }
     }
+
     private func row(_ device: Flash.Nearby) -> some View {
-        Button {
-            if device.info.match == .named {flash.connect(device); armed = true}
-            else {flash.stopScan(); pending = device}
-        } label: {
+        let active = flash.selected == device.id
+        let failed = flash.devices.failed == device.id
+        let closing = flash.cancelling.contains(device.id)
+        return HStack(spacing:10) {
             VStack(alignment:.leading,spacing:4) {
-                Text(device.info.match == .named ? "Подключить " + device.title : device.title)
-                    .lineLimit(1).minimumScaleFactor(0.75).fontWeight(.semibold)
-                if !device.detail.isEmpty {
-                    Text(device.detail).font(.caption.monospacedDigit()).foregroundStyle(Color.gray)
+                Text(device.title).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75)
+                if active {
+                    Text(flash.status).font(.footnote).foregroundStyle(flash.ready ? Color.green : .orange)
+                } else if failed, let message = flash.devices.failure {
+                    Text(message).font(.footnote).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)
+                } else if !device.detail.isEmpty {
+                    Text(device.detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
-        }
+            Spacer(minLength:0)
+            if active {
+                if flash.ready {
+                    Image(systemName:"checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                } else if flash.synchronizedOnce {
+                    Image(systemName:"clock").foregroundStyle(.orange)
+                } else {
+                    ProgressView().tint(.orange)
+                }
+            } else if closing {
+                Text("Отключение…").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button(failed ? "Повторить" : device.info.match == .named ? "Подключить" : "Проверить") {
+                    if device.info.match == .named {flash.connect(device); armed = true}
+                    else {flash.stopScan(); pending = device}
+                }
+                .font(.subheadline.weight(.semibold)).buttonStyle(.bordered)
+                .disabled(flash.selected != nil || flash.busy)
+            }
+        }.frame(minHeight:46)
     }
 }
 
@@ -291,16 +323,18 @@ struct FlashPanel: View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Снимать со вспышкой",isOn:$armed).disabled(flash.busy)
+                    Toggle("Снимать со вспышкой",isOn:Binding(
+                        get:{armed},
+                        set:{ on in
+                            armed = on
+                            if on && flash.selected == nil {flash.scan(automatic:true)}
+                            if !on {flash.stopScan()}
+                        }
+                    )).disabled(flash.busy)
                     Label(flash.status,systemImage:"dot.radiowaves.left.and.right")
-                        .foregroundStyle(flash.ready ? Color.green : .secondary)
-                    if let name = flash.selected {
-                        Button("Отключить \(name)",role:.destructive) {flash.close(); armed = false}
-                    } else {
-                        A2Picker(flash:flash,armed:$armed)
-                    }
+                        .foregroundStyle(flash.ready ? Color.green : flash.devices.failed != nil ? .red : .secondary)
                 } header: { Text("Bluetooth  ·  экспериментально") }
-                footer: { Text("При включённой съёмке одна Godox A2 подключается автоматически. Если их несколько, выберите свою. Дождитесь зелёного статуса перед съёмкой.") }
+                A2Picker(flash:flash,armed:$armed)
                 Section {
                     Picker("Мощность",selection:$power) {
                         ForEach((0...7).reversed(),id:\.self) { Text("1/\(1 << $0)").tag($0) }
@@ -322,10 +356,6 @@ struct FlashPanel: View {
                 } footer: {Text("Для TTL снимите в Godox Camera, затем выберите снимок в плёнке Luma. Журнал хранится в памяти до выхода.")}
             }.navigationTitle("Godox A2").navigationBarTitleDisplayMode(.inline)
                 .toolbar {Button("Готово") {dismiss()}}
-                .onChange(of:armed) {_,on in
-                    if on && flash.selected == nil {flash.scan(automatic:true)}
-                    if !on {flash.stopScan()}
-                }
                 .onDisappear {if !armed {flash.stopScan()}}
                 .onChange(of:flash.errorText) {_,v in if let v {alert = v; flash.errorText = nil}}
                 .notice($alert)
