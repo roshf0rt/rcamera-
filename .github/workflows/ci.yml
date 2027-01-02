@@ -1,4 +1,4 @@
-name: yCam photo extensions
+name: yCam A2 RAW import
 on: push
 permissions:
   contents: read
@@ -7,13 +7,13 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Build unsigned iPhone extensions
+      - name: Build iPhone RAW integration
         run: |
           latest=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
           if [ -n "$latest" ]; then sudo xcode-select -s "$latest"; fi
           xcodebuild -version
-          bash build.sh
+          bash A2Roll/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: ycam-extensions
+          name: ycam-a2-roll
           path: Build/*.zip
