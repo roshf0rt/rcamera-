@@ -31,3 +31,16 @@ final class GATTProfileTests: XCTestCase {
         }
     }
 }
+
+extension GATTProfileTests {
+    func testReportedFEC0WithoutFFF0() {
+        let control: [String:Set<String>] = ["FEC0":["FEC7","FEC8"]]
+        XCTAssertEqual(GATTProfile.missingServices(["FEC0"]),["FFF0"])
+        XCTAssertEqual(GATTProfile.route(control,namedA2:true),.powerOnly)
+        XCTAssertEqual(GATTProfile.route(control,namedA2:false),.unavailable)
+        XCTAssertEqual(GATTProfile.route(["FEC0":["FEC7"]],namedA2:true),.unavailable)
+        XCTAssertEqual(GATTProfile.route(["FEC0":["FEC8"]],namedA2:true),.unavailable)
+        XCTAssertFalse(GATTProfile.notifications(control).contains("FFF4"))
+        XCTAssertEqual(GATTProfile.route(manual,namedA2:true),.synchronizedCapture)
+    }
+}

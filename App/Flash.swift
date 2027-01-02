@@ -13,6 +13,10 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     var results: [Nearby] {devices.rows}
     @Published private(set) var cancelling: Set<UUID> = []
     @Published private(set) var synchronizedOnce = false
+    @Published private(set) var powerOnly = false
+    @Published private(set) var confirmedPower: Int?
+    private var settingPower = false
+    private var selectedByName = false
     @Published var ready = false
     @Published var busy = false
     @Published var errorText: String?
@@ -69,6 +73,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         candidateSince = nil
         scanning = true
         status = "Запуск Bluetooth…"
+        log("Luma build " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "?"))
         log("A2 scan requested · iOS \(UIDevice.current.systemVersion)")
         if let central {centralManagerDidUpdateState(central)}
         else {central = CBCentralManager(delegate:self, queue:.main)}
@@ -172,6 +177,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         synchronizedOnce = false
         reportedSlowClock = false
         peer = p
+        selectedByName = device.info.match == .named
         status = "Подключение к Luma…"
         log("Connect \(device.info.match) · iOS connected \(device.info.connected)")
         p.delegate = self
@@ -201,6 +207,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         }
         if reset {clearResults()} else {devices.finish(error:failure)}
         found = [:]; ready = false; started = false; busy = false
+        selectedByName = false; powerOnly = false; settingPower = false; confirmedPower = nil
         synchronizedOnce = false
         chars = [:]; count = 0; clock = A2Clock(); gate = ShotGate()
         readingServices = false; pendingService = nil; toRead = []; notifications = []
@@ -257,12 +264,15 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             return retryDiscovery(p,"iOS не прочитала сервисы A2 · \(err.code)")
         }
         let missing = GATTProfile.missingServices(ids)
-        if !missing.isEmpty {
+        if !ids.contains("FEC0") {
             let seen = ids.isEmpty ? "нет сервисов" : ids.sorted().prefix(8).joined(separator:", ")
             return retryDiscovery(p,"Нет \(missing.joined(separator:", ")). iOS видит \(seen).")
         }
         // Keep duplicate service instances separate until a complete matching pair is found.
-        toRead = services.filter {Discovery.control.contains(GATTProfile.short($0.uuid.uuidString))}
+        toRead = services.filter { service in
+            let key = GATTProfile.short(service.uuid.uuidString)
+            return Discovery.control.contains(key) || (selectedByName && !missing.isEmpty && serviceAttempts == 3)
+        }
         readNextService(p)
     }
     private func readNextService(_ p: CBPeripheral) {
@@ -273,9 +283,18 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             p.discoverCharacteristics(nil, for:service)
             return
         }
-        guard Discovery.validProfile(found) else {
+        switch GATTProfile.route(found,namedA2:selectedByName) {
+        case .unavailable:
             let missing = GATTProfile.missingChannels(found).joined(separator:", ")
             return retryDiscovery(p,"Нет каналов A2 с нужными свойствами · \(missing)")
+        case .powerOnly:
+            if serviceAttempts < 3 {return retryDiscovery(p,"FEC0 есть, проверяем каналы синхронизации")}
+            settingPower = true
+            notifications = ["FEC8"]
+            log("FEC0 controls only. Camera trigger disabled.")
+            subscribe(p)
+            return
+        case .synchronizedCapture: break
         }
         notifications = GATTProfile.notifications(found)
         log("Manual profile verified · notifications \(notifications)")
@@ -292,7 +311,8 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         }
         let summary = list.map { "\(GATTProfile.short($0.uuid.uuidString))/\($0.properties.rawValue)" }
         log("GATT \(service): \(summary)")
-        let required = Set(A2.services[service] ?? [])
+        guard let keys = A2.services[service] else {return readNextService(p)}
+        let required = Set(keys)
         var endpoints: [String:CBCharacteristic] = [:]
         for c in list {
             let key = GATTProfile.short(c.uuid.uuidString)
@@ -301,7 +321,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             if A2.notifications.contains(key) {
                 valid = c.properties.contains(.notify) || c.properties.contains(.indicate)
             } else {
-                valid = c.properties.contains(.writeWithoutResponse)
+                valid = c.properties.contains(.writeWithoutResponse) || (key == "FEC7" && c.properties.contains(.write))
             }
             guard valid else {continue}
             if endpoints[key] != nil {return close("Два канала \(key). Команды не отправлены.")}
@@ -327,6 +347,13 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             status = "Подписка на уведомления \(count + 1) из \(notifications.count)…"
             log("Subscribe \(id)")
             p.setNotifyValue(true, for:c)
+            return
+        }
+        if settingPower {
+            started = true
+            powerOnly = true
+            status = "A2 подключена · без синхронизации"
+            log("FEC8 subscribed, waiting for explicit power setting")
             return
         }
         status = "Синхронизация…"
@@ -355,10 +382,41 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     }
     private func write(_ data: Data?, _ id: String = "FFF1") -> Bool {
         guard let data, let p = peer, p.state == .connected, let c = chars[id],
-              c.properties.contains(.writeWithoutResponse), p.canSendWriteWithoutResponse,
-              data.count <= p.maximumWriteValueLength(for:.withoutResponse) else {return false}
-        p.writeValue(data, for:c, type:.withoutResponse)
+              !settingPower || id == "FEC7" else {return false}
+        let type: CBCharacteristicWriteType
+        if c.properties.contains(.writeWithoutResponse) {
+            guard p.canSendWriteWithoutResponse else {return false}
+            type = .withoutResponse
+        } else if id == "FEC7", c.properties.contains(.write) {
+            type = .withResponse
+        } else {return false}
+        guard data.count <= p.maximumWriteValueLength(for:type) else {return false}
+        p.writeValue(data, for:c, type:type)
         return true
+    }
+    func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        guard p === peer, chars["FEC7"] === c, let error else {return}
+        log("FEC7 write failed: \((error as NSError).code)")
+        close("Вспышка отклонила запись мощности")
+    }
+    func applyPower(_ stops: Int) {
+        guard powerOnly, settingPower, !busy, started, selectedByName,
+              UIApplication.shared.applicationState == .active else {return}
+        gate = ShotGate()
+        confirmedPower = nil
+        guard let command = gate.start(stops,now:host()), write(command,"FEC7") else {
+            return close("Не удалось задать режим M")
+        }
+        busy = true
+        status = "Ожидание подтверждения A2…"
+        log("Manual setting only · 1/\(1 << stops)")
+        shot = UUID()
+        let id = shot
+        after(1) { f in
+            if f.shot == id && f.busy {
+                f.close("A2 не подтвердила настройку. Для съёмки откройте Godox Camera.")
+            }
+        }
     }
     private func refresh() {
         let now = host()
@@ -386,6 +444,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         let now = host()
         let key = GATTProfile.short(c.uuid.uuidString)
         guard p === peer, chars[key] === c, started else {return}
+        if settingPower && key != "FEC8" {return}
         if key == "FFE1" && error != nil {return}
         guard error == nil, let data = c.value else {return close("Ошибка ответа A2")}
         switch key {
@@ -397,12 +456,20 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         case "FFE1" where data.count == 19 && data.starts(with:[0xa1,0xb2]):
             log("FFE1 report (19 bytes)")
         case "FEC8" where busy:
+            log("FEC8 response length \(data.count)")
             let old = gate.state
             if let level = gate.ack(data,now:now) {
                 log("Mode ACK")
                 guard write(level,"FEC7") else {return close("Мощность не задана")}
             } else if old == .power && gate.state == .armed {
                 log("Power ACK")
+                if settingPower {
+                    confirmedPower = gate.stops
+                    gate = ShotGate()
+                    busy = false
+                    status = "Мощность подтверждена · без синхронизации"
+                    return
+                }
                 let plan = planner?()
                 guard planner == nil || plan != nil else {return close("Нет свежего кадра")}
                 let id = shot
@@ -426,7 +493,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     }
     func fire(_ stops: Int, plan: (() -> Phase?)? = nil, completion: @escaping (Double?) -> Void = {_ in}) {
         let n = host()
-        guard ready, n >= cooldown, !busy, clock.projected(at:n,target:n) != nil else {
+        guard !settingPower, ready, n >= cooldown, !busy, clock.projected(at:n,target:n) != nil else {
             errorText = "Дождитесь синхронизации A2"; completion(nil); return
         }
         gate = ShotGate()

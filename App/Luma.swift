@@ -20,7 +20,7 @@ extension View {
     }
 }
 enum Panel: Int, Identifiable {
-    case light, roll
+    case light, roll, fromGodox
     var id:Int {rawValue}
 }
 struct ContentView: View {
@@ -28,6 +28,7 @@ struct ContentView: View {
     @StateObject private var flash = Flash()
     @Environment(\.scenePhase) private var lifecycle
     @State private var panel: Panel?
+    @State private var returningFromGodox = false
     @State private var editing: RollItem?
     @State private var ambientManual = false
     @State private var ambientISO = 100.0
@@ -90,6 +91,10 @@ struct ContentView: View {
         screen.onAppear {resume()}
         .onChange(of:lifecycle) { _,phase in
             if phase == .active {
+                if returningFromGodox {
+                    returningFromGodox = false
+                    panel = .fromGodox
+                }
                 resume()
                 if armed && flash.selected == nil && !flash.scanning && flash.results.isEmpty && editing == nil {
                     flash.scan(automatic:true)
@@ -112,10 +117,10 @@ struct ContentView: View {
         monitored.sheet(item:$panel) { item in
             switch item {
             case .light:
-                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset)
+                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset,openGodox:openGodox)
 
-            case .roll:
-                Roll { item in
+            case .roll, .fromGodox:
+                Roll(pickFromPhotos:item == .fromGodox) { item in
                     panel = nil
                     DispatchQueue.main.asyncAfter(deadline:.now()+0.35) {open(item)}
                 }
@@ -123,6 +128,24 @@ struct ContentView: View {
         }
         .fullScreenCover(item:$editing,onDismiss:{resume()}) {item in Editor(item:item)}
         .notice($message)
+    }
+    private func openGodox() {
+        guard !flash.busy else {return}
+        let url = URL(string:"godoxcamera://")!
+        flash.close(reset:true)
+        armed = false
+        panel = nil
+        returningFromGodox = true
+        camera.stop()
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
+            UIApplication.shared.open(url) {ok in
+                if !ok {
+                    returningFromGodox = false
+                    resume()
+                    message = "Не удалось открыть Godox Camera. Установите приложение или импортируйте снимок через плёнку."
+                }
+            }
+        }
     }
     private func open(_ item: RollItem) {camera.stop(); editing = item}
     private func resume() {
@@ -157,6 +180,7 @@ struct ContentView: View {
         }.disabled(camera.busy)
     }
     private func linkAction() {
+        if flash.powerOnly {panel = .light; return}
         if flash.devices.failed != nil {panel = .light; return}
         if let one = flash.single {
             flash.connect(one)
@@ -166,6 +190,7 @@ struct ContentView: View {
         }
     }
     private var linkTitle: String {
+        if flash.powerOnly {return "A2 · синхронизация недоступна"}
         if flash.devices.failed != nil {return "Ошибка A2 · подробнее"}
         if let one = flash.single {return "Подключить " + one.info.name}
         if flash.needsSelection && !flash.scanning {return "Выбрать вспышку A2"}
@@ -209,7 +234,14 @@ struct ContentView: View {
         HStack {
             Button {panel = .roll} label: {Image(systemName:"photo.stack").roundControl()}.accessibilityLabel("Плёнка")
             Spacer()
-            if armed && flash.selected == nil && !camera.busy {
+            if armed && flash.powerOnly {
+                Button(action:openGodox) {
+                    VStack(spacing:4) {
+                        Image(systemName:"arrow.up.forward.app.fill").font(.title2)
+                        Text("Godox").font(.caption.bold())
+                    }.foregroundStyle(.black).frame(width:78,height:78).background(.orange,in:Circle())
+                }.accessibilityLabel("Снять в Godox Camera")
+            } else if armed && flash.selected == nil && !camera.busy {
                 Button(action:linkAction) {
                     Image(systemName:"bolt.horizontal.circle.fill")
                         .font(.system(size:57)).foregroundStyle(.orange)
@@ -260,7 +292,7 @@ private struct A2Picker: View {
                     flash.scan(automatic:armed)
                 }.buttonStyle(.borderless)
             } else {
-                Button(flash.synchronizedOnce ? "Отключить вспышку" : "Отменить подключение",role:.destructive) {
+                Button((flash.synchronizedOnce || flash.powerOnly) ? "Отключить вспышку" : "Отменить подключение",role:.destructive) {
                     flash.close()
                     armed = false
                 }.buttonStyle(.borderless).disabled(flash.busy)
@@ -293,6 +325,8 @@ private struct A2Picker: View {
             if active {
                 if flash.ready {
                     Image(systemName:"checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                } else if flash.powerOnly {
+                    Image(systemName:"link.circle.fill").foregroundStyle(.orange).font(.title2)
                 } else if flash.synchronizedOnce {
                     Image(systemName:"clock").foregroundStyle(.orange)
                 } else {
@@ -317,6 +351,7 @@ struct FlashPanel: View {
     @Binding var armed: Bool
     @Binding var power: Int
     @Binding var offset: Int
+    let openGodox: () -> Void
     @Environment(\.dismiss) var dismiss
     @State private var alert: String?
     var body: some View {
@@ -339,21 +374,29 @@ struct FlashPanel: View {
                     Picker("Мощность",selection:$power) {
                         ForEach((0...7).reversed(),id:\.self) { Text("1/\(1 << $0)").tag($0) }
                     }
-                    Stepper("Сдвиг  \(offset > 0 ? "+" : "")\(offset) мс",value:$offset,in:-18...32)
-                    Button("Сбросить сдвиг") {offset = 0}
-                    Button("Тестовый импульс  ·  1/\(1 << power)") {flash.fire(power)}.disabled(!flash.ready)
+                    if flash.powerOnly {
+                        Button("Применить мощность 1/\(1 << power) на A2") {flash.applyPower(power)}
+                        if flash.confirmedPower == power {
+                            Label("A2 подтвердила настройку",systemImage:"checkmark.circle")
+                        }
+                    } else {
+                        Stepper("Сдвиг  \(offset > 0 ? "+" : "")\(offset) мс",value:$offset,in:-18...32)
+                        Button("Сбросить сдвиг") {offset = 0}
+                        Button("Тестовый импульс  ·  1/\(1 << power)") {flash.fire(power)}.disabled(!flash.ready)
+                    }
                 } header: {Text("Ручной импульс")} footer:{
-                    Text("Начните с 1/30 с и 1/128. Плюс сдвигает импульс позже. Пауза между кадрами расчётная. Перед спуском проверьте готовность самой вспышки.")
+                    if flash.powerOnly {
+                        Text("Доступен канал управления FEC0. Синхронизация в Luma недоступна. Настройка мощности экспериментальная и не запускает импульс.")
+                    } else {
+                        Text("Начните с 1/30 с и 1/128. Плюс сдвигает импульс позже. Перед спуском проверьте готовность самой вспышки.")
+                    }
                 }.disabled(flash.busy)
                 Section {
-                    Button("Открыть Godox Camera для TTL") {
-                        flash.close(); armed = false
-                        UIApplication.shared.open(URL(string:"godoxcamera://")!) {ok in
-                            if !ok {alert = "Установите Godox Camera и импортируйте снимок через плёнку Luma."}
-                        }
-                    }
+                    Button(action:openGodox) {
+                        Label("Снять в Godox Camera",systemImage:"arrow.up.forward.app")
+                    }.disabled(flash.busy)
                     ShareLink(item:flash.history.joined(separator:"\n")) {Label("Поделиться журналом A2",systemImage:"square.and.arrow.up")}.disabled(flash.history.isEmpty)
-                } footer: {Text("Для TTL снимите в Godox Camera, затем выберите снимок в плёнке Luma. Журнал хранится в памяти до выхода.")}
+                } footer: {Text("Для синхронизации или TTL сохраните кадр в «Фото» через Godox Camera. Вернитесь в Luma и выберите снимок для обработки.")}
             }.navigationTitle("Godox A2").navigationBarTitleDisplayMode(.inline)
                 .toolbar {Button("Готово") {dismiss()}}
                 .onDisappear {if !armed {flash.stopScan()}}
@@ -364,10 +407,13 @@ struct FlashPanel: View {
 }
 
 struct Roll: View {
+    let pickFromPhotos: Bool
     let pick: (RollItem)->Void
     @Environment(\.dismiss) var dismiss
     @State private var items = [RollItem]()
     @State private var selection: PhotosPickerItem?
+    @State private var presentImport = false
+    @State private var openedPicker = false
     @State private var files = false
     @State private var working = false
     @State private var message: String?
@@ -375,7 +421,7 @@ struct Roll: View {
     private var gallery: some View {
             ScrollView {
                 HStack {
-                    PhotosPicker(selection:$selection,matching:.images,preferredItemEncoding:.current) {Label("Фото",systemImage:"photo")}
+                    Button {presentImport = true} label:{Label("Фото",systemImage:"photo")}
                     Button {files = true} label:{Label("Файлы",systemImage:"folder")}
                 }.buttonStyle(.bordered).controlSize(.large).padding().disabled(working)
                 if working {ProgressView()}
@@ -393,7 +439,15 @@ struct Roll: View {
     }
     var body: some View {
         NavigationStack {
-            gallery.task {items = await Task.detached {RollItem.list()}.value}
+            gallery.task {
+                if pickFromPhotos && !openedPicker {
+                    openedPicker = true
+                    try? await Task.sleep(nanoseconds:350_000_000)
+                    if !Task.isCancelled {presentImport = true}
+                }
+                items = await Task.detached {RollItem.list()}.value
+            }
+                .photosPicker(isPresented:$presentImport,selection:$selection,matching:.images,preferredItemEncoding:.current)
                 .onChange(of:selection) {_,p in
                     guard let p else {return}
                     load {guard let data = try await p.loadTransferable(type:Data.self) else {throw RenderError.invalid}; return data}
