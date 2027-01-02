@@ -38,6 +38,21 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     @Published private(set) var scanning = false
     @Published private(set) var results: [Nearby] = []
     private var scanID = UUID()
+    private var automatic = false
+    private var candidateSince: Double?
+    private var firstLock = false
+    private var lastLock = 0.0
+    private var reportedSlowClock = false
+    private var knownID: UUID? {
+        UserDefaults.standard.string(forKey:"lastSyncedA2").flatMap { UUID(uuidString:$0) }
+    }
+    var single: Nearby? {
+        guard selected == nil, let id = inventory.soleNamed else {return nil}
+        return results.first { $0.id == id }
+    }
+    var needsSelection: Bool {
+        selected == nil && results.contains { $0.info.match != .other }
+    }
     private var inventory = Discovery()
     private var radios: [UUID:CBPeripheral] = [:]
     private var dirty = false
@@ -52,7 +67,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         }
         var detail: String {
             var fields: [String] = []
-            if info.connected {fields.append("Подключено к iOS")}
+            if info.connected {fields.append("Видна в iOS")}
             if let signal = info.signal {fields.append("\(signal) dBm")}
             let hints = info.services.intersection(Discovery.query).sorted()
             if !hints.isEmpty {fields.append(hints.joined(separator:" / "))}
@@ -60,10 +75,12 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             return fields.joined(separator:"  ·  ")
         }
     }
-    func scan() {
+    func scan(automatic: Bool = false) {
         guard peer == nil else {return}
         stopScan()
         results = []; inventory = Discovery(); radios = [:]; dirty = false
+        self.automatic = automatic
+        candidateSince = nil
         scanning = true
         status = "Запуск Bluetooth…"
         log("A2 scan requested · iOS \(UIDevice.current.systemVersion)")
@@ -100,7 +117,16 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     private func publishScan(_ id: UUID) {
         guard scanning, scanID == id else {return}
         updateList()
-        after(0.6) { $0.publishScan(id) }
+        if let target = inventory.automaticTarget(armed:automatic, previous:knownID),
+           let device = results.first(where: {$0.id == target}) {
+            if candidateSince == nil {candidateSince = host()}
+            if host() - (candidateSince ?? host()) >= 1.5, UIApplication.shared.applicationState == .active {
+                log("One named A2, starting app link")
+                connect(device)
+                return
+            }
+        } else {candidateSince = nil}
+        after(0.5) { $0.publishScan(id) }
     }
     private func updateList() {
         guard dirty else {return}
@@ -110,18 +136,21 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             if $0.info.connected != $1.info.connected {return $0.info.connected}
             return $0.id.uuidString < $1.id.uuidString
         }
-        status = "Поиск A2 · рядом \(results.count)"
+        if single != nil {status = "A2 найдена · подключить"}
+        else if results.contains(where: {$0.info.match == .named}) {status = "Выберите A2 в списке"}
+        else {status = "Поиск A2…"}
     }
     func stopScan() {
         guard scanning else {return}
-        scanning = false; scanID = UUID()
+        scanning = false; scanID = UUID(); automatic = false; candidateSince = nil
         if central?.isScanning == true { central?.stopScan() }
         updateList()
         let named = results.filter {$0.info.match == .named}.count
         let possible = results.filter {$0.info.match == .possible}.count
         let unnamed = results.filter {$0.info.name.isEmpty}.count
         log("Scan end: total \(results.count), named A2 \(named), candidates \(possible), unnamed \(unnamed)")
-        if named > 0 {status = "Найдено A2 · \(named)"}
+        if named == 1 {status = "A2 найдена · подключить"}
+        else if named > 1 {status = "Выберите A2 в списке"}
         else if possible > 0 {status = "Возможные устройства · \(possible)"}
         else if results.isEmpty {status = "Нет устройств рядом. Проверьте питание A2."}
         else {status = "A2 не распознана · рядом \(results.count)"}
@@ -152,8 +181,10 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         guard peer == nil, let p = radios[device.id], central?.state == .poweredOn else {return}
         stopScan()
         selected = device.title
+        firstLock = false
+        reportedSlowClock = false
         peer = p
-        status = "Подключение…"
+        status = "Подключение к Luma…"
         log("Connect \(device.info.match) · iOS connected \(device.info.connected)")
         central?.connect(p)
         after(15) { if !$0.started { $0.close("Таймаут подключения") } }
@@ -228,6 +259,8 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             guard host()-due < 0.05, f.write(A2.stamp(host()-f.origin,sync:false)) else {return f.close("Ошибка Time")}
             f.started = true
             f.last = host()
+            f.lastLock = f.last
+            f.log("Sync and initial Time sent")
             f.refresh()
         }
     }
@@ -248,9 +281,21 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         let now = host()
         guard now-last < 4 else {return close("Нет сигнала часов A2")}
         let locked = clock.projected(at:now,target:now) != nil
+        if locked {
+            lastLock = now
+            reportedSlowClock = false
+            if !firstLock, let peer {
+                firstLock = true
+                UserDefaults.standard.set(peer.identifier.uuidString,forKey:"lastSyncedA2")
+                log("A2 clock locked")
+            }
+        } else if now-lastLock > 6 && !reportedSlowClock {
+            reportedSlowClock = true
+            log("Clock unstable · samples \(clock.sampleCount), latest age \(Int((now-last)*1000)) ms")
+        }
         let ok = !busy && now >= cooldown && locked
         if ready != ok {ready = ok}
-        let msg = busy ? "Подготовка" : now < cooldown ? "Пауза" : locked ? "Синхронизировано" : "Синхронизация…"
+        let msg = busy ? "Подготовка" : now < cooldown ? "Пауза" : locked ? "Синхронизировано" : reportedSlowClock ? "Связь есть · часы нестабильны" : "Синхронизация…"
         if status != msg {status = msg}
         after(0.1) { $0.refresh() }
     }

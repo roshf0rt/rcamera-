@@ -42,6 +42,19 @@ public struct Discovery {
         entries[id] = entry
         return true
     }
+    /// Only a single branded A2 may be selected automatically. A shared
+    /// GATT service or a generic "A2" name is not an identity.
+    public var soleNamed: UUID? {
+        let names = entries.filter { $0.value.match == .named }
+        return names.count == 1 ? names.first?.key : nil
+    }
+    public func automaticTarget(armed: Bool, previous: UUID?) -> UUID? {
+        guard armed, let id = soleNamed, let entry = entries[id] else {return nil}
+        if let previous {return previous == id ? id : nil}
+        let parts = entry.name.uppercased().split { !$0.isLetter && !$0.isNumber }
+        guard parts.prefix(2).elementsEqual(["GODOX","A2"]) || parts.first == "GODOXA2" else {return nil}
+        return id
+    }
     public static func validProfile(_ found: [String:Set<String>]) -> Bool {
         A2.services.allSatisfy { service, required in
             guard let actual = found[service] else {return false}

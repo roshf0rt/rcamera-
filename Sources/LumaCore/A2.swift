@@ -36,6 +36,7 @@ public enum A2 {
 public struct A2Clock {
     private var samples: [(time: Double, tick: UInt32)] = []
     public init() {}
+    public var sampleCount: Int { samples.count }
     public mutating func record(_ tick: UInt32, at time: Double) {
         guard time.isFinite else {return}
         if let prev = samples.last {

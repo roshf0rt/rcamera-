@@ -25,7 +25,7 @@ ref = git('log','-1','--format=%H','--','dist/LumaA2.ipa')
 published = datetime.datetime.fromtimestamp(int(git('show','-s','--format=%ct',ref)),datetime.timezone.utc)
 icon = base + ref + '/dist/icon.png'
 url = base + ref + '/dist/LumaA2.ipa'
-note = 'Поиск по имени, сервисам BLE и подключениям iOS. Журнал поиска и проверка профиля. Возврат к автоэкспозиции после A2, короткие выдержки без вспышки и предупреждение о пересвете. Ручная синхронизация одной Godox A2 экспериментальная, без TTL. Bayer RAW на совместимых устройствах, JPEG, импорт снимков, Crossover, коррекция света и цвета, зерно и ореол. Требуется собственная подпись.'
+note = 'Автоподключение одной Godox A2 при включении съёмки со вспышкой. Кнопка подключения в видоискателе, выбор при нескольких A2. Ручная синхронизация экспериментальная, без TTL. RAW, JPEG и редактор Crossover. Требуется собственная подпись.'
 name = 'Luma A2'
 ver = dict(version=info['CFBundleShortVersionString'],buildVersion=info['CFBundleVersion'],
            date=published.strftime('%Y-%m-%dT%H:%M:%SZ'),localizedDescription=note,downloadURL=url,

@@ -89,7 +89,12 @@ struct ContentView: View {
     private var monitored: some View {
         screen.onAppear {resume()}
         .onChange(of:lifecycle) { _,phase in
-            if phase == .active {resume()}
+            if phase == .active {
+                resume()
+                if armed && flash.selected == nil && !flash.scanning && flash.results.isEmpty && editing == nil {
+                    flash.scan(automatic:true)
+                }
+            }
             if phase == .background {flash.close(); camera.stop()}
         }
         .onChange(of:exposure) {configure()}
@@ -151,11 +156,31 @@ struct ContentView: View {
                 .frame(width:84,height:44).background(.white.opacity(0.1),in:Capsule()).disabled(!camera.canRaw)
         }.disabled(camera.busy)
     }
+    private func linkAction() {
+        if let one = flash.single {
+            flash.connect(one)
+        } else {
+            panel = .light
+            if flash.selected == nil && !flash.scanning && flash.results.isEmpty {flash.scan(automatic:true)}
+        }
+    }
+    private var linkTitle: String {
+        if let one = flash.single {return "Подключить " + one.info.name}
+        if flash.needsSelection && !flash.scanning {return "Выбрать вспышку A2"}
+        return flash.status
+    }
     private var controls: some View {
         VStack(spacing:6) {
             if armed {
-                Button {panel = .light} label:{
-                    Text(flash.status).font(.caption.bold()).foregroundStyle(flash.ready ? Color.green : .orange)
+                Button(action:linkAction) {
+                    HStack(spacing:6) {
+                        Image(systemName:flash.ready ? "checkmark.circle.fill" : "bolt.horizontal.circle")
+                        Text(linkTitle).lineLimit(1).minimumScaleFactor(0.75)
+                        if !flash.ready {Image(systemName:"chevron.right")}
+                    }
+                    .font(.subheadline.bold()).foregroundStyle(flash.ready ? Color.green : .orange)
+                    .padding(.horizontal,14).frame(minHeight:40)
+                    .background(.white.opacity(0.08),in:Capsule())
                 }
             }
             HStack(spacing:14) {
@@ -182,6 +207,13 @@ struct ContentView: View {
         HStack {
             Button {panel = .roll} label: {Image(systemName:"photo.stack").roundControl()}.accessibilityLabel("Плёнка")
             Spacer()
+            if armed && flash.selected == nil && !camera.busy {
+                Button(action:linkAction) {
+                    Image(systemName:"bolt.horizontal.circle.fill")
+                        .font(.system(size:57)).foregroundStyle(.orange)
+                        .frame(width:78,height:78)
+                }.accessibilityLabel("Подключить вспышку")
+            } else {
             Button {
                 camera.shoot(flash:armed ? flash : nil,stops:power,offset:offset,speed:speed,raw:camera.canRaw && raw)
             } label:{
@@ -193,6 +225,7 @@ struct ContentView: View {
             }
             .disabled(!camera.ready || camera.busy || adjustISO || (armed && (!manual || !flash.ready)))
             .opacity(camera.ready && (!armed || flash.ready) ? 1 : 0.45).accessibilityLabel("Снять")
+            }
             Spacer()
             Button {panel = .light} label:{Image(systemName:"slider.horizontal.3").roundControl()}.accessibilityLabel("Настройки A2")
         }.padding(.horizontal,20).disabled(camera.busy || flash.busy)
@@ -205,17 +238,18 @@ private struct A2Picker: View {
     @State private var pending: Flash.Nearby?
 
     var body: some View {
-        let candidates = flash.results.filter {$0.info.match != .other}
-        let others = flash.results.filter {$0.info.match == .other}
+        let named = flash.results.filter {$0.info.match == .named}
+        let candidates = named.isEmpty ? flash.results.filter {$0.info.match == .possible} : named
+        let others = flash.results.filter {named.isEmpty ? $0.info.match == .other : $0.info.match != .named}
         Group {
+            ForEach(candidates) {device in row(device)}
             if flash.scanning {
                 Button {flash.stopScan()} label: {
                     HStack {ProgressView().padding(.trailing,4); Text("Остановить поиск")}
                 }
             } else {
-                Button(flash.results.isEmpty ? "Найти Godox A2" : "Повторить поиск") {flash.scan()}
+                Button(flash.results.isEmpty ? "Найти Godox A2" : "Повторить поиск") {flash.scan(automatic:armed)}
             }
-            ForEach(candidates) {device in row(device)}
             if !others.isEmpty {
                 DisclosureGroup("Другие устройства BLE (\(others.count))",isExpanded:$showAll) {
                     Text("Выбирайте только свою A2. Без имени её можно найти по уровню сигнала, поднеся вспышку ближе.").font(.footnote).foregroundStyle(.secondary)
@@ -233,12 +267,13 @@ private struct A2Picker: View {
     private func row(_ device: Flash.Nearby) -> some View {
         Button {
             if device.info.match == .named {flash.connect(device); armed = true}
-            else {pending = device}
+            else {flash.stopScan(); pending = device}
         } label: {
             VStack(alignment:.leading,spacing:4) {
-                Text(device.title).lineLimit(1)
+                Text(device.info.match == .named ? "Подключить " + device.title : device.title)
+                    .lineLimit(1).minimumScaleFactor(0.75).fontWeight(.semibold)
                 if !device.detail.isEmpty {
-                    Text(device.detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(device.detail).font(.caption.monospacedDigit()).foregroundStyle(Color.gray)
                 }
             }
         }
@@ -256,7 +291,7 @@ struct FlashPanel: View {
         NavigationStack {
             Form {
                 Section {
-                    Toggle("Снимать со вспышкой",isOn:$armed)
+                    Toggle("Снимать со вспышкой",isOn:$armed).disabled(flash.busy)
                     Label(flash.status,systemImage:"dot.radiowaves.left.and.right")
                         .foregroundStyle(flash.ready ? Color.green : .secondary)
                     if let name = flash.selected {
@@ -265,7 +300,7 @@ struct FlashPanel: View {
                         A2Picker(flash:flash,armed:$armed)
                     }
                 } header: { Text("Bluetooth  ·  экспериментально") }
-                footer: { Text("Одна A2 в режиме M. Поиск длится 15 секунд. Если вспышка не видна, закройте Godox Camera, выключите и включите A2, затем повторите поиск.") }
+                footer: { Text("При включённой съёмке одна Godox A2 подключается автоматически. Если их несколько, выберите свою. Дождитесь зелёного статуса перед съёмкой.") }
                 Section {
                     Picker("Мощность",selection:$power) {
                         ForEach((0...7).reversed(),id:\.self) { Text("1/\(1 << $0)").tag($0) }
@@ -288,9 +323,10 @@ struct FlashPanel: View {
             }.navigationTitle("Godox A2").navigationBarTitleDisplayMode(.inline)
                 .toolbar {Button("Готово") {dismiss()}}
                 .onChange(of:armed) {_,on in
-                    if on && flash.selected == nil && !flash.scanning {flash.scan()}
+                    if on && flash.selected == nil {flash.scan(automatic:true)}
+                    if !on {flash.stopScan()}
                 }
-                .onDisappear {flash.stopScan()}
+                .onDisappear {if !armed {flash.stopScan()}}
                 .onChange(of:flash.errorText) {_,v in if let v {alert = v; flash.errorText = nil}}
                 .notice($alert)
         }
