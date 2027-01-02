@@ -34,6 +34,8 @@ struct ContentView: View {
     @State private var ambientISO = 100.0
     @State private var ambientSpeed = 250
     @State private var armed = false
+    @State private var remote = false
+    @State private var remoteKey = RemoteButton()
     @State private var ev = 0.0
     @AppStorage("iso") private var flashISO = 100.0
     @AppStorage("speed") private var flashSpeed = 30
@@ -67,7 +69,8 @@ struct ContentView: View {
                     HStack {
                         Text(manual ? "M  ·  1/\(speed)   ISO \(Int(iso))" : String(format:"AE   %+.1f EV",ev))
                         Spacer()
-                        if armed {Text("A2  ·  1/\(1 << power)").foregroundStyle(flash.ready ? Color.orange : .white)}
+                        if remote {Text("A2  ·  LED").foregroundStyle(.orange)}
+                        else if armed {Text("A2  ·  1/\(1 << power)").foregroundStyle(flash.ready ? Color.orange : .white)}
                     }
                     .font(.system(.caption,design:.monospaced,weight:.semibold))
                     .shadow(radius:2).padding(14).background(LinearGradient(colors:[.black.opacity(0.42),.clear],startPoint:.top,endPoint:.bottom))
@@ -87,8 +90,31 @@ struct ContentView: View {
         .padding(.horizontal,10).padding(.bottom,8).background(Color(white:0.035).ignoresSafeArea())
         .foregroundStyle(.white)
     }
+    private var acceptsRemote: Bool {
+        remote && !armed && panel == nil && editing == nil && lifecycle == .active &&
+        !returningFromGodox && message == nil && camera.ready && !camera.busy &&
+        !adjustISO && !flash.busy
+    }
+    private func receiveRemote(_ phase: RemoteButton.Phase) {
+        guard remoteKey.receive(phase,now:host(),enabled:acceptsRemote) else {return}
+        flash.log("iOS capture input · TEST mode · RAW \(raw && camera.canRaw)")
+        camera.shoot(flash:nil,stops:power,offset:0,speed:speed,raw:camera.canRaw && raw,remote:true)
+    }
+    private func toggleRemote() {
+        guard !camera.busy, !flash.busy else {return}
+        flash.close(reset:true)
+        armed = false
+        remote.toggle()
+        remoteKey = RemoteButton()
+        flash.log(remote ? "TEST on · system capture input · no BLE writes" : "TEST off")
+        panel = nil
+    }
     private var monitored: some View {
-        screen.onAppear {resume()}
+        screen.remoteCapture(enabled:acceptsRemote,handle:receiveRemote)
+        .onAppear {resume()}
+        .onChange(of:acceptsRemote) { _,enabled in
+            if !enabled {remoteKey = RemoteButton()}
+        }
         .onChange(of:lifecycle) { _,phase in
             if phase == .active {
                 if returningFromGodox {
@@ -117,7 +143,7 @@ struct ContentView: View {
         monitored.sheet(item:$panel) { item in
             switch item {
             case .light:
-                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset,openGodox:openGodox)
+                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset,remote:remote,toggleRemote:toggleRemote,openGodox:openGodox)
 
             case .roll, .fromGodox:
                 Roll(pickFromPhotos:item == .fromGodox) { item in
@@ -135,6 +161,7 @@ struct ContentView: View {
         flash.close(reset:true)
         armed = false
         panel = nil
+        remote = false
         returningFromGodox = true
         camera.stop()
         DispatchQueue.main.asyncAfter(deadline:.now()+0.4) {
@@ -166,10 +193,10 @@ struct ContentView: View {
         HStack {
             Button {panel = .light} label:{
                 HStack(spacing:6) {
-                    Image(systemName:armed ? "bolt.fill" : "bolt.slash.fill")
+                    Image(systemName:remote ? "camera.aperture" : armed ? "bolt.fill" : "bolt.slash.fill")
                     Text("A2").bold()
-                    Circle().fill(flash.ready ? Color.green : .gray).frame(width:7,height:7)
-                }.foregroundStyle(armed ? Color.orange : .white).padding(.horizontal,15).frame(height:44).background(.white.opacity(0.10),in:Capsule())
+                    Circle().fill(remote ? Color.orange : flash.ready ? .green : .gray).frame(width:7,height:7)
+                }.foregroundStyle(armed || remote ? Color.orange : .white).padding(.horizontal,15).frame(height:44).background(.white.opacity(0.10),in:Capsule())
             }
             Spacer()
             Text("LUMA").font(.system(size:16,weight:.heavy)).tracking(4)
@@ -198,7 +225,14 @@ struct ContentView: View {
     }
     private var controls: some View {
         VStack(spacing:6) {
-            if armed {
+            if remote {
+                Button {panel = .light} label:{
+                    Label("Нажмите TEST на вспышке A2",systemImage:"camera.aperture")
+                        .font(.subheadline.bold()).foregroundStyle(.orange)
+                        .padding(.horizontal,14).frame(minHeight:40)
+                        .background(.white.opacity(0.08),in:Capsule())
+                }
+            } else if armed {
                 Button(action:linkAction) {
                     HStack(spacing:6) {
                         Image(systemName:flash.ready ? "checkmark.circle.fill" : "bolt.horizontal.circle")
@@ -258,7 +292,7 @@ struct ContentView: View {
                 }.frame(width:78,height:78)
             }
             .disabled(!camera.ready || camera.busy || adjustISO || (armed && (!manual || !flash.ready)))
-            .opacity(camera.ready && (!armed || flash.ready) ? 1 : 0.45).accessibilityLabel("Снять")
+            .opacity(camera.ready && (!armed || flash.ready) ? 1 : 0.45).accessibilityLabel(remote ? "Снять без вспышки A2" : "Снять")
             }
             Spacer()
             Button {panel = .light} label:{Image(systemName:"slider.horizontal.3").roundControl()}.accessibilityLabel("Настройки A2")
@@ -351,14 +385,20 @@ struct FlashPanel: View {
     @Binding var armed: Bool
     @Binding var power: Int
     @Binding var offset: Int
+    let remote: Bool
+    let toggleRemote: () -> Void
     let openGodox: () -> Void
     @Environment(\.dismiss) var dismiss
     @State private var alert: String?
     var body: some View {
         NavigationStack {
             Form {
+                if #available(iOS 18.0, *) {
+                    RemoteControls(enabled:remote,change:toggleRemote).disabled(flash.busy)
+                }
+                if !remote {
                 Section {
-                    Toggle("Снимать со вспышкой",isOn:Binding(
+                    Toggle("Прямое управление A2",isOn:Binding(
                         get:{armed},
                         set:{ on in
                             armed = on
@@ -391,9 +431,10 @@ struct FlashPanel: View {
                         Text("Начните с 1/30 с и 1/128. Плюс сдвигает импульс позже. Перед спуском проверьте готовность самой вспышки.")
                     }
                 }.disabled(flash.busy)
+                }
                 Section {
                     Button(action:openGodox) {
-                        Label("Снять в Godox Camera",systemImage:"arrow.up.forward.app")
+                        Label("Ксенон и TTL в Godox Camera",systemImage:"arrow.up.forward.app")
                     }.disabled(flash.busy)
                     ShareLink(item:flash.history.joined(separator:"\n")) {Label("Поделиться журналом A2",systemImage:"square.and.arrow.up")}.disabled(flash.history.isEmpty)
                 } footer: {Text("Для синхронизации или TTL сохраните кадр в «Фото» через Godox Camera. Вернитесь в Luma и выберите снимок для обработки.")}

@@ -180,7 +180,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         lock.lock(); defer {lock.unlock()}
         return Phase(now:host(),pts:stamp,period:period,offsetMS:offset,denominator:speed)
     }
-    func shoot(flash: Flash?, stops: Int, offset: Int, speed: Int, raw: Bool) {
+    func shoot(flash: Flash?, stops: Int, offset: Int, speed: Int, raw: Bool, remote: Bool = false) {
         guard ready, !busy else {return}
         busy = true
         queue.async {
@@ -200,7 +200,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
                 settings.photoQualityPrioritization = .speed
             } else {
                 settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:AVVideoCodecType.jpeg])
-                settings.photoQualityPrioritization = flash == nil ? .balanced : .speed
+                settings.photoQualityPrioritization = (flash == nil && !remote) ? .balanced : .speed
             }
             settings.flashMode = .off
             let run: (Double?) -> Void = { time in
