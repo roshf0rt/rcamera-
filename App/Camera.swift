@@ -14,8 +14,12 @@ struct RollItem: Identifiable, Hashable {
     }
     static func list() -> [RollItem] {
         let files = (try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:[.creationDateKey])) ?? []
+        func created(_ url: URL) -> Date {
+            let attributes = try? url.resourceValues(forKeys:[.creationDateKey])
+            return attributes?.creationDate ?? Date.distantPast
+        }
         return files.filter { $0.pathExtension != "json" && !$0.hasDirectoryPath && !$0.lastPathComponent.hasPrefix(".") }
-            .sorted { ((try? $0.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast) }
+            .sorted { created($0) > created($1) }
             .map { RollItem(url:$0) }
     }
 }
@@ -136,6 +140,13 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         busy = true
         queue.async {
             guard self.session.isRunning, self.settled else {return self.fail("Камера ещё настраивается")}
+            if flash != nil {
+                guard let device = self.device, device.exposureMode == .custom,
+                      abs(device.exposureDuration.seconds * Double(speed) - 1) < 0.06,
+                      !self.output.isZeroShutterLagEnabled else {
+                    return self.fail("Не удалось подтвердить выдержку. Установите 1/30 с и повторите.")
+                }
+            }
             let id = self.generation
             let settings: AVCapturePhotoSettings
             if raw {
@@ -158,6 +169,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             if let flash {
                 DispatchQueue.main.async {
                     guard self.phase(offset,speed) != nil else {return self.fail("Нет стабильного видеопотока")}
+                    flash.log("Camera 1/\(speed), offset \(offset)ms, RAW \(raw)")
                     flash.fire(stops,plan:{self.phase(offset,speed)},completion:run)
                 }
             } else { run(nil) }

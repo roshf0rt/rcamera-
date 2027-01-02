@@ -27,7 +27,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     private var planner: (() -> Phase?)?
     private var done: ((Double?) -> Void)?
     private var shot = UUID()
-    private func log(_ msg: String) {
+    func log(_ msg: String) {
         history = Array((history + [String(format:"%.3f  %@",host(),msg)]).suffix(80))
     }
     private func after(_ s: Double, _ action: @escaping (Flash) -> Void) {
@@ -59,7 +59,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         if central?.isScanning == true { central?.stopScan() }
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData info: [String:Any], rssi RSSI: NSNumber) {
-        guard scanning, A2.accepts(info[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? ""),
+        guard scanning, (A2.accepts(info[CBAdvertisementDataLocalNameKey] as? String ?? "") || A2.accepts(p.name ?? "")),
               !devices.contains(where: {$0.identifier == p.identifier}) else {return}
         devices.append(p)
     }
@@ -163,11 +163,15 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             last = now
             clock.record(t,at:now)
             if p.canSendWriteWithoutResponse { _ = write(A2.stamp(host()-origin,sync:false)) }
+        case "FFE1" where data.count == 19 && data.starts(with:[0xa1,0xb2]):
+            log("FFE1 report (19 bytes)")
         case "FEC8" where busy:
             let old = gate.state
             if let level = gate.ack(data,now:now) {
+                log("Mode ACK")
                 guard write(level,"FEC7") else {return close("Мощность не задана")}
             } else if old == .power && gate.state == .armed {
+                log("Power ACK")
                 let plan = planner?()
                 guard planner == nil || plan != nil else {return close("Нет свежего кадра")}
                 let id = shot

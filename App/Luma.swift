@@ -1,13 +1,13 @@
 import CoreBluetooth
+import PhotosUI
+import UniformTypeIdentifiers
+import ImageIO
 import SwiftUI
 @main struct LumaApp: App {
     var body: some Scene {
         WindowGroup { ContentView().preferredColorScheme(.dark).tint(.orange) }
     }
 }
-import PhotosUI
-import UniformTypeIdentifiers
-import ImageIO
 
 extension View {
     func roundControl(_ color: Color = Color.white.opacity(0.1)) -> some View {
@@ -38,7 +38,7 @@ struct ContentView: View {
     @AppStorage("raw") private var raw = true
     @State private var adjustISO = false
     @State private var message: String?
-    var body: some View {
+    private var screen: some View {
         VStack(spacing:12) {
             header
             ZStack {
@@ -62,22 +62,29 @@ struct ContentView: View {
         }
         .padding(.horizontal,10).padding(.bottom,8).background(Color(white:0.035).ignoresSafeArea())
         .foregroundStyle(.white)
-        .onAppear {resume()}
+    }
+    private var monitored: some View {
+        screen.onAppear {resume()}
         .onChange(of:lifecycle) { _,phase in
             if phase == .active {resume()}
             if phase == .background {flash.close(); camera.stop()}
         }
         .onChange(of:manual) {configure()}
         .onChange(of:speed) {configure()}
-        .onChange(of:camera.rangeISO) {iso = min(max(camera.rangeISO.lowerBound,iso),camera.rangeISO.upperBound)}
+        .onChange(of:camera.rangeISO) {
+            iso = min(max(camera.rangeISO.lowerBound,iso),camera.rangeISO.upperBound)
+        }
         .onChange(of:camera.image) { _,item in if let item {open(item); camera.image = nil} }
         .onChange(of:camera.errorText) { _,e in if let e {message = e; camera.errorText = nil} }
         .onChange(of:flash.errorText) { _,e in if panel == nil, let e {message = e; flash.errorText = nil} }
-        .sheet(item:$panel) { item in
+        .onChange(of:armed) { if armed {manual = true} }
+    }
+    var body: some View {
+        monitored.sheet(item:$panel) { item in
             switch item {
             case .light:
                 FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset)
-                    .onChange(of:armed) {if armed {manual = true}}
+
             case .roll:
                 Roll { item in
                     panel = nil
@@ -216,8 +223,7 @@ struct Roll: View {
     @State private var files = false, working = false
     @State private var message: String?
     @State private var deleting: RollItem?
-    var body: some View {
-        NavigationStack {
+    private var gallery: some View {
             ScrollView {
                 HStack {
                     PhotosPicker(selection:$selection,matching:.images,preferredItemEncoding:.current) {Label("Фото",systemImage:"photo")}
@@ -235,7 +241,10 @@ struct Roll: View {
                     }
                 }
             }.navigationTitle("Плёнка").toolbar {Button("Готово") {dismiss()}}
-                .task {items = await Task.detached {RollItem.list()}.value}
+    }
+    var body: some View {
+        NavigationStack {
+            gallery.task {items = await Task.detached {RollItem.list()}.value}
                 .onChange(of:selection) {_,p in
                     guard let p else {return}
                     load {guard let data = try await p.loadTransferable(type:Data.self) else {throw RenderError.invalid}; return data}

@@ -42,3 +42,27 @@ final class A2Tests: XCTestCase {
         XCTAssertNil(Phase(now:2,pts:1,period:0.033,offsetMS:0,denominator:30))
     }
 }
+
+extension A2Tests {
+    func testCalibrationWindow() throws {
+        for speed in [30,40,50,60,80,100,125] {
+            for offset in [-18,0,32] {
+                let p = try XCTUnwrap(Phase(now:5, pts:4.969, period:1.0/30, offsetMS:offset, denominator:speed))
+                XCTAssertTrue((0.05...0.12).contains(p.target-p.send))
+                XCTAssertTrue(p.send > 5)
+                XCTAssertEqual(p.shutter-p.send,0.081,accuracy:1e-8)
+            }
+        }
+        XCTAssertNil(Phase(now:5,pts:5.1,period:1.0/30,offsetMS:0,denominator:30))
+        XCTAssertNil(Phase(now:5,pts:4.99,period:1.0/30,offsetMS:33,denominator:30))
+    }
+    func testJitterRejectsTakeAndRecovers() {
+        var clock = A2Clock()
+        for i in 0...13 {clock.record(UInt32(30*i),at:Double(i)*0.03)}
+        clock.record(420,at:0.437)
+        XCTAssertNil(clock.projected(at:0.438,target:0.5))
+        for i in 15...48 {clock.record(UInt32(30*i),at:Double(i)*0.03)}
+        XCTAssertNotNil(clock.projected(at:1.441,target:1.52))
+        XCTAssertNil(clock.projected(at:1.441,target:1.7))
+    }
+}
