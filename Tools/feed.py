@@ -34,6 +34,7 @@ app = dict(name=name,bundleIdentifier=info['CFBundleIdentifier'],developerName='
            iconURL=icon,subtitle='Камера RAW и редактор',tintColor='FFAB36',
            versions=[ver],versionDate=ver['date'],versionDescription=note,
            sha256=hashlib.sha256(package.read_bytes()).hexdigest(),**ver)
+app['appPermissions'] = {'entitlements':[], 'privacy':{key:info['NS'+key+'UsageDescription'] for key in ('Camera','BluetoothAlways','PhotoLibraryAdd')}}
 feed = dict(name=name,identifier=app['bundleIdentifier']+'.source',
             subtitle='iPhone · Godox A2 · RAW',iconURL=icon,tintColor='FFAB36',apps=[app],news=[])
 (dist/'source.json').write_text(json.dumps(feed,ensure_ascii=False,indent=2)+'\n')

@@ -1,0 +1,47 @@
+{
+  "name": "Luma A2",
+  "identifier": "com.roshf0rt.lumaa2.source",
+  "subtitle": "iPhone · Godox A2 · RAW",
+  "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/70ea2da7b92a2b8cd84d0cbf3c73f184ff1a991f/dist/icon.png",
+  "tintColor": "FFAB36",
+  "apps": [
+    {
+      "name": "Luma A2",
+      "bundleIdentifier": "com.roshf0rt.lumaa2",
+      "developerName": "roshf0rt",
+      "iconURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/70ea2da7b92a2b8cd84d0cbf3c73f184ff1a991f/dist/icon.png",
+      "subtitle": "Камера RAW и редактор",
+      "tintColor": "FFAB36",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "buildVersion": "209",
+          "date": "2027-01-02T05:41:21Z",
+          "localizedDescription": "Ручная синхронизация одной Godox A2 экспериментальная, без TTL. Bayer RAW на совместимых устройствах, JPEG, импорт снимков, Crossover, коррекция света и цвета, зерно и ореол. Требуется собственная подпись.",
+          "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/70ea2da7b92a2b8cd84d0cbf3c73f184ff1a991f/dist/LumaA2.ipa",
+          "size": 2611715,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "versionDate": "2027-01-02T05:41:21Z",
+      "versionDescription": "Ручная синхронизация одной Godox A2 экспериментальная, без TTL. Bayer RAW на совместимых устройствах, JPEG, импорт снимков, Crossover, коррекция света и цвета, зерно и ореол. Требуется собственная подпись.",
+      "sha256": "29d073bb04058dd113c2cdcaa190be3eaa3ebe018d494cb8d36dc82a13d72939",
+      "version": "0.1.0",
+      "buildVersion": "209",
+      "date": "2027-01-02T05:41:21Z",
+      "localizedDescription": "Ручная синхронизация одной Godox A2 экспериментальная, без TTL. Bayer RAW на совместимых устройствах, JPEG, импорт снимков, Crossover, коррекция света и цвета, зерно и ореол. Требуется собственная подпись.",
+      "downloadURL": "https://raw.githubusercontent.com/roshf0rt/rcamera-/70ea2da7b92a2b8cd84d0cbf3c73f184ff1a991f/dist/LumaA2.ipa",
+      "size": 2611715,
+      "minOSVersion": "17.0",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "Camera": "Для съёмки фото и RAW.",
+          "BluetoothAlways": "Для подключения и синхронизации вспышки Godox A2.",
+          "PhotoLibraryAdd": "Для экспорта фотографий и оригиналов в медиатеку."
+        }
+      }
+    }
+  ],
+  "news": []
+}
