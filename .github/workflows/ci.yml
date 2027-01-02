@@ -1,4 +1,4 @@
-name: yCam A2 RAW import
+name: A2 camera and color studio
 on: push
 permissions:
   contents: read
@@ -7,13 +7,13 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Build iPhone RAW integration
+      - name: Build integrated photo editor
         run: |
           latest=$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)
           if [ -n "$latest" ]; then sudo xcode-select -s "$latest"; fi
           xcodebuild -version
-          bash A2Roll/build.sh
+          bash Studio/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: ycam-a2-roll
+          name: yc-studio
           path: Build/*.zip
