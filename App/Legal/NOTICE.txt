@@ -1,0 +1,7 @@
+COSCAM
+Copyright 2026 jong-chang
+Apache License, Version 2.0. See COSCAM-License.txt.
+https://github.com/jong-chang/coscam-ios/tree/984c2df8fe939cbfc0d7ed7b389426be7d78f49e
+Luma A2 adapts the GATT layout, clock processing and manual power commands for one flash.
+No affiliation with or endorsement by Godox, COSCAM, ARRI or Chromatic Applications.
+Colour tables derived from the Chromagraph / yCam LogC3 pair used in RCamera.
