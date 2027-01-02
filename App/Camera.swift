@@ -1,0 +1,208 @@
+import SwiftUI
+import AVFoundation
+import LumaCore
+
+struct RollItem: Identifiable, Hashable {
+    let url: URL
+    var id: String {url.lastPathComponent}
+    var sidecar: URL {url.appendingPathExtension("json")}
+    static var folder: URL {FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]}
+    static func store(_ data: Data, ext: String) throws -> RollItem {
+        let url = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+        try data.write(to:url,options:.atomic)
+        return RollItem(url:url)
+    }
+    static func list() -> [RollItem] {
+        let files = (try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:[.creationDateKey])) ?? []
+        return files.filter { $0.pathExtension != "json" && !$0.hasDirectoryPath && !$0.lastPathComponent.hasPrefix(".") }
+            .sorted { ((try? $0.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? .distantPast) }
+            .map { RollItem(url:$0) }
+    }
+}
+
+final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label:"camera",qos:.userInitiated)
+    private let frames = DispatchQueue(label:"frames",qos:.userInteractive)
+    private let lock = NSLock()
+    private let output = AVCapturePhotoOutput()
+    private let video = AVCaptureVideoDataOutput()
+    private var device: AVCaptureDevice?
+    private var stamp = 0.0, period = 0.0
+    private var generation = 0
+    private var settled = false
+    @Published var ready = false
+    @Published var canRaw = false
+    @Published var busy = false
+    @Published var errorText: String?
+    @Published var image: RollItem?
+    @Published var rangeISO: ClosedRange<Double> = 32...800
+    func start(manual: Bool, iso: Double, speed: Int, ev: Double) {
+        AVCaptureDevice.requestAccess(for:.video) { granted in
+            guard granted else {return self.fail("Откройте доступ к камере в настройках iOS")}
+            self.queue.async {
+                do {
+                    if self.device == nil {try self.setup()}
+                    if !self.session.isRunning {self.session.startRunning()}
+                    self.configure(manual,iso,speed,ev)
+                } catch {self.fail(error.localizedDescription)}
+            }
+        }
+    }
+    private func setup() throws {
+        guard let d = AVCaptureDevice.default(.builtInWideAngleCamera,for:.video,position:.back) else {throw CocoaError(.featureUnsupported)}
+        let input = try AVCaptureDeviceInput(device:d)
+        session.beginConfiguration()
+        defer {session.commitConfiguration()}
+        session.sessionPreset = .photo
+        guard session.canAddInput(input) else {throw CocoaError(.featureUnsupported)}
+        session.addInput(input)
+        guard session.canAddOutput(output) else {session.removeInput(input); throw CocoaError(.featureUnsupported)}
+        session.addOutput(output)
+        if output.isZeroShutterLagSupported {output.isZeroShutterLagEnabled = false}
+        video.alwaysDiscardsLateVideoFrames = true
+        video.automaticallyConfiguresOutputBufferDimensions = false
+        video.deliversPreviewSizedOutputBuffers = true
+        video.setSampleBufferDelegate(self,queue:frames)
+        if session.canAddOutput(video) {session.addOutput(video)}
+        if let c = output.connection(with:.video), c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+        device = d
+        let minISO = Double(d.activeFormat.minISO), maxISO = Double(d.activeFormat.maxISO)
+        DispatchQueue.main.async {self.rangeISO = minISO...maxISO}
+    }
+    private var rawType: OSType? {output.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }}
+    func stop() {
+        ready = false
+        queue.async {
+            self.generation += 1
+            self.settled = false
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+    }
+    func configure(_ manual: Bool, _ iso: Double, _ speed: Int, _ ev: Double) {
+        DispatchQueue.main.async {self.ready = false}
+        queue.async {
+            guard let d = self.device, self.session.isRunning else {return}
+            self.generation += 1
+            let id = self.generation
+            self.settled = false
+            do {
+                try d.lockForConfiguration()
+                defer {d.unlockForConfiguration()}
+                let applied: (CMTime) -> Void = { _ in
+                    self.queue.async {
+                        guard id == self.generation else {return}
+                        self.settled = true
+                        let raw = self.rawType != nil
+                        DispatchQueue.main.async {self.canRaw = raw; self.ready = true}
+                    }
+                }
+                if manual {
+                    let duration = CMTime(value:1,timescale:Int32(speed))
+                    guard d.isExposureModeSupported(.custom), duration >= d.activeFormat.minExposureDuration, duration <= d.activeFormat.maxExposureDuration else {throw CocoaError(.featureUnsupported)}
+                    d.setExposureModeCustom(duration:duration,iso:min(max(Float(iso),d.activeFormat.minISO),d.activeFormat.maxISO),completionHandler:applied)
+                } else {
+                    if d.isExposureModeSupported(.continuousAutoExposure) {d.exposureMode = .continuousAutoExposure}
+                    d.setExposureTargetBias(min(max(Float(ev),d.minExposureTargetBias),d.maxExposureTargetBias),completionHandler:applied)
+                }
+            } catch {self.fail(error.localizedDescription)}
+        }
+    }
+    func focus(_ point: CGPoint, manual: Bool) {
+        queue.async {
+            guard let d = self.device, (try? d.lockForConfiguration()) != nil else {return}
+            defer {d.unlockForConfiguration()}
+            if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.continuousAutoFocus) {
+                d.focusPointOfInterest = point; d.focusMode = .continuousAutoFocus
+            }
+            if !manual && d.isExposurePointOfInterestSupported {d.exposurePointOfInterest = point}
+        }
+    }
+    func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let t = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+        lock.lock(); defer {lock.unlock()}
+        let dt = t-stamp
+        if (0.012...0.075).contains(dt) {
+            period = abs(dt-period)<0.002 ? 0.8*period+0.2*dt : dt
+        } else {period = 0}
+        stamp = t
+    }
+    func phase(_ offset: Int, _ speed: Int) -> Phase? {
+        lock.lock(); defer {lock.unlock()}
+        return Phase(now:host(),pts:stamp,period:period,offsetMS:offset,denominator:speed)
+    }
+    func shoot(flash: Flash?, stops: Int, offset: Int, speed: Int, raw: Bool) {
+        guard ready, !busy else {return}
+        busy = true
+        queue.async {
+            guard self.session.isRunning, self.settled else {return self.fail("Камера ещё настраивается")}
+            let id = self.generation
+            let settings: AVCapturePhotoSettings
+            if raw {
+                guard let type = self.rawType else {return self.fail("RAW недоступен")}
+                settings = AVCapturePhotoSettings(rawPixelFormatType:type)
+                settings.photoQualityPrioritization = .speed
+            } else {
+                settings = AVCapturePhotoSettings(format:[AVVideoCodecKey:AVVideoCodecType.jpeg])
+                settings.photoQualityPrioritization = flash == nil ? .balanced : .speed
+            }
+            settings.flashMode = .off
+            let run: (Double?) -> Void = { time in
+                if flash != nil && time == nil {DispatchQueue.main.async {self.busy = false}; return}
+                self.queue.asyncAfter(deadline:.now()+max(0,(time ?? 0)-host())) {
+                    guard id == self.generation, self.session.isRunning else {return self.fail("Съёмка прервана")}
+                    if let time, host()-time > 0.008 {return self.fail("Камера опоздала к импульсу")}
+                    self.output.capturePhoto(with:settings,delegate:self)
+                }
+            }
+            if let flash {
+                DispatchQueue.main.async {
+                    guard self.phase(offset,speed) != nil else {return self.fail("Нет стабильного видеопотока")}
+                    flash.fire(stops,plan:{self.phase(offset,speed)},completion:run)
+                }
+            } else { run(nil) }
+        }
+    }
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        guard error == nil else {return fail(error!.localizedDescription)}
+        queue.async {
+            do {
+                guard let data = photo.fileDataRepresentation() else {throw CocoaError(.fileReadCorruptFile)}
+                let item = try RollItem.store(data,ext:photo.isRawPhoto ? "dng" : "jpg")
+                DispatchQueue.main.async { self.image = item; self.busy = false }
+            } catch {self.fail(error.localizedDescription)}
+        }
+    }
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if let error {fail(error.localizedDescription)}
+    }
+    private func fail(_ message: String) {DispatchQueue.main.async {self.errorText = message; self.busy = false}}
+}
+
+final class FinderView: UIView {
+    override class var layerClass: AnyClass {AVCaptureVideoPreviewLayer.self}
+    var preview: AVCaptureVideoPreviewLayer {layer as! AVCaptureVideoPreviewLayer}
+    var tap: ((CGPoint)->Void)?
+    @objc func focus(_ g: UITapGestureRecognizer) {
+        tap?(preview.captureDevicePointConverted(fromLayerPoint:g.location(in:self)))
+        let marker = UIView(frame:CGRect(x:0,y:0,width:62,height:62))
+        marker.center = g.location(in:self)
+        marker.layer.borderColor = UIColor.systemYellow.cgColor; marker.layer.borderWidth = 1.5
+        marker.layer.cornerRadius = 12; marker.isUserInteractionEnabled = false
+        addSubview(marker)
+        UIView.animate(withDuration:0.6,delay:0.25,options:[]) {marker.alpha = 0} completion: {_ in marker.removeFromSuperview()}
+    }
+}
+struct Finder: UIViewRepresentable {
+    let camera: Camera
+    let manual: Bool
+    func makeUIView(context:Context) -> FinderView {
+        let view = FinderView()
+        view.preview.session = camera.session
+        view.preview.videoGravity = .resizeAspectFill
+        view.clipsToBounds = true
+        view.addGestureRecognizer(UITapGestureRecognizer(target:view,action:#selector(FinderView.focus(_:))))
+        return view
+    }
+    func updateUIView(_ view:FinderView,context:Context) {view.tap = {camera.focus($0,manual:manual)}}
+}
