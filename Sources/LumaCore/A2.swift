@@ -64,7 +64,7 @@ public struct Phase {
     public init?(now: Double, pts: Double, period: Double, offsetMS: Int, denominator: Int) {
         guard now.isFinite, pts.isFinite, (0...0.18).contains(now-pts),
               (0.012...0.075).contains(period), (-18...32).contains(offsetMS),
-              [30,40,50,60,80,100,125].contains(denominator) else {return nil}
+              Exposure.sync.contains(denominator) else {return nil}
         let boundary = pts + ceil((now+0.086-pts)/period)*period
         let delay = [30:0,40:0,50:1,60:2,80:5,100:8,125:10][denominator]!
         send = boundary - 0.075

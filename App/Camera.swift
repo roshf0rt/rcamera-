@@ -33,6 +33,13 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     private let video = AVCaptureVideoDataOutput()
     private var device: AVCaptureDevice?
     private var stamp = 0.0, period = 0.0
+    private var lastMeter = 0.0
+    @Published var clipping = false
+    @Published var speeds = Exposure.sync
+    func meteredManual() -> (Int,Double)? {
+        guard let device else {return nil}
+        return Exposure.match(seconds:device.exposureDuration.seconds,iso:Double(device.iso),range:rangeISO,speeds:speeds)
+    }
     private var generation = 0
     private var settled = false
     @Published var ready = false
@@ -48,6 +55,13 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
                 do {
                     if self.device == nil {try self.setup()}
                     if !self.session.isRunning {self.session.startRunning()}
+                    if let format = self.device?.activeFormat {
+                        let available = Exposure.ambient.filter {
+                            let t = CMTime(value:1,timescale:Int32($0))
+                            return t >= format.minExposureDuration && t <= format.maxExposureDuration
+                        }
+                        DispatchQueue.main.async {self.speeds = available}
+                    }
                     self.configure(manual,iso,speed,ev)
                 } catch {self.fail(error.localizedDescription)}
             }
@@ -124,12 +138,43 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let t = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+        if t-lastMeter > 0.33, let px = CMSampleBufferGetImageBuffer(buffer) {
+            lastMeter = t
+            let warning = Self.isClipping(px)
+            DispatchQueue.main.async {
+                if warning != self.clipping {self.clipping = warning}
+            }
+        }
         lock.lock(); defer {lock.unlock()}
         let dt = t-stamp
         if (0.012...0.075).contains(dt) {
             period = abs(dt-period)<0.002 ? 0.8*period+0.2*dt : dt
         } else {period = 0}
         stamp = t
+    }
+    // Sparse luma sampling for a warning, independent of the exposure controls.
+    private static func isClipping(_ px: CVPixelBuffer) -> Bool {
+        let type = CVPixelBufferGetPixelFormatType(px)
+        let threshold: UInt8
+        switch type {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: threshold = 233
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: threshold = 252
+        default: return false
+        }
+        guard CVPixelBufferLockBaseAddress(px,.readOnly) == kCVReturnSuccess else {return false}
+        defer {CVPixelBufferUnlockBaseAddress(px,.readOnly)}
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(px,0) else {return false}
+        let width = CVPixelBufferGetWidthOfPlane(px,0), height = CVPixelBufferGetHeightOfPlane(px,0)
+        let bytes = base.assumingMemoryBound(to:UInt8.self)
+        let row = CVPixelBufferGetBytesPerRowOfPlane(px,0)
+        var clipped = 0, count = 0
+        for y in stride(from:0,to:height,by:max(1,height/32)) {
+            for x in stride(from:0,to:width,by:max(1,width/40)) {
+                if bytes[y*row+x] >= threshold {clipped += 1}
+                count += 1
+            }
+        }
+        return count > 0 && clipped*10 > count
     }
     func phase(_ offset: Int, _ speed: Int) -> Phase? {
         lock.lock(); defer {lock.unlock()}

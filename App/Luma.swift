@@ -29,22 +29,39 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var lifecycle
     @State private var panel: Panel?
     @State private var editing: RollItem?
-    @State private var manual = false
+    @State private var ambientManual = false
+    @State private var ambientISO = 100.0
+    @State private var ambientSpeed = 250
     @State private var armed = false
     @State private var ev = 0.0
-    @AppStorage("iso") private var iso = 100.0
-    @AppStorage("speed") private var speed = 30
+    @AppStorage("iso") private var flashISO = 100.0
+    @AppStorage("speed") private var flashSpeed = 30
     @AppStorage("offset") private var offset = 0
     @AppStorage("power") private var power = 7
     @AppStorage("raw") private var raw = true
     @State private var adjustISO = false
+    @State private var adjustedAt = 0.0
     @State private var message: String?
+    private var exposure: Exposure {
+        Exposure(armed:armed,ambientManual:ambientManual,ambientSpeed:ambientSpeed,ambientISO:ambientISO,flashSpeed:flashSpeed,flashISO:flashISO)
+    }
+    private var manual: Bool {exposure.manual}
+    private var speed: Int {exposure.speed}
+    private var iso: Double {exposure.iso}
+    private var sensitivity: Binding<Double> {armed ? $flashISO : $ambientISO}
+    private var available: [Int] {armed ? camera.speeds.filter {Exposure.sync.contains($0)} : camera.speeds}
+    private func switchMode() {
+        if !ambientManual, let v = camera.meteredManual() {
+            ambientSpeed = v.0; ambientISO = v.1
+        }
+        ambientManual.toggle()
+    }
     private var screen: some View {
         VStack(spacing:12) {
             header
             ZStack {
                 Finder(camera:camera,manual:manual)
-                if !camera.ready && !camera.busy {ProgressView().allowsHitTesting(false)}
+                if !camera.ready && !camera.busy && !adjustISO {ProgressView().allowsHitTesting(false)}
                 VStack {
                     HStack {
                         Text(manual ? "M  ·  1/\(speed)   ISO \(Int(iso))" : String(format:"AE   %+.1f EV",ev))
@@ -54,6 +71,11 @@ struct ContentView: View {
                     .font(.system(.caption,design:.monospaced,weight:.semibold))
                     .shadow(radius:2).padding(14).background(LinearGradient(colors:[.black.opacity(0.42),.clear],startPoint:.top,endPoint:.bottom))
                     Spacer()
+                    if camera.clipping && manual {
+                        Label(armed ? "Пересвет · уменьшите ISO или выдержку" : "Пересвет · нажмите M для перехода в AE",systemImage:"exclamationmark.triangle.fill")
+                            .font(.caption.bold()).foregroundStyle(.orange).padding(10)
+                            .background(.black.opacity(0.78),in:Capsule()).padding(.bottom,12)
+                    }
                 }.allowsHitTesting(false)
             }
             .aspectRatio(0.75,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:20))
@@ -70,15 +92,16 @@ struct ContentView: View {
             if phase == .active {resume()}
             if phase == .background {flash.close(); camera.stop()}
         }
-        .onChange(of:manual) {configure()}
-        .onChange(of:speed) {configure()}
+        .onChange(of:exposure) {configure()}
+        .onChange(of:ev) {configure()}
         .onChange(of:camera.rangeISO) {
-            iso = min(max(camera.rangeISO.lowerBound,iso),camera.rangeISO.upperBound)
+            let bounds = camera.rangeISO
+            flashISO = min(max(bounds.lowerBound,flashISO),bounds.upperBound)
+            ambientISO = min(max(bounds.lowerBound,ambientISO),bounds.upperBound)
         }
         .onChange(of:camera.image) { _,item in if let item {open(item); camera.image = nil} }
         .onChange(of:camera.errorText) { _,e in if let e {message = e; camera.errorText = nil} }
         .onChange(of:flash.errorText) { _,e in if panel == nil, let e {message = e; flash.errorText = nil} }
-        .onChange(of:armed) { if armed {manual = true} }
     }
     var body: some View {
         monitored.sheet(item:$panel) { item in
@@ -101,7 +124,16 @@ struct ContentView: View {
         guard editing == nil else {return}
         camera.start(manual:manual,iso:iso,speed:speed,ev:ev)
     }
-    private func configure() {camera.configure(manual,iso,speed,ev)}
+    private func configure() {
+        let now = host()
+        guard !adjustISO || now-adjustedAt >= 0.05 else {return}
+        adjustedAt = now
+        camera.configure(manual,iso,speed,ev)
+    }
+    private func sliding(_ active: Bool) {
+        adjustISO = active
+        if !active {camera.configure(manual,iso,speed,ev)}
+    }
     private var header: some View {
         HStack {
             Button {panel = .light} label:{
@@ -127,17 +159,21 @@ struct ContentView: View {
                 }
             }
             HStack(spacing:14) {
-                Button(manual ? "M" : "AE") {manual.toggle()}.roundControl().disabled(armed)
+                Button(manual ? "M" : "AE") {switchMode()}.roundControl().disabled(armed || adjustISO)
                 if manual {
                     Menu {
-                        ForEach([30,40,50,60,80,100,125],id:\.self) { s in Button("1/\(s)") {speed = s} }
+                        ForEach(available,id:\.self) { s in
+                            Button("1/\(s)") {
+                                if armed {flashSpeed = s} else {ambientSpeed = s}
+                            }
+                        }
                     } label: {Text("1/\(speed)").frame(minWidth:48,minHeight:44)}
                     Text("ISO")
-                    Slider(value:$iso,in:camera.rangeISO,step:1) {v in adjustISO = v; if !v {configure()}}
+                    Slider(value:sensitivity,in:camera.rangeISO,step:1) {v in sliding(v)}
                 } else {
                     Image(systemName:"plusminus.circle")
-                    Slider(value:$ev,in:-2...2,step:0.1) {v in adjustISO = v; if !v {configure()}}
-                    Button("0.0") {ev = 0; configure()}.frame(width:44,height:44)
+                    Slider(value:$ev,in:-2...2,step:0.1) {v in sliding(v)}
+                    Button("0.0") {ev = 0}.frame(width:44,height:44)
                 }
             }.font(.system(.subheadline,design:.monospaced,weight:.bold))
         }.padding(.horizontal,10).disabled(camera.busy || flash.busy)
