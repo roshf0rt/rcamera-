@@ -48,8 +48,8 @@ extension DiscoveryTests {
     func testOneSystemConnectedGodoxWithUnrelatedBLE() {
         let id = UUID()
         var scan = Discovery()
-        scan.observe(id,names:["Godox-A2-24C9"],services:[],signal:nil,connected:true)
-        scan.observe(UUID(),names:["Pocket4P-Ada"],services:["FFF0"],signal:-94,connected:false)
+        scan.observe(id,names:["Godox-A2-12FC"],services:[],signal:nil,connected:true)
+        scan.observe(UUID(),names:["Other-camera"],services:["FFF0"],signal:-94,connected:false)
         for _ in 0..<114 {scan.observe(UUID(),names:[],services:[],signal:-74,connected:false)}
         XCTAssertEqual(scan.soleNamed,id)
         XCTAssertEqual(scan.automaticTarget(armed:true,previous:nil),id)
