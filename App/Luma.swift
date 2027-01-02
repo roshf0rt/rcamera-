@@ -1,4 +1,4 @@
-import CoreBluetooth
+import LumaCore
 import PhotosUI
 import UniformTypeIdentifiers
 import ImageIO
@@ -162,6 +162,53 @@ struct ContentView: View {
         }.padding(.horizontal,20).disabled(camera.busy || flash.busy)
     }
 }
+private struct A2Picker: View {
+    @ObservedObject var flash: Flash
+    @Binding var armed: Bool
+    @State private var showAll = false
+    @State private var pending: Flash.Nearby?
+
+    var body: some View {
+        let candidates = flash.results.filter {$0.info.match != .other}
+        let others = flash.results.filter {$0.info.match == .other}
+        Group {
+            if flash.scanning {
+                Button {flash.stopScan()} label: {
+                    HStack {ProgressView().padding(.trailing,4); Text("Остановить поиск")}
+                }
+            } else {
+                Button(flash.results.isEmpty ? "Найти Godox A2" : "Повторить поиск") {flash.scan()}
+            }
+            ForEach(candidates) {device in row(device)}
+            if !others.isEmpty {
+                DisclosureGroup("Другие устройства BLE (\(others.count))",isExpanded:$showAll) {
+                    Text("Выбирайте только свою A2. Без имени её можно найти по уровню сигнала, поднеся вспышку ближе.").font(.footnote).foregroundStyle(.secondary)
+                    ForEach(others) { device in row(device) }
+                }
+            }
+        }
+        .confirmationDialog("Это ваша Godox A2?",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending = nil}}),titleVisibility:.visible,presenting:pending) { device in
+            Button("Проверить профиль A2") {flash.connect(device); armed = true}
+            Button("Отмена",role:.cancel) {}
+        } message: { device in
+            Text("\(device.title). Устройство не распознано по имени. Проверьте, что это ваша вспышка. Тестовый импульс автоматически не запускается.")
+        }
+    }
+    private func row(_ device: Flash.Nearby) -> some View {
+        Button {
+            if device.info.match == .named {flash.connect(device); armed = true}
+            else {pending = device}
+        } label: {
+            VStack(alignment:.leading,spacing:4) {
+                Text(device.title).lineLimit(1)
+                if !device.detail.isEmpty {
+                    Text(device.detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
 struct FlashPanel: View {
     @ObservedObject var flash: Flash
     @Binding var armed: Bool
@@ -179,15 +226,10 @@ struct FlashPanel: View {
                     if let name = flash.selected {
                         Button("Отключить \(name)",role:.destructive) {flash.close(); armed = false}
                     } else {
-                        Button("Найти Godox A2") {flash.scan()}
-                        ForEach(flash.devices,id:\.identifier) { device in
-                            Button("\(device.name ?? "Godox A2") · \(device.identifier.uuidString.suffix(4))") {
-                                flash.connect(device); armed = true
-                            }
-                        }
+                        A2Picker(flash:flash,armed:$armed)
                     }
                 } header: { Text("Bluetooth  ·  экспериментально") }
-                footer: { Text("Одна A2 в режиме M. Закройте Godox Camera перед подключением. При потере связи спуск с A2 блокируется.") }
+                footer: { Text("Одна A2 в режиме M. Поиск длится 15 секунд. Если вспышка не видна, закройте Godox Camera, выключите и включите A2, затем повторите поиск.") }
                 Section {
                     Picker("Мощность",selection:$power) {
                         ForEach((0...7).reversed(),id:\.self) { Text("1/\(1 << $0)").tag($0) }
@@ -209,6 +251,9 @@ struct FlashPanel: View {
                 } footer: {Text("Для TTL снимите в Godox Camera, затем выберите снимок в плёнке Luma. Журнал хранится в памяти до выхода.")}
             }.navigationTitle("Godox A2").navigationBarTitleDisplayMode(.inline)
                 .toolbar {Button("Готово") {dismiss()}}
+                .onChange(of:armed) {_,on in
+                    if on && flash.selected == nil && !flash.scanning {flash.scan()}
+                }
                 .onDisappear {flash.stopScan()}
                 .onChange(of:flash.errorText) {_,v in if let v {alert = v; flash.errorText = nil}}
                 .notice($alert)

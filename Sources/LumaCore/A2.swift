@@ -7,7 +7,9 @@ public enum A2 {
     public static let notifications = ["FFF4","FEC8","FFE1"]
     public static func accepts(_ name: String) -> Bool {
         let parts = name.uppercased().split { !$0.isLetter && !$0.isNumber }
-        return parts.first == "A2" || parts.prefix(2).elementsEqual(["GODOX","A2"])
+        guard let first = parts.first else {return false}
+        if ["A2","GODOXA2","GDA2"].contains(String(first)) {return true}
+        return parts.count > 1 && (first == "GODOX" || first == "GD") && parts[1] == "A2"
     }
     public static func packet(_ bytes: [UInt8]) -> Data {
         var crc: UInt8 = 0

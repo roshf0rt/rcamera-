@@ -7,7 +7,6 @@ import LumaCore
 func host() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
 
 final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    @Published var devices = [CBPeripheral]()
     @Published var status = "Нет подключения"
     @Published var selected: String?
     @Published var ready = false
@@ -15,7 +14,6 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     @Published var errorText: String?
     @Published var history = [String]()
     private var central: CBCentralManager?
-    private var scanning = false
     private var peer: CBPeripheral?
     private var chars = [String:CBCharacteristic]()
     private var generation = UUID()
@@ -37,41 +35,128 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             action(self)
         }
     }
+    @Published private(set) var scanning = false
+    @Published private(set) var results: [Nearby] = []
+    private var scanID = UUID()
+    private var inventory = Discovery()
+    private var radios: [UUID:CBPeripheral] = [:]
+    private var dirty = false
+    private var found: [String:Set<String>] = [:]
+
+    struct Nearby: Identifiable {
+        let id: UUID
+        let info: Discovery.Entry
+        var title: String {
+            let name = info.name.isEmpty ? "Без имени" : info.name
+            return "\(name) · \(id.uuidString.suffix(4))"
+        }
+        var detail: String {
+            var fields: [String] = []
+            if info.connected {fields.append("Подключено к iOS")}
+            if let signal = info.signal {fields.append("\(signal) dBm")}
+            let hints = info.services.intersection(Discovery.query).sorted()
+            if !hints.isEmpty {fields.append(hints.joined(separator:" / "))}
+            if info.match != .named {fields.append("Проверить профиль")}
+            return fields.joined(separator:"  ·  ")
+        }
+    }
     func scan() {
         guard peer == nil else {return}
+        stopScan()
+        results = []; inventory = Discovery(); radios = [:]; dirty = false
         scanning = true
-        if let central { centralManagerDidUpdateState(central) }
-        else { central = CBCentralManager(delegate:self, queue:.main) }
+        status = "Запуск Bluetooth…"
+        log("A2 scan requested · iOS \(UIDevice.current.systemVersion)")
+        if let central {centralManagerDidUpdateState(central)}
+        else {central = CBCentralManager(delegate:self, queue:.main)}
     }
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        log("Bluetooth state \(central.state.rawValue)")
         guard central.state == .poweredOn else {
-            if peer != nil { close("Bluetooth отключён") }
-            status = central.state == .unauthorized ? "Разрешите Bluetooth в настройках" : "Bluetooth недоступен"
+            if peer != nil {close("Bluetooth отключён")}
+            if central.state == .unknown || central.state == .resetting {return}
+            stopScan()
+            switch central.state {
+            case .unauthorized: status = "Разрешите Bluetooth для Luma в настройках iOS"
+            case .poweredOff: status = "Включите Bluetooth в настройках iPhone"
+            default: status = "Bluetooth недоступен"
+            }
             return
         }
         guard scanning else {return}
-        devices = []
+        scanID = UUID()
+        let id = scanID
         status = "Поиск Godox A2…"
-        central.scanForPeripherals(withServices:nil)
+        let connected = central.retrieveConnectedPeripherals(withServices:Discovery.query.map {CBUUID(string:$0)})
+        for p in connected {observe(p,names:[p.name ?? ""],services:[],signal:nil,connected:true)}
+        log("iOS connected: \(connected.count)")
+        central.scanForPeripherals(withServices:nil,options:[CBCentralManagerScanOptionAllowDuplicatesKey:true])
+        publishScan(id)
+        after(15) { f in
+            guard f.scanning, f.scanID == id else {return}
+            f.stopScan()
+        }
+    }
+    private func publishScan(_ id: UUID) {
+        guard scanning, scanID == id else {return}
+        updateList()
+        after(0.6) { $0.publishScan(id) }
+    }
+    private func updateList() {
+        guard dirty else {return}
+        dirty = false
+        results = inventory.entries.map {Nearby(id:$0.key,info:$0.value)}.sorted {
+            if $0.info.match != $1.info.match {return $0.info.match > $1.info.match}
+            if $0.info.connected != $1.info.connected {return $0.info.connected}
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        status = "Поиск A2 · рядом \(results.count)"
     }
     func stopScan() {
-        scanning = false
+        guard scanning else {return}
+        scanning = false; scanID = UUID()
         if central?.isScanning == true { central?.stopScan() }
+        updateList()
+        let named = results.filter {$0.info.match == .named}.count
+        let possible = results.filter {$0.info.match == .possible}.count
+        let unnamed = results.filter {$0.info.name.isEmpty}.count
+        log("Scan end: total \(results.count), named A2 \(named), candidates \(possible), unnamed \(unnamed)")
+        if named > 0 {status = "Найдено A2 · \(named)"}
+        else if possible > 0 {status = "Возможные устройства · \(possible)"}
+        else if results.isEmpty {status = "Нет устройств рядом. Проверьте питание A2."}
+        else {status = "A2 не распознана · рядом \(results.count)"}
+    }
+    private func observe(_ p: CBPeripheral, names: [String], services: [String], signal: Int?, connected: Bool) {
+        let id = p.identifier
+        let previous = inventory.entries[id]?.match
+        if inventory.observe(id,names:names,services:services,signal:signal,connected:connected) {
+            radios[id] = p
+            dirty = true
+            if let entry = inventory.entries[id], entry.match != .other, previous != entry.match {
+                let hints = entry.services.intersection(Discovery.query).sorted()
+                log("Candidate \(entry.match) services \(hints) RSSI \(signal ?? 127)")
+            }
+        }
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData info: [String:Any], rssi RSSI: NSNumber) {
-        guard scanning, (A2.accepts(info[CBAdvertisementDataLocalNameKey] as? String ?? "") || A2.accepts(p.name ?? "")),
-              !devices.contains(where: {$0.identifier == p.identifier}) else {return}
-        devices.append(p)
+        guard scanning else {return}
+        let connectable = (info[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
+        if connectable == false && p.state != .connected {return}
+        var ids = info[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        ids += info[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []
+        if let data = info[CBAdvertisementDataServiceDataKey] as? [CBUUID:Data] {ids.append(contentsOf:data.keys)}
+        let names = [info[CBAdvertisementDataLocalNameKey] as? String ?? "",p.name ?? ""]
+        observe(p,names:names,services:ids.map {$0.uuidString},signal:RSSI.intValue,connected:p.state == .connected)
     }
-    func connect(_ p: CBPeripheral) {
-        guard peer == nil, devices.contains(p), central?.state == .poweredOn else {return}
+    func connect(_ device: Nearby) {
+        guard peer == nil, let p = radios[device.id], central?.state == .poweredOn else {return}
         stopScan()
-        selected = p.name ?? "Godox A2"
+        selected = device.title
         peer = p
         status = "Подключение…"
-        log("Connect")
+        log("Connect \(device.info.match) · iOS connected \(device.info.connected)")
         central?.connect(p)
-        after(12) { if !$0.started { $0.close("Таймаут подключения") } }
+        after(15) { if !$0.started { $0.close("Таймаут подключения") } }
     }
     func close(_ reason: String = "Нет подключения") {
         stopScan()
@@ -82,37 +167,53 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
             central?.cancelPeripheralConnection(p)
             log(reason)
         }
-        devices = []; selected = nil; ready = false; started = false; busy = false
+        results = []; inventory = Discovery(); radios = [:]; found = [:]; selected = nil; ready = false; started = false; busy = false
         chars = [:]; count = 0; clock = A2Clock(); gate = ShotGate()
         status = reason
         if let cb = done { done = nil; errorText = reason; cb(nil) }
         planner = nil
     }
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        if p === peer { close("Не удалось подключиться") }
+        if p === peer { log("Connect failed: \(error.map {($0 as NSError).code} ?? -1)"); close("Не удалось подключиться") }
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         if p === peer { close("Связь с A2 потеряна") }
     }
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
         guard p === peer else {return}
+        status = "Проверка профиля A2…"
+        log("Connected, checking GATT")
         origin = host()
         p.delegate = self
         p.discoverServices(A2.services.keys.map { CBUUID(string:$0) })
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard p === peer else {return}
-        guard error == nil, let services = p.services, services.count == A2.services.count else {return close("Профиль A2 недоступен")}
+        let services = (p.services ?? []).filter {Discovery.control.contains($0.uuid.uuidString)}
+        let ids = Set(services.map {$0.uuid.uuidString})
+        log("GATT: \(ids.sorted())")
+        guard error == nil, ids == Discovery.control, services.count == ids.count else {
+            return close("Профиль A2 не найден. Выберите другое устройство.")
+        }
         for s in services {
-            guard let ids = A2.services[s.uuid.uuidString] else {return close("Неизвестный сервис")}
-            p.discoverCharacteristics(ids.map {CBUUID(string:$0)}, for:s)
+            let required = A2.services[s.uuid.uuidString] ?? []
+            p.discoverCharacteristics(required.map {CBUUID(string:$0)}, for:s)
         }
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        guard p === peer else {return}
+        guard p === peer, found[s.uuid.uuidString] == nil else {return}
         guard error == nil, let list = s.characteristics else {return close("Ошибка GATT")}
-        for c in list where A2.services[s.uuid.uuidString]?.contains(c.uuid.uuidString) == true {chars[c.uuid.uuidString] = c}
-        if chars.count == 5, count == 0 { subscribe(p) }
+        let service = s.uuid.uuidString
+        found[service] = Set(list.map {$0.uuid.uuidString})
+        for c in list where A2.services[service]?.contains(c.uuid.uuidString) == true {chars[c.uuid.uuidString] = c}
+        guard found.count == A2.services.count else {return}
+        guard Discovery.validProfile(found),
+              chars["FFF1"]?.properties.contains(.writeWithoutResponse) == true,
+              chars["FEC7"]?.properties.contains(.writeWithoutResponse) == true else {
+            return close("Неполный профиль A2. Команды не отправлены.")
+        }
+        log("A2 profile verified")
+        subscribe(p)
     }
     private func subscribe(_ p: CBPeripheral) {
         if count < A2.notifications.count {
