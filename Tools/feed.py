@@ -25,7 +25,7 @@ ref = git('log','-1','--format=%H','--','dist/LumaA2.ipa')
 published = datetime.datetime.fromtimestamp(int(git('show','-s','--format=%ct',ref)),datetime.timezone.utc)
 icon = base + ref + '/dist/icon.png'
 url = base + ref + '/dist/LumaA2.ipa'
-note = 'Экспериментальный режим TEST на iOS 18 и новее. Для A2 с поддержкой штатной камеры iPhone. Системный спуск, RAW и JPEG, редактор. Для ксеноновой вспышки с TTL используйте Godox Camera. Требуется собственная подпись.'
+note = 'Новый режим «Поймать импульс · JPEG». Нажмите TEST на A2 во время отсчёта. Если свет виден камере, Luma выбирает кадр видеопотока без системного события кнопки. Экспериментально, без TTL. Обычная съёмка RAW и JPEG сохранена. Требуется собственная подпись.'
 name = 'Luma A2'
 ver = dict(version=info['CFBundleShortVersionString'],buildVersion=info['CFBundleVersion'],
            date=published.strftime('%Y-%m-%dT%H:%M:%SZ'),localizedDescription=note,downloadURL=url,

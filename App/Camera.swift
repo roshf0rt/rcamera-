@@ -45,6 +45,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     @Published var ready = false
     @Published var canRaw = false
     @Published var busy = false
+    @Published private(set) var listening = false
+    @Published private(set) var pulseCountdown = 0
+    private var pulseID: UUID?
+    private lazy var optical = OpticalCapture(queue:frames)
     @Published var errorText: String?
     @Published var image: RollItem?
     @Published var rangeISO: ClosedRange<Double> = 32...800
@@ -90,6 +94,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
     private var rawType: OSType? {output.availableRawPhotoPixelFormatTypes.first { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) }}
     func stop() {
+        cancelPulse()
         ready = false
         queue.async {
             self.generation += 1
@@ -138,6 +143,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let t = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+        optical.accept(buffer,time:t)
         if t-lastMeter > 0.33, let px = CMSampleBufferGetImageBuffer(buffer) {
             lastMeter = t
             let warning = Self.isClipping(px)
@@ -181,7 +187,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         return Phase(now:host(),pts:stamp,period:period,offsetMS:offset,denominator:speed)
     }
     func shoot(flash: Flash?, stops: Int, offset: Int, speed: Int, raw: Bool, remote: Bool = false) {
-        guard ready, !busy else {return}
+        guard ready, !busy, !listening else {return}
         busy = true
         queue.async {
             guard self.session.isRunning, self.settled else {return self.fail("Камера ещё настраивается")}
@@ -262,4 +268,87 @@ struct Finder: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view:FinderView,context:Context) {view.tap = {camera.focus($0,manual:manual)}}
+}
+
+extension Camera {
+    // All UI and request ownership is on main. Only 'frames' touches the detector.
+    func listenForPulse(trace: @escaping (String)->Void) {
+        guard !busy, !listening else {return}
+        let id = UUID()
+        pulseID = id
+        listening = true
+        trace("Optical wait · JPEG")
+        queue.async {
+            guard self.session.isRunning, self.video.connection(with:.video) != nil else {
+                DispatchQueue.main.async {self.noStream(id,trace)}
+                return
+            }
+            self.previewSize(false)
+            self.frames.async {
+                self.optical.start(onReady:{ width,height in
+                    DispatchQueue.main.async {
+                        guard self.pulseID == id else {return}
+                        trace("Optical ready · \(width)x\(height)")
+                        self.pulseCountdown = 15
+                        self.tickPulse(id)
+                    }
+                },finish:{ pixel,rise in
+                    DispatchQueue.main.async {
+                        guard self.pulseID == id else {return}
+                        self.cancelPulse()
+                        trace("Optical \(pixel == nil ? "timeout" : "frame") · max rise \(Int(rise))")
+                        guard let pixel else {
+                            self.errorText = "За 15 секунд камера не заметила импульс. Поднесите A2 ближе к объекту и повторите в менее ярком свете."
+                            return
+                        }
+                        self.busy = true
+                        self.queue.async {
+                            do {
+                                let item = try OpticalCapture.store(pixel)
+                                DispatchQueue.main.async {
+                                    trace("Optical JPEG saved")
+                                    self.image = item
+                                    self.busy = false
+                                }
+                            } catch {self.fail(error.localizedDescription)}
+                        }
+                    }
+                })
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+5) { self.noStream(id,trace) }
+    }
+    private func noStream(_ id: UUID, _ trace: (String)->Void) {
+        guard pulseID == id, pulseCountdown == 0 else {return}
+        cancelPulse()
+        trace("Optical stream unavailable")
+        errorText = "Камера не передала кадры для обнаружения импульса."
+    }
+    private func tickPulse(_ id: UUID) {
+        DispatchQueue.main.asyncAfter(deadline:.now()+1) {
+            guard self.pulseID == id else {return}
+            if self.pulseCountdown > 1 {
+                self.pulseCountdown -= 1
+                self.tickPulse(id)
+            } else {
+                self.frames.async {self.optical.complete()}
+            }
+        }
+    }
+    func cancelPulse() {
+        guard listening else {return}
+        pulseID = nil
+        listening = false
+        pulseCountdown = 0
+        queue.async {
+            self.frames.async {self.optical.stop()}
+            self.previewSize(true)
+        }
+    }
+    private func previewSize(_ small: Bool) {
+        guard video.deliversPreviewSizedOutputBuffers != small else {return}
+        session.beginConfiguration()
+        video.deliversPreviewSizedOutputBuffers = small
+        session.commitConfiguration()
+    }
 }

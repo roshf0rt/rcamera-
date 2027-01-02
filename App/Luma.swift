@@ -34,6 +34,7 @@ struct ContentView: View {
     @State private var ambientISO = 100.0
     @State private var ambientSpeed = 250
     @State private var armed = false
+    @State private var waitingForLight = false
     @State private var remote = false
     @State private var remoteKey = RemoteButton()
     @State private var ev = 0.0
@@ -61,15 +62,16 @@ struct ContentView: View {
     }
     private var screen: some View {
         VStack(spacing:12) {
-            header
+            header.disabled(camera.listening)
             ZStack {
-                Finder(camera:camera,manual:manual)
+                Finder(camera:camera,manual:manual).allowsHitTesting(!camera.listening)
                 if !camera.ready && !camera.busy && !adjustISO {ProgressView().allowsHitTesting(false)}
                 VStack {
                     HStack {
                         Text(manual ? "M  ·  1/\(speed)   ISO \(Int(iso))" : String(format:"AE   %+.1f EV",ev))
                         Spacer()
-                        if remote {Text("A2  ·  LED").foregroundStyle(.orange)}
+                        if camera.listening {Text("TEST  ·  JPEG").foregroundStyle(.orange)}
+                        else if remote {Text("A2  ·  LED").foregroundStyle(.orange)}
                         else if armed {Text("A2  ·  1/\(1 << power)").foregroundStyle(flash.ready ? Color.orange : .white)}
                     }
                     .font(.system(.caption,design:.monospaced,weight:.semibold))
@@ -84,8 +86,12 @@ struct ContentView: View {
             }
             .aspectRatio(0.75,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:20))
             .frame(maxWidth:.infinity,maxHeight:.infinity)
-            controls
-            bottom
+            if camera.listening {
+                OpticalProgress(seconds:camera.pulseCountdown,cancel:camera.cancelPulse)
+            } else {
+                controls
+                bottom
+            }
         }
         .padding(.horizontal,10).padding(.bottom,8).background(Color(white:0.035).ignoresSafeArea())
         .foregroundStyle(.white)
@@ -109,6 +115,20 @@ struct ContentView: View {
         flash.log(remote ? "TEST on · system capture input · no BLE writes" : "TEST off")
         panel = nil
     }
+    private func preparePulse() {
+        guard !camera.busy, !flash.busy else {return}
+        flash.close(reset:true)
+        armed = false
+        remote = false
+        waitingForLight = true
+        panel = nil
+    }
+    private func didDismissPanel() {
+        guard waitingForLight else {return}
+        waitingForLight = false
+        guard lifecycle == .active, editing == nil else {return}
+        camera.listenForPulse(trace:flash.log)
+    }
     private var monitored: some View {
         screen.remoteCapture(enabled:acceptsRemote,handle:receiveRemote)
         .onAppear {resume()}
@@ -126,6 +146,7 @@ struct ContentView: View {
                     flash.scan(automatic:true)
                 }
             }
+            if phase != .active {camera.cancelPulse(); waitingForLight = false}
             if phase == .background {flash.close(reset:true); camera.stop()}
         }
         .onChange(of:exposure) {configure()}
@@ -140,10 +161,10 @@ struct ContentView: View {
         .onChange(of:flash.errorText) { _,e in if panel == nil, let e {message = e; flash.errorText = nil} }
     }
     var body: some View {
-        monitored.sheet(item:$panel) { item in
+        monitored.sheet(item:$panel,onDismiss:didDismissPanel) { item in
             switch item {
             case .light:
-                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset,remote:remote,toggleRemote:toggleRemote,openGodox:openGodox)
+                FlashPanel(flash:flash,armed:$armed,power:$power,offset:$offset,remote:remote,preparePulse:preparePulse,toggleRemote:toggleRemote,openGodox:openGodox)
 
             case .roll, .fromGodox:
                 Roll(pickFromPhotos:item == .fromGodox) { item in
@@ -201,7 +222,7 @@ struct ContentView: View {
             Spacer()
             Text("LUMA").font(.system(size:16,weight:.heavy)).tracking(4)
             Spacer()
-            Button(raw && camera.canRaw ? "RAW" : "JPEG") { raw.toggle() }
+            Button(!camera.listening && raw && camera.canRaw ? "RAW" : "JPEG") { raw.toggle() }
                 .font(.system(.subheadline,design:.monospaced,weight:.bold))
                 .frame(width:84,height:44).background(.white.opacity(0.1),in:Capsule()).disabled(!camera.canRaw)
         }.disabled(camera.busy)
@@ -386,6 +407,7 @@ struct FlashPanel: View {
     @Binding var power: Int
     @Binding var offset: Int
     let remote: Bool
+    let preparePulse: () -> Void
     let toggleRemote: () -> Void
     let openGodox: () -> Void
     @Environment(\.dismiss) var dismiss
@@ -393,6 +415,13 @@ struct FlashPanel: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button(action:preparePulse) {
+                        Label("Поймать импульс · JPEG",systemImage:"bolt.viewfinder")
+                    }.disabled(flash.busy)
+                } footer: {
+                    Text("Дождитесь отсчёта и нажмите TEST на A2. Держите телефон неподвижно. Камера сохранит один кадр видеопотока при резком увеличении яркости. Подключение к Luma по Bluetooth не требуется.")
+                }
                 if #available(iOS 18.0, *) {
                     RemoteControls(enabled:remote,change:toggleRemote).disabled(flash.busy)
                 }
