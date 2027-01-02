@@ -29,7 +29,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var lifecycle
     @State private var panel: Panel?
     @State private var editing: RollItem?
-    @State private var manual = false, armed = false
+    @State private var manual = false
+    @State private var armed = false
     @State private var ev = 0.0
     @AppStorage("iso") private var iso = 100.0
     @AppStorage("speed") private var speed = 30
@@ -220,7 +221,8 @@ struct Roll: View {
     @Environment(\.dismiss) var dismiss
     @State private var items = [RollItem]()
     @State private var selection: PhotosPickerItem?
-    @State private var files = false, working = false
+    @State private var files = false
+    @State private var working = false
     @State private var message: String?
     @State private var deleting: RollItem?
     private var gallery: some View {
