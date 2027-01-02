@@ -25,7 +25,7 @@ ref = git('log','-1','--format=%H','--','dist/LumaA2.ipa')
 published = datetime.datetime.fromtimestamp(int(git('show','-s','--format=%ct',ref)),datetime.timezone.utc)
 icon = base + ref + '/dist/icon.png'
 url = base + ref + '/dist/LumaA2.ipa'
-note = 'Список устройств остаётся открытым при подключении A2. Этапы, результат и повтор подключения доступны в строке вспышки. Ручная синхронизация экспериментальная, без TTL. RAW, JPEG и редактор Crossover. Требуется собственная подпись.'
+note = 'Полное чтение сервисов A2 с повторной проверкой. Диагностический канал FFE1 необязателен. Список устройств остаётся открытым при подключении A2. Этапы, результат и повтор подключения доступны в строке вспышки. Ручная синхронизация экспериментальная, без TTL. RAW, JPEG и редактор Crossover. Требуется собственная подпись.'
 name = 'Luma A2'
 ver = dict(version=info['CFBundleShortVersionString'],buildVersion=info['CFBundleVersion'],
            date=published.strftime('%Y-%m-%dT%H:%M:%SZ'),localizedDescription=note,downloadURL=url,

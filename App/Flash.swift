@@ -203,6 +203,7 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         found = [:]; ready = false; started = false; busy = false
         synchronizedOnce = false
         chars = [:]; count = 0; clock = A2Clock(); gate = ShotGate()
+        readingServices = false; pendingService = nil; toRead = []; notifications = []
         status = reason
         if let cb = done { done = nil; errorText = reason; cb(nil) }
         planner = nil
@@ -215,48 +216,116 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         if cancelling.remove(p.identifier) != nil {return}
         if p === peer { close("Связь с A2 потеряна") }
     }
+    private var serviceAttempts = 0
+    private var readingServices = false
+    private var pendingService: CBService?
+    private var toRead: [CBService] = []
+    private var notifications: [String] = []
+
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
         guard p === peer else {return}
-        status = "Проверка профиля A2…"
         log("Connected, checking GATT")
         origin = host()
         p.delegate = self
-        p.discoverServices(A2.services.keys.map { CBUUID(string:$0) })
+        serviceAttempts = 0
+        readServices(p)
+    }
+    private func readServices(_ p: CBPeripheral) {
+        guard p === peer, p.state == .connected, !started else {return}
+        serviceAttempts += 1
+        status = "Чтение сервисов A2 · \(serviceAttempts)/3"
+        readingServices = true
+        pendingService = nil; toRead = []
+        found = [:]; chars = [:]; notifications = []; count = 0
+        p.discoverServices(nil)
+    }
+    private func retryDiscovery(_ p: CBPeripheral, _ reason: String) {
+        log(reason)
+        readingServices = false; pendingService = nil; toRead = []
+        guard serviceAttempts < 3 else {return close(reason)}
+        status = "Повторная проверка сервисов A2…"
+        after(serviceAttempts == 1 ? 0.6 : 1.4) { f in f.readServices(p) }
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        guard p === peer else {return}
-        let services = (p.services ?? []).filter {Discovery.control.contains($0.uuid.uuidString)}
-        let ids = Set(services.map {$0.uuid.uuidString})
-        log("GATT: \(ids.sorted())")
-        guard error == nil, ids == Discovery.control, services.count == ids.count else {
-            return close("Профиль A2 не найден. Выберите другое устройство.")
+        guard p === peer, readingServices else {return}
+        readingServices = false
+        let services = p.services ?? []
+        let ids = services.map { GATTProfile.short($0.uuid.uuidString) }
+        log("GATT \(serviceAttempts): \(ids.sorted())")
+        if let err = error as NSError? {
+            log("Service error \(err.domain) \(err.code)")
+            return retryDiscovery(p,"iOS не прочитала сервисы A2 · \(err.code)")
         }
-        status = "Проверка каналов A2…"
-        for s in services {
-            let required = A2.services[s.uuid.uuidString] ?? []
-            p.discoverCharacteristics(required.map {CBUUID(string:$0)}, for:s)
+        let missing = GATTProfile.missingServices(ids)
+        if !missing.isEmpty {
+            let seen = ids.isEmpty ? "нет сервисов" : ids.sorted().prefix(8).joined(separator:", ")
+            return retryDiscovery(p,"Нет \(missing.joined(separator:", ")). iOS видит \(seen).")
         }
+        // Keep duplicate service instances separate until a complete matching pair is found.
+        toRead = services.filter {Discovery.control.contains(GATTProfile.short($0.uuid.uuidString))}
+        readNextService(p)
     }
-    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        guard p === peer, found[s.uuid.uuidString] == nil else {return}
-        guard error == nil, let list = s.characteristics else {return close("Ошибка GATT")}
-        let service = s.uuid.uuidString
-        found[service] = Set(list.map {$0.uuid.uuidString})
-        for c in list where A2.services[service]?.contains(c.uuid.uuidString) == true {chars[c.uuid.uuidString] = c}
-        guard found.count == A2.services.count else {return}
-        guard Discovery.validProfile(found),
-              chars["FFF1"]?.properties.contains(.writeWithoutResponse) == true,
-              chars["FEC7"]?.properties.contains(.writeWithoutResponse) == true else {
-            return close("Неполный профиль A2. Команды не отправлены.")
+    private func readNextService(_ p: CBPeripheral) {
+        if let service = toRead.first {
+            toRead.removeFirst()
+            pendingService = service
+            status = "Проверка канала \(GATTProfile.short(service.uuid.uuidString))…"
+            p.discoverCharacteristics(nil, for:service)
+            return
         }
-        log("A2 profile verified")
+        guard Discovery.validProfile(found) else {
+            let missing = GATTProfile.missingChannels(found).joined(separator:", ")
+            return retryDiscovery(p,"Нет каналов A2 с нужными свойствами · \(missing)")
+        }
+        notifications = GATTProfile.notifications(found)
+        log("Manual profile verified · notifications \(notifications)")
         subscribe(p)
     }
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        guard p === peer, s === pendingService else {return}
+        pendingService = nil
+        let service = GATTProfile.short(s.uuid.uuidString)
+        let list = s.characteristics ?? []
+        if let err = error as NSError? {
+            log("GATT \(service) error \(err.domain) \(err.code)")
+            return readNextService(p)
+        }
+        let summary = list.map { "\(GATTProfile.short($0.uuid.uuidString))/\($0.properties.rawValue)" }
+        log("GATT \(service): \(summary)")
+        let required = Set(A2.services[service] ?? [])
+        var endpoints: [String:CBCharacteristic] = [:]
+        for c in list {
+            let key = GATTProfile.short(c.uuid.uuidString)
+            guard required.contains(key) else {continue}
+            let valid: Bool
+            if A2.notifications.contains(key) {
+                valid = c.properties.contains(.notify) || c.properties.contains(.indicate)
+            } else {
+                valid = c.properties.contains(.writeWithoutResponse)
+            }
+            guard valid else {continue}
+            if endpoints[key] != nil {return close("Два канала \(key). Команды не отправлены.")}
+            endpoints[key] = c
+        }
+        if Set(endpoints.keys) == required {
+            guard found[service] == nil else {return close("Два профиля \(service). Команды не отправлены.")}
+            found[service] = required
+            for (key,value) in endpoints {chars[key] = value}
+        }
+        readNextService(p)
+    }
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard p === peer, invalidatedServices.contains(where: {
+            Discovery.control.contains(GATTProfile.short($0.uuid.uuidString))
+        }) else {return}
+        close("iOS обновила сервисы A2. Подключитесь повторно.")
+    }
     private func subscribe(_ p: CBPeripheral) {
-        if count < A2.notifications.count {
-            guard let c = chars[A2.notifications[count]], c.properties.contains(.notify) || c.properties.contains(.indicate) else {return close("Нет уведомлений A2")}
-            status = "Подписка на уведомления \(count + 1) из \(A2.notifications.count)…"
-            log("Subscribe \(c.uuid.uuidString)")
+        if count < notifications.count {
+            let id = notifications[count]
+            guard let c = chars[id] else {return close("Канал \(id) недоступен")}
+            status = "Подписка на уведомления \(count + 1) из \(notifications.count)…"
+            log("Subscribe \(id)")
             p.setNotifyValue(true, for:c)
             return
         }
@@ -273,12 +342,14 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         }
     }
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
-        guard p === peer else {return}
-        guard error == nil, c.isNotifying else {
-            log("Notify \(c.uuid.uuidString) error \(error.map {($0 as NSError).code} ?? -1)")
-            return close("Сбой подписки на \(c.uuid.uuidString)")
+        let id = GATTProfile.short(c.uuid.uuidString)
+        guard p === peer, chars[id] === c else {return}
+        if error != nil || !c.isNotifying {
+            log("Notify \(id) error \(error.map {($0 as NSError).code} ?? -1)")
+            if id != "FFE1" {return close("Сбой подписки на \(id)")}
+            log("Optional report unavailable")
         }
-        guard count < A2.notifications.count, A2.notifications[count] == c.uuid.uuidString else {return}
+        guard count < notifications.count, notifications[count] == id else {return}
         count += 1
         subscribe(p)
     }
@@ -313,9 +384,11 @@ final class Flash: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         let now = host()
-        guard p === peer, chars[c.uuid.uuidString] === c, started else {return}
+        let key = GATTProfile.short(c.uuid.uuidString)
+        guard p === peer, chars[key] === c, started else {return}
+        if key == "FFE1" && error != nil {return}
         guard error == nil, let data = c.value else {return close("Ошибка ответа A2")}
-        switch c.uuid.uuidString {
+        switch key {
         case "FFF4":
             guard let t = A2.readClock(data) else {return}
             last = now

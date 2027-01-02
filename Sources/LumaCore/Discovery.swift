@@ -56,10 +56,7 @@ public struct Discovery {
         return id
     }
     public static func validProfile(_ found: [String:Set<String>]) -> Bool {
-        A2.services.allSatisfy { service, required in
-            guard let actual = found[service] else {return false}
-            return actual.isSuperset(of:required)
-        }
+        GATTProfile.missingChannels(found).isEmpty
     }
 }
 private extension String {
